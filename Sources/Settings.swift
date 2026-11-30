@@ -60,6 +60,15 @@ final class Settings {
     /// The documented settings.json this build writes.
     var documentedContentsForTesting: String { contents() }
 
+    private static let themeOptions = {
+        let width = ThemePalette.all.map(\.id.count).max() ?? 0
+        return ThemePalette.all.map { palette in
+            let quoted = "\"\(palette.id)\""
+            let padding = String(repeating: " ", count: width + 2 - quoted.count + 2)
+            return "  //   \(quoted)\(padding)\(palette.summary)"
+        }
+    }()
+
     private func contents() -> String {
         func num(_ v: CGFloat) -> String {
             // `Int(v)` traps on anything the integer cannot hold, and this
@@ -70,14 +79,7 @@ final class Settings {
             guard v == v.rounded(), abs(v) < 1e15 else { return String(format: "%g", Double(v)) }
             return String(Int(v))
         }
-        // The values the theme can take, listed above it: the id, padded to
-        // one column, then what it looks like.
-        let width = ThemePalette.all.map(\.id.count).max() ?? 0
-        let themes = ThemePalette.all.map { palette in
-            let quoted = "\"\(palette.id)\""
-            let padding = String(repeating: " ", count: width + 2 - quoted.count + 2)
-            return "  //   \(quoted)\(padding)\(palette.summary)"
-        }.joined(separator: "\n")
+        let themes = Self.themeOptions.joined(separator: "\n")
         let markerWidth = IndentMarkers.allCases.map(\.rawValue.count).max() ?? 0
         let markers = IndentMarkers.allCases.map { marker in
             let quoted = "\"\(marker.rawValue)\""
@@ -165,6 +167,26 @@ final class Settings {
         "active_file_foreground", "active_file_background",
     ]
 
+    /// Refresh the generated choices and retire old theme names in place,
+    /// preserving custom settings and comments.
+    static func updatedThemeSettings(in text: String) -> String {
+        let ids = ThemePalette.all.map(\.id) + ThemePalette.retiredMaterialIDs
+        let choices = ids.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
+        let generatedList = #"(?m)^  //   "ayu-dark"[ \t]+[^\r\n]*\r?\n(?:^  //   "(?:\#(choices))"[ \t]+[^\r\n]*\r?\n)*(?=^[ \t]*"theme"[ \t]*:)"#
+        let newline = text.contains("\r\n") ? "\r\n" : "\n"
+        let documented = text.replacingOccurrences(
+            of: generatedList, with: themeOptions.joined(separator: newline) + newline,
+            options: .regularExpression
+        )
+        let retired = ThemePalette.retiredMaterialIDs.map {
+            $0.replacingOccurrences(of: "-", with: "[ _-]+")
+        }.joined(separator: "|")
+        let retiredSetting = #"(?im)^([ \t]*"theme"[ \t]*:[ \t]*)" *(?:\#(retired)) *""#
+        return documented.replacingOccurrences(
+            of: retiredSetting, with: "$1\"\(ThemePalette.paperLight.id)\"", options: .regularExpression
+        )
+    }
+
     /// A file written by an earlier build won't contain options added since, so
     /// those options are invisible and look "missing". Rewrite it with the full
     /// documented set, preserving every value already loaded.
@@ -173,6 +195,10 @@ final class Settings {
         let missing = Self.knownKeys.filter { !text.contains("\"\($0)\"") }
         let retired = Self.retiredKeys.filter { text.contains("\"\($0)\"") }
         guard !missing.isEmpty || !retired.isEmpty || needsAbsoluteLineHeightMigration else {
+            let updated = Self.updatedThemeSettings(in: text)
+            if updated != text {
+                try? updated.write(to: Self.fileURL, atomically: true, encoding: .utf8)
+            }
             return
         }
         try? contents().write(to: Self.fileURL, atomically: true, encoding: .utf8)

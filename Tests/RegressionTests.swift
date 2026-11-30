@@ -11098,21 +11098,41 @@ enum RegressionTests {
     /// things the compiler cannot check.
     private static func testThemeSetting() throws {
         let ids = ThemePalette.all.map(\.id)
-        try expect(ids == ["ayu-dark", "ayu-light", "github-light",
-                           "material-teal", "material-indigo", "material-you"]
+        try expect(ids == ["ayu-dark", "ayu-light", "github-light", "paper-light", "kami", "kami-dark"]
                     && ThemePalette.default.id == "ayu-dark",
                    "the palettes on offer changed: \(ids)")
         try expect(Set(ids).count == ids.count, "two palettes share an id")
-        try expect(ThemePalette.all.filter(\.isDark).map(\.id) == ["ayu-dark"],
+        try expect(ThemePalette.all.filter(\.isDark).map(\.id) == ["ayu-dark", "kami-dark"],
                    "a palette asks AppKit for the wrong side")
         // The way Zed writes a theme's name works too.
         for (written, id) in [("ayu-light", "ayu-light"), ("Ayu Light", "ayu-light"),
                               ("GITHUB_LIGHT", "github-light"), (" github light ", "github-light"),
-                              ("Material You", "material-you")] {
+                              ("Paper Light", "paper-light"), ("Kami", "kami"), ("Kami Dark", "kami-dark"),
+                              ("Material Teal", "paper-light"), ("MATERIAL_INDIGO", "paper-light"),
+                              ("material-you", "paper-light")] {
             try expect(ThemePalette.named(written)?.id == id,
                        "\"\(written)\" did not name \(id)")
         }
         try expect(ThemePalette.named("solarized") == nil, "an unknown name found a palette")
+
+        let oldSettings = """
+        {
+          // Keep my comment about Material You.
+          //   "ayu-dark"        dark, warm accents
+          //   "material-you"    light, lavender tones
+          "theme": " Material_You ", // prefer light
+          "example": "material-you"
+        }
+        """
+        let updated = Settings.updatedThemeSettings(in: oldSettings)
+        try expect(updated.contains("//   \"kami\"") && updated.contains("//   \"kami-dark\"")
+                    && !updated.contains("//   \"material-you\"")
+                    && updated.contains("\"theme\": \"paper-light\", // prefer light")
+                    && updated.contains("// Keep my comment about Material You.")
+                    && updated.contains("\"example\": \"material-you\""),
+                   "retiring a theme changed custom settings or left stale choices")
+        try expect(Settings.updatedThemeSettings(in: updated) == updated,
+                   "refreshing the theme choices twice changed the settings")
 
         // Body text reads on every palette's code area and panel.
         func contrast(_ a: UInt32, _ b: UInt32) -> Double {
@@ -11204,7 +11224,7 @@ enum RegressionTests {
             ("punctuation", \.punct),
         ]
         let light = ThemePalette.all.filter { !$0.isDark }
-        try expect(light.count == 5, "the light palettes changed: \(light.map(\.id))")
+        try expect(light.count == 4, "the light palettes changed: \(light.map(\.id))")
         for palette in light {
             let ground = palette.editorBackground
             for (role, path) in code {
@@ -11233,7 +11253,8 @@ enum RegressionTests {
         // middle of each palette's syntax colours stays light enough to be
         // seen as colour.
         let hues = code.filter { $0.0 != "punctuation" }.map(\.1)
-        for palette in light {
+        // Kami intentionally uses warm ink for several code roles.
+        for palette in light where palette.id != ThemePalette.kami.id {
             let ratios = hues.map { contrast(palette[keyPath: $0], palette.editorBackground) }.sorted()
             let middle = ratios[ratios.count / 2]
             try expect(middle <= 6.5, "\(palette.id)'s syntax colours are dark, a grey "
@@ -11337,13 +11358,27 @@ enum RegressionTests {
         // Light to light: AppKit's appearance stays light, so the switch itself
         // has to ask every view — however deep — to draw again.
         probe.asked = false
-        settings.apply(["theme": "ayu-light"])
+        settings.apply(["theme": "paper-light"])
         try expect(Theme.followSettings(), "switching between two light themes did nothing")
         try expect(probe.asked, "a view in the open window was not asked to draw again")
         surface.displayIfNeeded()
-        try expect(rgb(surface.layer?.backgroundColor) == ThemePalette.ayuLight.panelBackground,
+        try expect(rgb(surface.layer?.backgroundColor) == ThemePalette.paperLight.panelBackground,
                    "between two light themes the open window kept the old colours: "
                      + "\(String(describing: rgb(surface.layer?.backgroundColor)))")
+
+        let configuredEditorFont = Theme.editorFont()
+        let configuredUIFont = Theme.uiFont()
+        for palette in [ThemePalette.kami, .kamiDark] {
+            settings.apply(["theme": palette.id])
+            let appearance: NSAppearance.Name = palette.isDark ? .darkAqua : .aqua
+            try expect(Theme.followSettings() && NSApp.appearance?.name == appearance,
+                       "saving \(palette.id) did not switch its appearance")
+            surface.displayIfNeeded()
+            try expect(rgb(surface.layer?.backgroundColor) == palette.panelBackground,
+                       "\(palette.id) did not repaint the open window")
+            try expect(Theme.editorFont() == configuredEditorFont && Theme.uiFont() == configuredUIFont,
+                       "\(palette.id) changed the configured editor or interface font")
+        }
 
         // And back: dark chrome, dark surface.
         settings.apply(["theme": "ayu-dark"])

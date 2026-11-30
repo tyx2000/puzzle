@@ -125,15 +125,18 @@ struct ThemePalette {
 
     /// Every palette, in the order the settings file lists them.
     static let all: [ThemePalette] = [.ayuDark, .ayuLight, .githubLight,
-                                      .materialTeal, .materialIndigo, .materialYou]
+                                      .paperLight, .kami, .kamiDark]
     static let `default` = ThemePalette.ayuDark
+    static let retiredMaterialIDs = ["material-teal", "material-indigo", "material-you"]
 
     /// The palette a settings value names: "ayu-light", or "Ayu Light" the
-    /// way Zed writes a theme. Nil for a name no palette has.
+    /// way Zed writes a theme. Retired Material choices migrate to Paper Light.
+    /// Nil for a name no palette has.
     static func named(_ value: String) -> ThemePalette? {
         let key = value.lowercased()
             .split(whereSeparator: { $0 == " " || $0 == "_" || $0 == "-" })
             .joined(separator: "-")
+        if retiredMaterialIDs.contains(key) { return .paperLight }
         return all.first { $0.id == key }
     }
 }
@@ -205,66 +208,63 @@ extension ThemePalette {
         syntaxString: 0x003886, syntaxProperty: 0x0059c3,
         matchLine: (start: \.blue, end: \.purple))
 
-    /// Material Teal: Material Design's colours on a faint mint surface, teal
-    /// keywords and a teal caret. Original to Puzzle, not a port.
-    static let materialTeal = ThemePalette(
-        id: "material-teal", summary: "light, mint surfaces, teal accents", isDark: false,
-        editorBackground: 0xfbfefd, panelBackground: 0xeef6f5, barBackground: 0xeef6f5,
-        scrollerKnob: 0xb9cdca, scrollerSlot: 0xe6f0ee, border: 0xd9e6e4,
-        selection: 0xc6e9e5, lineHighlight: 0xecf6f4, activeTab: 0xfbfefd,
-        selectedControl: 0xd4ece9, selectedControlText: 0x1c2b2a, inactiveTab: 0xeef6f5,
-        hover: 0xe2efed, stripedRow: 0xf5faf9, activeRow: 0xd4ece9, foreground: 0x263238,
-        dimText: 0x6d8086, gutter: 0x869699, gutterActive: 0x37474f, cursor: 0x00897b,
-        folderClosed: 0x6d8086, inputBackground: 0xffffff, inputBorder: 0xcfdfdc,
-        inputBorderFocused: 0x00897b, toggleActiveBackground: 0xd4ece9, diffAddedText: 0x2e7d32,
-        diffRemovedText: 0xc62828, raisedSurface: 0xffffff, raisedEdge: 0xcbdcd9,
-        diffAddedBackground: 0xe8f5e9, diffRemovedBackground: 0xffebee,
-        diffAddedWordBackground: 0xc8e6c9, diffRemovedWordBackground: 0xffcdd2, red: 0xc70014,
-        green: 0x007116, yellow: 0x875700, orange: 0x944f00, blue: 0x0063af, purple: 0xa20cc4,
-        cyan: 0x006b77, comment: 0x6d8188, punct: 0x405c69, syntaxType: 0x7026e1,
-        syntaxFunction: 0x0063af, syntaxKeyword: 0x006e63, syntaxConstant: 0xb63200,
-        syntaxString: 0x007116, syntaxProperty: 0xc20058,
-        matchLine: (start: \.cursor, end: \.blue))
+    /// Paper Light pairs a near-white paper tone with muted syntax accents.
+    static let paperLight = ThemePalette(
+        id: "paper-light", summary: "light, near-white paper, muted accents", isDark: false,
+        editorBackground: 0xfaf9f5, panelBackground: 0xf3f2ee, barBackground: 0xf5f4f0,
+        scrollerKnob: 0xa9aaa6, scrollerSlot: 0xeeede7, border: 0xcecec6,
+        selection: 0xdee9ed, lineHighlight: 0xf5f4ef, activeTab: 0xfaf9f5,
+        selectedControl: 0xe6eae7, selectedControlText: 0x34383d, inactiveTab: 0xf5f4f0,
+        hover: 0xedefeb, stripedRow: 0xf6f5f1, activeRow: 0xe6ebe9, foreground: 0x34383d,
+        dimText: 0x5a6265, gutter: 0x5f6768, gutterActive: 0x425d70, cursor: 0x406786,
+        folderClosed: 0x5e6668, inputBackground: 0xfcfbf7, inputBorder: 0xc9cac5,
+        inputBorderFocused: 0x406786, toggleActiveBackground: 0xe6eae7, diffAddedText: 0x2d6346,
+        diffRemovedText: 0x943d4a, raisedSurface: 0xfcfbf7, raisedEdge: 0xcbccc4,
+        diffAddedBackground: 0xe6efe5, diffRemovedBackground: 0xf4e6e5,
+        diffAddedWordBackground: 0xd0e3d1, diffRemovedWordBackground: 0xecd3d6, red: 0x993b4b,
+        green: 0x3f634c, yellow: 0x7a5520, orange: 0x894b25, blue: 0x385e85, purple: 0x6d4e89,
+        cyan: 0x31626d, comment: 0x61686a, punct: 0x50585d, syntaxType: 0x7a5520,
+        syntaxFunction: 0x6d4e89, syntaxKeyword: 0x993b4b, syntaxConstant: 0x385e85,
+        syntaxString: 0x336457, syntaxProperty: 0x38617a,
+        matchLine: (start: \.blue, end: \.purple))
 
-    /// Material Indigo: the classic Material pairing — indigo, with pink for
-    /// keywords — on a white code area. Original to Puzzle.
-    static let materialIndigo = ThemePalette(
-        id: "material-indigo", summary: "light, a white editor, indigo and pink", isDark: false,
-        editorBackground: 0xffffff, panelBackground: 0xf4f5fa, barBackground: 0xf4f5fa,
-        scrollerKnob: 0xc3c8dc, scrollerSlot: 0xeceef6, border: 0xdfe2ee,
-        selection: 0xd6daf2, lineHighlight: 0xf3f4fb, activeTab: 0xffffff,
-        selectedControl: 0xe3e6f6, selectedControlText: 0x1a1c2e, inactiveTab: 0xf4f5fa,
-        hover: 0xeaecf7, stripedRow: 0xf9f9fd, activeRow: 0xe3e6f6, foreground: 0x212121,
-        dimText: 0x737a8c, gutter: 0x9094a5, gutterActive: 0x3f51b5, cursor: 0x3f51b5,
-        folderClosed: 0x737a8c, inputBackground: 0xffffff, inputBorder: 0xd5d9e8,
-        inputBorderFocused: 0x3f51b5, toggleActiveBackground: 0xe3e6f6, diffAddedText: 0x2e7d32,
-        diffRemovedText: 0xc62828, raisedSurface: 0xffffff, raisedEdge: 0xd0d4e6,
-        diffAddedBackground: 0xe8f5e9, diffRemovedBackground: 0xffebee,
-        diffAddedWordBackground: 0xc8e6c9, diffRemovedWordBackground: 0xffcdd2, red: 0xc90014,
-        green: 0x007316, yellow: 0x885800, orange: 0x965100, blue: 0x0064b1, purple: 0x7026e1,
-        cyan: 0x006d76, comment: 0x767f91, punct: 0x595959, syntaxType: 0x3b41ed,
-        syntaxFunction: 0x006e63, syntaxKeyword: 0xc40054, syntaxConstant: 0xa34700,
-        syntaxString: 0x007316, syntaxProperty: 0x7026e1,
-        matchLine: (start: \.cursor, end: \.purple))
+    /// Kami's warm paper, ink-blue emphasis and restrained code colours.
+    static let kami = ThemePalette(
+        id: "kami", summary: "light, warm paper and ink-blue accents", isDark: false,
+        editorBackground: 0xf5f4ed, panelBackground: 0xf0eee6, barBackground: 0xf0eee6,
+        scrollerKnob: 0xaca99d, scrollerSlot: 0xe8e6dc, border: 0xd8d5c8,
+        selection: 0xe4ecf5, lineHighlight: 0xf0eee6, activeTab: 0xfaf9f5,
+        selectedControl: 0xe8e6dc, selectedControlText: 0x1b365d, inactiveTab: 0xf0eee6,
+        hover: 0xeae8de, stripedRow: 0xf2f1e9, activeRow: 0xe8e6dc, foreground: 0x3a3a37,
+        dimText: 0x504e49, gutter: 0x696861, gutterActive: 0x1b365d, cursor: 0x1b365d,
+        folderClosed: 0x504e49, inputBackground: 0xfaf9f5, inputBorder: 0xd8d5c8,
+        inputBorderFocused: 0x1b365d, toggleActiveBackground: 0xe8e6dc, diffAddedText: 0x3f5947,
+        diffRemovedText: 0x973b38, raisedSurface: 0xfaf9f5, raisedEdge: 0xd8d5c8,
+        diffAddedBackground: 0xe8ede4, diffRemovedBackground: 0xf0e0d8,
+        diffAddedWordBackground: 0xd4e0d0, diffRemovedWordBackground: 0xe9cfc7, red: 0x973b38,
+        green: 0x3f5947, yellow: 0x705325, orange: 0x8b4513, blue: 0x1b365d, purple: 0x504e49,
+        cyan: 0x3d5366, comment: 0x6b6a64, punct: 0x504e49, syntaxType: 0x30302e,
+        syntaxFunction: 0x30302e, syntaxKeyword: 0x1b365d, syntaxConstant: 0x3d3d3a,
+        syntaxString: 0x504e49, syntaxProperty: 0x3d3d3a,
+        matchLine: (start: \.blue, end: \.purple))
 
-    /// Material You: Material 3's baseline scheme — tonal lavender surfaces and
-    /// a purple primary. Original to Puzzle.
-    static let materialYou = ThemePalette(
-        id: "material-you", summary: "light, lavender tones (Material 3)", isDark: false,
-        editorBackground: 0xfffbff, panelBackground: 0xf3edf7, barBackground: 0xf3edf7,
-        scrollerKnob: 0xcbc3d6, scrollerSlot: 0xece6f0, border: 0xe7e0ec,
-        selection: 0xeaddff, lineHighlight: 0xf6f1fa, activeTab: 0xfffbff,
-        selectedControl: 0xe8def8, selectedControlText: 0x1d192b, inactiveTab: 0xf3edf7,
-        hover: 0xece5f3, stripedRow: 0xf9f5fb, activeRow: 0xe8def8, foreground: 0x1d1b20,
-        dimText: 0x79747e, gutter: 0x968f9e, gutterActive: 0x49454f, cursor: 0x6750a4,
-        folderClosed: 0x79747e, inputBackground: 0xffffff, inputBorder: 0xdcd4e3,
-        inputBorderFocused: 0x6750a4, toggleActiveBackground: 0xe8def8, diffAddedText: 0x386a20,
-        diffRemovedText: 0xb3261e, raisedSurface: 0xffffff, raisedEdge: 0xd6cedf,
-        diffAddedBackground: 0xe8f5e9, diffRemovedBackground: 0xffebee,
-        diffAddedWordBackground: 0xc8e6c9, diffRemovedWordBackground: 0xffcdd2, red: 0xc40005,
-        green: 0x2f6d00, yellow: 0x8f5200, orange: 0x994a00, blue: 0x0064a9, purple: 0x782de6,
-        cyan: 0x006b6c, comment: 0x807b86, punct: 0x5b546a, syntaxType: 0x8f5200,
-        syntaxFunction: 0x0064a9, syntaxKeyword: 0x782de6, syntaxConstant: 0xbe0066,
-        syntaxString: 0x2f6d00, syntaxProperty: 0xbe0068,
-        matchLine: (start: \.cursor, end: \.red))
+    /// Kami's dark surfaces with its muted blue, sand and green code colours.
+    static let kamiDark = ThemePalette(
+        id: "kami-dark", summary: "dark, warm charcoal and muted accents", isDark: true,
+        editorBackground: 0x141413, panelBackground: 0x1e1e1c, barBackground: 0x1e1e1c,
+        scrollerKnob: 0x595850, scrollerSlot: 0x242420, border: 0x3d3d3a,
+        selection: 0x242b33, lineHighlight: 0x21211e, activeTab: 0x292926,
+        selectedControl: 0x30302e, selectedControlText: 0xe0ddd3, inactiveTab: 0x1e1e1c,
+        hover: 0x282824, stripedRow: 0x191918, activeRow: 0x282b2b, foreground: 0xd7d3c8,
+        dimText: 0xa49f93, gutter: 0x8e8a7e, gutterActive: 0xb7cbe1, cursor: 0x84aad6,
+        folderClosed: 0x989386, inputBackground: 0x191917, inputBorder: 0x3d3d3a,
+        inputBorderFocused: 0x84aad6, toggleActiveBackground: 0x30302e, diffAddedText: 0x8cbb91,
+        diffRemovedText: 0xd58982, raisedSurface: 0x30302e, raisedEdge: 0x504e49,
+        diffAddedBackground: 0x202b22, diffRemovedBackground: 0x322321,
+        diffAddedWordBackground: 0x304737, diffRemovedWordBackground: 0x51332f, red: 0xd58982,
+        green: 0x8cbb91, yellow: 0xd6c78c, orange: 0xcbab86, blue: 0x84aad6, purple: 0xb59ccd,
+        cyan: 0x99b6bf, comment: 0x989387, punct: 0xb4b1a6, syntaxType: 0xd6c78c,
+        syntaxFunction: 0xd6c78c, syntaxKeyword: 0x84aad6, syntaxConstant: 0xcbab86,
+        syntaxString: 0x8cbb91, syntaxProperty: 0xb59ccd,
+        matchLine: (start: \.blue, end: \.purple))
 }
