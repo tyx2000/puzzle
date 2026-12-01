@@ -12,6 +12,14 @@
 (null) @constant.builtin
 
 (property_identifier) @property
+(pair key: (string) @string.special.key)
+
+(lexical_declaration
+  kind: "const"
+  (variable_declarator name: (identifier) @constant))
+
+(ternary_expression
+  ["?" ":"] @keyword.conditional.ternary)
 
 (call_expression
   function: (identifier) @function)

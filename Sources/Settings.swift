@@ -10,6 +10,11 @@ final class Settings {
     /// The palette to paint, by `ThemePalette.id`. Saved while Puzzle runs,
     /// it is painted at once, like the fonts.
     var theme = ThemePalette.default.id
+    private var themeOverrides: [String: UInt32] = [:]
+
+    var resolvedTheme: ThemePalette {
+        (ThemePalette.named(theme) ?? .default).overriding(themeOverrides)
+    }
 
     // Editor (buffer) font
     var fontFamily = "Monaco"
@@ -101,6 +106,9 @@ final class Settings {
         \(themes)
           "theme": "\(theme)",
 
+        \(Self.themeOverrideExamples(for: ThemePalette.named(theme) ?? .default,
+                                     overrides: themeOverrides)),
+
           // ── Editor (buffer) text ───────────────────────────────────────────────
 
           // Font family for code in the editor. Any installed font name,
@@ -149,8 +157,8 @@ final class Settings {
         """
     }
 
-    /// Keys we know about; used to detect a settings file written by an older
-    /// build that predates some options.
+    /// Keys checked by the original settings migration. Theme overrides are
+    /// documented separately so adding them preserves existing comments.
     private static let knownKeys = [
         "theme",
         "buffer_font_family", "buffer_font_size", "buffer_font_weight",
@@ -170,32 +178,140 @@ final class Settings {
     /// Refresh the generated choices and retire old theme names in place,
     /// preserving custom settings and comments.
     static func updatedThemeSettings(in text: String) -> String {
-        let ids = ThemePalette.all.map(\.id) + ThemePalette.retiredMaterialIDs
+        let ids = ThemePalette.all.map(\.id) + ThemePalette.retiredThemes.keys.sorted()
         let choices = ids.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
-        let generatedList = #"(?m)^  //   "ayu-dark"[ \t]+[^\r\n]*\r?\n(?:^  //   "(?:\#(choices))"[ \t]+[^\r\n]*\r?\n)*(?=^[ \t]*"theme"[ \t]*:)"#
+        let option = #"^  //   "(?:\#(choices))"[ \t]+[^\r\n]*\r?\n"#
+        let generatedList = #"(?m)(?:\#(option))+(?=^[ \t]*"theme"[ \t]*:)"#
         let newline = text.contains("\r\n") ? "\r\n" : "\n"
         let documented = text.replacingOccurrences(
             of: generatedList, with: themeOptions.joined(separator: newline) + newline,
             options: .regularExpression
         )
-        let retired = ThemePalette.retiredMaterialIDs.map {
-            $0.replacingOccurrences(of: "-", with: "[ _-]+")
-        }.joined(separator: "|")
-        let retiredSetting = #"(?im)^([ \t]*"theme"[ \t]*:[ \t]*)" *(?:\#(retired)) *""#
-        return documented.replacingOccurrences(
-            of: retiredSetting, with: "$1\"\(ThemePalette.paperLight.id)\"", options: .regularExpression
-        )
+        guard let savedTheme = decodedSettings(documented)?["theme"] as? String,
+              let replacement = ThemePalette.replacement(for: savedTheme) else { return documented }
+
+        let escapedName = NSRegularExpression.escapedPattern(for: savedTheme)
+        let themeField = #"(?m)^[ \t]*"theme"[ \t]*:[ \t]*"(\#(escapedName))""#
+        guard let field = try? NSRegularExpression(pattern: themeField) else { return documented }
+        let matches = field.matches(in: documented,
+                                    range: NSRange(documented.startIndex..., in: documented))
+        guard matches.count == 1,
+              let valueRange = Range(matches[0].range(at: 1), in: documented) else { return documented }
+        var migrated = documented
+        migrated.replaceSubrange(valueRange, with: replacement.id)
+        return migrated
+    }
+
+    private static func themeOverrideExamples(for palette: ThemePalette,
+                                              overrides: [String: UInt32] = [:]) -> String {
+        let groups = ThemePalette.colorGroups.map { group in
+            let fields = group.fields.map { field in
+                let override = overrides[field.name]
+                let example = String(format: "#%06X", override ?? palette[keyPath: field.path])
+                let prefix = override == nil ? "// " : ""
+                return "    \(prefix)\"\(field.name)\": \"\(example)\", // \(field.description)"
+            }
+            return (["    // \(group.title)"] + fields).joined(separator: "\n")
+        }.joined(separator: "\n\n")
+        return """
+          // 自定义当前 theme 的配色。示例取自生成时所选的主题。
+          // 去掉要调整的行开头的 //，写入 #RRGGBB。保存后立即生效。
+          // 注释掉的颜色沿用主题，多项末尾的逗号可以保留。
+          "theme_overrides": {
+        \(groups)
+          }
+        """
+    }
+
+    /// Append the colour examples before the object closes, preserving its
+    /// existing values and comments, including a comment after the last key.
+    static func addingThemeOverrideExamples(to text: String) -> String {
+        guard let json = decodedSettings(text), json["theme_overrides"] == nil,
+              let end = lastJSONCharacter(in: text[...]), text[end] == "}",
+              let previous = lastJSONCharacter(in: text[..<end]) else { return text }
+
+        let palette = (json["theme"] as? String).flatMap(ThemePalette.named) ?? .default
+        let newline = text.contains("\r\n") ? "\r\n" : "\n"
+        let examples = themeOverrideExamples(for: palette).replacingOccurrences(of: "\n", with: newline)
+        let split = text.index(after: previous)
+        let comma = json.isEmpty || text[previous] == "," ? "" : ","
+        let prefix = text[..<split] + comma + text[split..<end]
+        let gap = prefix.last?.isNewline == true ? newline : newline + newline
+        let result = "\(prefix)\(gap)\(examples)\(newline)\(text[end...])"
+        return decodedSettings(result) != nil ? result : text
+    }
+
+    /// Last non-whitespace character outside JSON5 strings and comments
+    /// (`// ...`, `/* ... */`, `"..."`, `'...'`).
+    private static func lastJSONCharacter(in text: Substring) -> String.Index? {
+        var stringQuote: Character?
+        var escaped = false
+        var inLineComment = false
+        var inBlockComment = false
+        var lastNonWhitespace: String.Index?
+        var index = text.startIndex
+        while index < text.endIndex {
+            let character = text[index]
+            let next = text.index(after: index)
+            if inLineComment {
+                if character.isNewline { inLineComment = false }
+                index = next
+                continue
+            }
+            if inBlockComment {
+                if character == "*", next < text.endIndex, text[next] == "/" {
+                    inBlockComment = false
+                    index = text.index(after: next)
+                } else {
+                    index = next
+                }
+                continue
+            }
+            if let quote = stringQuote {
+                lastNonWhitespace = index
+                if escaped {
+                    escaped = false
+                } else if character == "\\" {
+                    escaped = true
+                } else if character == quote {
+                    stringQuote = nil
+                }
+                index = next
+                continue
+            }
+            if character == "/", next < text.endIndex {
+                if text[next] == "/" {
+                    inLineComment = true
+                    index = text.index(after: next)
+                    continue
+                }
+                if text[next] == "*" {
+                    inBlockComment = true
+                    index = text.index(after: next)
+                    continue
+                }
+            }
+            if character == "\"" || character == "'" {
+                stringQuote = character
+                lastNonWhitespace = index
+            } else if !character.isWhitespace {
+                lastNonWhitespace = index
+            }
+            index = next
+        }
+        return lastNonWhitespace
     }
 
     /// A file written by an earlier build won't contain options added since, so
     /// those options are invisible and look "missing". Rewrite it with the full
     /// documented set, preserving every value already loaded.
     func upgradeFileIfNeeded() {
-        guard let text = try? String(contentsOf: Self.fileURL, encoding: .utf8) else { return }
+        guard let text = try? String(contentsOf: Self.fileURL, encoding: .utf8),
+              Self.decodedSettings(text) != nil else { return }
         let missing = Self.knownKeys.filter { !text.contains("\"\($0)\"") }
         let retired = Self.retiredKeys.filter { text.contains("\"\($0)\"") }
         guard !missing.isEmpty || !retired.isEmpty || needsAbsoluteLineHeightMigration else {
-            let updated = Self.updatedThemeSettings(in: text)
+            let updated = Self.addingThemeOverrideExamples(to: Self.updatedThemeSettings(in: text))
             if updated != text {
                 try? updated.write(to: Self.fileURL, atomically: true, encoding: .utf8)
             }
@@ -235,7 +351,7 @@ final class Settings {
     /// line. Giving up on such a line left the trailing comment in place and
     /// made the whole file unparseable, which silently reverted every setting.
     static func strippingComments(_ raw: String) -> String {
-        raw.split(separator: "\n", omittingEmptySubsequences: false)
+        raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
             .map { String(strippingComment(in: $0)) }
             .joined(separator: "\n")
     }
@@ -266,17 +382,18 @@ final class Settings {
         return line
     }
 
-    func load() {
+    private static func decodedSettings(_ text: String) -> [String: Any]? {
+        try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .json5Allowed) as? [String: Any]
+    }
+
+    func load(from url: URL = Settings.fileURL) {
         needsAbsoluteLineHeightMigration = false
-        guard let raw = try? String(contentsOf: Self.fileURL, encoding: .utf8) else { return }
-        let stripped = Self.strippingComments(raw)
-        guard let data = stripped.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data),
-              let json = object as? [String: Any] else {
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return }
+        guard let json = Self.decodedSettings(raw) else {
             // Silently keeping the defaults hides a typo: the whole file is
             // ignored and every setting appears to have been forgotten.
             FileHandle.standardError.write(Data(
-                "puzzle: \(Self.fileURL.path) is not valid JSON; keeping current settings\n".utf8))
+                "puzzle: \(url.path) is not valid JSON; keeping current settings\n".utf8))
             return
         }
         apply(json)
@@ -301,6 +418,7 @@ final class Settings {
                     "puzzle: no theme named \"\(v)\"; keeping \(theme)\n".utf8))
             }
         }
+        themeOverrides = Self.colorOverrides(in: json["theme_overrides"] as? [String: Any] ?? [:])
         if let v = json["buffer_font_family"] as? String, !v.isEmpty { fontFamily = v }
         if let v = number("buffer_font_size"), v >= 6, v <= 72 { fontSize = v }
         // Weights are CSS-style: 400 is regular, 700 bold. Validated like every
@@ -339,6 +457,26 @@ final class Settings {
                 needsAbsoluteLineHeightMigration = true
             }
         }
+    }
+
+    private static func colorOverrides(in raw: [String: Any]) -> [String: UInt32] {
+        guard !raw.isEmpty else { return [:] }
+        var colors: [String: UInt32] = [:]
+        for group in ThemePalette.colorGroups {
+            for field in group.fields {
+                guard let entry = raw[field.name] else { continue }
+                let value = (entry as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let digits = value.hasPrefix("#") ? value.dropFirst() : value[...]
+                guard digits.count == 6, digits.allSatisfy(\.isHexDigit),
+                      let color = UInt32(digits, radix: 16) else {
+                    FileHandle.standardError.write(Data(
+                        "puzzle: theme_overrides.\(field.name) expects #RRGGBB\n".utf8))
+                    continue
+                }
+                colors[field.name] = color
+            }
+        }
+        return colors
     }
 
     /// Resolve a UI font. `size` is interpreted relative to a 12pt baseline so

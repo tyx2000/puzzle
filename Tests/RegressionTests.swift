@@ -77,9 +77,20 @@ enum RegressionTests {
         }
         if CommandLine.arguments.contains("--scope-drawing-regressions") {
             try testActivePairTintedAndLined()
+            try testActivePairRunsDownTheGuide()
             try testActivePairIsOneFlowingLine()
             try testActivePairDrawsInOneStroke()
-            print("Scope drawing regression tests passed (3)")
+            print("Scope drawing regression tests passed (4)")
+            return
+        }
+        if CommandLine.arguments.contains("--theme-regressions") {
+            try testDefaultTheme()
+            try testThemeSetting()
+            try testLightThemesReadClearly()
+            try testThemeOverrideSettings()
+            try testSettingsColorSwatchesAndPicker()
+            try testSavedThemeAppliesAtOnce()
+            print("Theme regression tests passed (6)")
             return
         }
         if CommandLine.arguments.contains("--commit-file-reveal-regressions") {
@@ -371,9 +382,11 @@ enum RegressionTests {
         try testDraggingAScrollerLightsNothing()
         try testCodeLightsTheLineUnderThePointer()
         try testAFileOpenedAtItsStartShowsItsTop()
-        try testAyuDarkTheme()
+        try testDefaultTheme()
         try testThemeSetting()
         try testLightThemesReadClearly()
+        try testThemeOverrideSettings()
+        try testSettingsColorSwatchesAndPicker()
         try testSavedThemeAppliesAtOnce()
         try testDiffHeaderStepsThroughChanges()
         try testDiffStepsAcrossFiles()
@@ -1400,17 +1413,11 @@ enum RegressionTests {
                    "the match underline does not separate from the editor")
         try expect(abs(luma(Theme.matchUnderline) - luma(Theme.panelBackground)) > 0.1,
                    "the match underline does not separate from the panel")
-        guard let rule = Theme.matchUnderline.usingColorSpace(.sRGB),
-              let currentRule = Theme.currentMatchUnderline.usingColorSpace(.sRGB) else {
-            throw Failure(description: "match colours are not sRGB")
-        }
-        try expect(rule.redComponent > 0.6
-                    && rule.redComponent > rule.greenComponent + 0.2
-                    && rule.redComponent > rule.blueComponent + 0.2,
-                   "the match underline is not red")
-        try expect(currentRule.redComponent > 0.6 && currentRule.greenComponent > 0.5
-                    && currentRule.blueComponent < currentRule.greenComponent - 0.2,
-                   "the current-match underline is not yellow")
+        try expect(sameColor(Theme.matchUnderline, Theme.red)
+                    && sameColor(Theme.currentMatchUnderline, Theme.yellow),
+                   "match underlines do not use the theme's red and yellow accents")
+        try expect(abs(luma(Theme.currentMatchUnderline) - luma(Theme.editorBackground)) > 0.1,
+                   "the current-match underline does not separate from the editor")
 
         let textView = PuzzleTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
         // Real documents carry the theme's paragraph style, which is what makes
@@ -4266,6 +4273,26 @@ enum RegressionTests {
                    "the line does not run where its column's guide would")
         try expect(literal.ends[1].minX > literal.line.guideX + 3,
                    "a closing bracket after its line's content was stretched back to the line")
+
+        let ternary = try scope("""
+            function linkCard() {
+              const props = url
+                ? {
+                    href: url,
+                    target: "_blank",
+                  }
+                : {};
+              return props;
+            }
+            """, opening: "? {", closing: "\n      }")
+        let sharedEdge = text.indentGuideX(columns: 6) + 0.5
+        try expect(ternary.line.openingRing?.minX == sharedEdge
+                    && ternary.line.closingRing?.minX == sharedEdge
+                    && ternary.line.guideX == sharedEdge
+                    && ternary.line.path.boundingBoxOfPath.minX == sharedEdge,
+                   "the ternary's aligned braces do not share a vertical guide")
+        try expect(guided(ternary, columns: 4) && !guided(ternary, columns: 6),
+                   "the matched pair replaced the wrong indent guide: \(ternary.guides)")
     }
 
     /// Over several rows the active pair's line is one line: round the
@@ -5521,7 +5548,14 @@ enum RegressionTests {
         // Inside a capture, the smaller capture is the one that shows: the
         // number in a template string is a number, not more of the string.
         let nested = directory.appendingPathComponent("nested.ts")
-        try Data("const s = `a ${42} b`;\n".utf8).write(to: nested)
+        let example = """
+            const label = `a ${42} b`;
+            const props = enabled
+              ? { 'aria-label': label, value: 'ready' }
+              : {};
+            function describe() { return props; }
+            """
+        try Data(example.utf8).write(to: nested)
         let script = Document(url: nested)
         service.highlight(script)
         let number = (script.text as NSString).range(of: "42").location
@@ -5529,6 +5563,21 @@ enum RegressionTests {
                                                       effectiveRange: nil) as? NSColor,
                              Theme.syntaxConstant),
                    "the template string's colour covered the number inside it")
+        let syntaxChecks = [
+            ("const", Theme.syntaxKeyword), ("props", Theme.syntaxConstant),
+            ("?", Theme.syntaxKeyword), (": {}", Theme.syntaxKeyword),
+            ("aria-label", Theme.syntaxProperty), ("ready", Theme.syntaxString),
+            ("describe", Theme.syntaxFunction),
+        ]
+        for (token, color) in syntaxChecks {
+            let start = (example as NSString).range(of: token).location
+            let attributes = script.storage.attributes(at: start, effectiveRange: nil)
+            try expect(sameColor(attributes[.foregroundColor] as? NSColor, color),
+                       "the TypeScript token \(token) has the wrong color")
+            try expect(attributes[.font] as? NSFont == Theme.editorFont()
+                        && attributes[.strokeWidth] == nil,
+                       "highlighting \(token) changed the glyph style")
+        }
 
         let text = document.storage.mutableString
         func edit(_ range: NSRange, _ replacement: String) {
@@ -9394,18 +9443,21 @@ enum RegressionTests {
         while Date() < ends {
             RunLoop.main.run(until: Date().addingTimeInterval(0.004))
             guard let row = tree.activeHighlightedRow,
-                  let view = tree.outlineViewForTesting.rowView(atRow: row, makeIfNecessary: false),
+                  let view = tree.outlineViewForTesting.rowView(atRow: row, makeIfNecessary: false) as? FlatRowView,
                   let layer = view.layer else { continue }
             frames += 1
             let covering = [layer] + (layer.sublayers ?? []).filter {
                 $0.frame.width >= view.bounds.width - 1 && $0.backgroundColor != nil
             }
-            for cover in covering {
+            let selection = view.selectionBackgroundLayerForTesting
+            for cover in covering where cover !== selection {
                 let colour = cover.backgroundColor.flatMap { NSColor(cgColor: $0) }
                 try expect(sameColor(colour, Theme.panelBackground),
                            "a layer over the active row showed \(String(describing: colour)) during the reload")
             }
-            try expect((view as? FlatRowView)?.selectionBackgroundRectForTesting == view.bounds,
+            let selectionGround = selection?.backgroundColor.flatMap { NSColor(cgColor: $0) }
+            try expect(view.selectionBackgroundRectForTesting == view.bounds
+                        && sameColor(selectionGround, Theme.editorBackground),
                        "the active row lost its background during the reload")
         }
         try expect(frames > 0, "the active row was never on screen")
@@ -10132,19 +10184,19 @@ enum RegressionTests {
             return true
         }
         guard let tiff = canvas.tiffRepresentation,
-              let drawn = NSBitmapImageRep(data: tiff) else {
+              let drawn = NSBitmapImageRep(data: tiff),
+              let ground = drawn.colorAt(x: 0, y: 0)?.usingColorSpace(.sRGB) else {
             throw Failure(description: "the symbol would not render")
         }
         let scale = CGFloat(drawn.pixelsWide) / 32
-        // The ground is near black; anything carrying the tint reads far above
-        // it in red.
+        // A tinted pixel departs from the panel colour drawn outside the symbol.
         var inked = 0
         var clear = 0
         for x in Int(box.minX * scale)..<Int(box.maxX * scale) {
             for y in Int(box.minY * scale)..<Int(box.maxY * scale) {
                 guard let colour = drawn.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)
                 else { continue }
-                if colour.redComponent > 0.5 { inked += 1 } else { clear += 1 }
+                if sameColor(colour, ground) { clear += 1 } else { inked += 1 }
             }
         }
         try expect(inked > 0, "the tinted symbol drew nothing")
@@ -10205,8 +10257,7 @@ enum RegressionTests {
         }
     }
 
-    /// The scrollbar knob comes from the theme: AppKit's dark-mode grey is the
-    /// brightest thing on a window this dark.
+    /// The themed scrollbar knob should be visible without competing with text.
     private static func testScrollersFollowTheTheme() throws {
         func luminance(_ color: NSColor) -> CGFloat {
             guard let c = color.usingColorSpace(.sRGB) else { return 0 }
@@ -10215,11 +10266,10 @@ enum RegressionTests {
 
         let knob = luminance(Theme.scrollerKnob)
         let editor = luminance(Theme.editorBackground)
-        try expect(knob > editor + 0.02,
+        let knobDistance = abs(knob - editor)
+        try expect(knobDistance > 0.02,
                    "the knob does not separate from the surface behind it")
-        try expect(knob < 0.25,
-                   "the knob is brighter than anything else on the window: \(knob)")
-        try expect(luminance(Theme.foreground) - knob > 0.3,
+        try expect(abs(luminance(Theme.foreground) - editor) - knobDistance > 0.3,
                    "the knob competes with the text for attention")
 
         // The knob lies across the whole scroller, wherever AppKit puts it
@@ -10237,9 +10287,8 @@ enum RegressionTests {
         try expect(horizontal == NSRect(x: 40, y: 0, width: 60, height: PuzzleScroller.thickness),
                    "a horizontal knob does not lie across its scroller: \(horizontal)")
 
-        // It is what gets painted: over the code's own surface, paler than
-        // the theme's knob yet apart from that surface; stronger under the
-        // pointer, and the theme's knob itself while held.
+        // The painted knob has a subtle contrast at rest, gains contrast under
+        // the pointer and uses the theme's full knob colour while held.
         let surface = luminance(Theme.editorBackground)
         let shades = [PuzzleScroller.KnobState.resting, .hovered, .dragged].map {
             PuzzleScroller.knobColourForTesting(over: Theme.editorBackground, state: $0)
@@ -10248,9 +10297,12 @@ enum RegressionTests {
         guard let resting = shades[0], let hovered = shades[1], let dragged = shades[2] else {
             throw Failure(description: "the scroller drew nothing")
         }
-        try expect(resting > surface + 0.01 && resting < knob - 0.01,
-                   "the knob at rest is not pale: \(resting) between \(surface) and \(knob)")
-        try expect(resting < hovered && hovered < dragged,
+        let restingDistance = abs(resting - surface)
+        let hoveredDistance = abs(hovered - surface)
+        let draggedDistance = abs(dragged - surface)
+        try expect(restingDistance > 0.01 && restingDistance < knobDistance - 0.01,
+                   "the knob at rest is too faint or too strong: \(resting)")
+        try expect(restingDistance < hoveredDistance && hoveredDistance < draggedDistance,
                    "rest, hover and hold look alike: \(resting) \(hovered) \(dragged)")
         try expect(abs(dragged - knob) < 0.08,
                    "the held knob painted \(dragged) against the theme's \(knob)")
@@ -11022,8 +11074,9 @@ enum RegressionTests {
     /// The default palette, fixed for the run: nothing follows the system
     /// appearance, and the tests never load a settings file before the palette
     /// is first read, so its tokens can be asserted outright.
-    private static func testAyuDarkTheme() throws {
-        try expect(Theme.palette.id == "ayu-dark",
+    private static func testDefaultTheme() throws {
+        let palette = ThemePalette.default
+        try expect(Theme.palette.id == palette.id,
                    "the tests are not painting the default palette: \(Theme.palette.id)")
         // A colour is one value, not an appearance-dependent one: views cache
         // what they are built with, and a dynamic colour would resolve against
@@ -11032,14 +11085,10 @@ enum RegressionTests {
             try expect(colour.usingColorSpace(.sRGB) != nil,
                        "a palette colour does not resolve on its own: \(colour)")
         }
-        // The code area is the panel's surface, and the active line is the
-        // tree's active row, so the editor and the panel read as one.
-        try expect(sameColor(Theme.editorBackground, Theme.panelBackground),
-                   "the code area does not match the file-tree panel")
-        try expect(sameColor(Theme.lineHighlight, Theme.activeRow),
-                   "the active line does not match the tree's selected row")
-        // The active tab is the one surface that must stay distinct: the tab
-        // strip already uses the panel colour.
+        try expect(sameColor(Theme.editorBackground, hexColor(palette.editorBackground))
+                    && sameColor(Theme.panelBackground, hexColor(palette.panelBackground)),
+                   "the window does not use the default editor and sidebar surfaces")
+        // Paper Light gives its active tab a distinct surface.
         try expect(!sameColor(Theme.activeTab, Theme.barBackground),
                    "the active tab vanished into the tab strip")
         // Every panel boundary is the same 1pt line: the border colour taken
@@ -11052,9 +11101,8 @@ enum RegressionTests {
         // The indent guides — the tree's and the code's — are one strength:
         // half the gutter colour, taken back as far as a divider.
         try expect(abs(TreeRowView.guideColour.alphaComponent - 0.5 * 0.35) < 0.001
-                    && abs(PuzzleTextView.indentGuideAlpha - 0.5 * 0.35) < 0.001,
-                   "the indent guides are at \(TreeRowView.guideColour.alphaComponent) in the tree "
-                     + "and \(PuzzleTextView.indentGuideAlpha) in the code, not both 0.175")
+                    && abs(Theme.indentGuide.alphaComponent - 0.5 * 0.35) < 0.001,
+                   "the tree and editor indent guides do not use 0.175 alpha")
         for palette in ThemePalette.all {
             func channels(_ v: UInt32) -> [Double] { [16, 8, 0].map { Double((v >> UInt32($0)) & 0xff) } }
             let ground = channels(palette.panelBackground)
@@ -11065,18 +11113,14 @@ enum RegressionTests {
             try expect(palette.divider != palette.border,
                        "\(palette.id)'s divider is as strong as its outlines")
         }
-        try expect(sameColor(Theme.foreground, hexColor(0xbfbdb6)),
-                   "the editor foreground is not Ayu's")
-        // Types are blue and calls yellow here, the reverse of most palettes —
-        // which is why the tokens name the role and not the hue.
-        try expect(sameColor(Theme.syntaxType, hexColor(0x39bae6))
-                    && sameColor(Theme.syntaxFunction, hexColor(0xffb454)),
-                   "the syntax roles are not Ayu's")
-        // Strings and properties keep Ayu's green and red: their roles are
-        // new, the colours are not.
-        try expect(sameColor(Theme.syntaxString, Theme.green)
-                    && sameColor(Theme.syntaxProperty, Theme.red),
-                   "Ayu Dark's strings or properties changed colour")
+        try expect(sameColor(Theme.foreground, hexColor(palette.foreground)),
+                   "the editor does not use the default foreground")
+        try expect(sameColor(Theme.syntaxType, hexColor(palette.syntax.type))
+                    && sameColor(Theme.syntaxFunction, hexColor(palette.syntax.function)),
+                   "types or functions lost their default syntax roles")
+        try expect(sameColor(Theme.syntaxString, hexColor(palette.syntax.string))
+                    && sameColor(Theme.syntaxProperty, hexColor(palette.syntax.property)),
+                   "strings or properties lost their default syntax roles")
         // The sidebar/editor split takes the colour directly…
         try expect(sameColor(PuzzleSplitView().dividerColor, Theme.divider),
                    "the split did not take its divider colour from the theme")
@@ -11098,16 +11142,27 @@ enum RegressionTests {
     /// things the compiler cannot check.
     private static func testThemeSetting() throws {
         let ids = ThemePalette.all.map(\.id)
-        try expect(ids == ["ayu-dark", "ayu-light", "github-light", "paper-light", "kami", "kami-dark"]
-                    && ThemePalette.default.id == "ayu-dark",
+        try expect(ids == ["github-light", "paper-light", "paper-bright", "paper-warm",
+                           "paper-gray", "split-white"] && ThemePalette.default.id == "paper-light",
                    "the palettes on offer changed: \(ids)")
         try expect(Set(ids).count == ids.count, "two palettes share an id")
-        try expect(ThemePalette.all.filter(\.isDark).map(\.id) == ["ayu-dark", "kami-dark"],
-                   "a palette asks AppKit for the wrong side")
+        try expect(ThemePalette.all.allSatisfy { !$0.isDark },
+                   "a light palette asks AppKit for dark chrome")
+        let surfaces: [(ThemePalette, UInt32, UInt32)] = [
+            (.paperBright, 0xfbf9f6, 0xfbf9f6), (.paperWarm, 0xf7f4ed, 0xf7f4ed),
+            (.paperGray, 0xf3f1ec, 0xf3f1ec), (.splitWhite, 0xffffff, 0xfbfbfb),
+        ]
+        for (palette, editor, sidebar) in surfaces {
+            try expect(palette.editorBackground == editor && palette.panelBackground == sidebar
+                        && palette.barBackground == sidebar,
+                       "\(palette.id) does not match the approved editor and sidebar colours")
+        }
         // The way Zed writes a theme's name works too.
-        for (written, id) in [("ayu-light", "ayu-light"), ("Ayu Light", "ayu-light"),
+        for (written, id) in [("Ayu Dark", "paper-light"), ("Ayu Light", "paper-bright"),
                               ("GITHUB_LIGHT", "github-light"), (" github light ", "github-light"),
-                              ("Paper Light", "paper-light"), ("Kami", "kami"), ("Kami Dark", "kami-dark"),
+                              ("Paper Light", "paper-light"), ("Paper Warm", "paper-warm"),
+                              ("Split White", "split-white"), ("Kami", "paper-warm"),
+                              ("Kami Dark", "paper-light"),
                               ("Material Teal", "paper-light"), ("MATERIAL_INDIGO", "paper-light"),
                               ("material-you", "paper-light")] {
             try expect(ThemePalette.named(written)?.id == id,
@@ -11117,19 +11172,22 @@ enum RegressionTests {
 
         let oldSettings = """
         {
-          // Keep my comment about Material You.
+          // Preserve my note about the old theme.
           //   "ayu-dark"        dark, warm accents
-          //   "material-you"    light, lavender tones
-          "theme": " Material_You ", // prefer light
-          "example": "material-you"
+          //   "kami"            light, warm paper
+          //   "kami-dark"       dark, warm charcoal
+          "theme": " Kami ", // prefer warm paper
+          "example": {
+            "theme": "material-you"
+          }
         }
         """
         let updated = Settings.updatedThemeSettings(in: oldSettings)
-        try expect(updated.contains("//   \"kami\"") && updated.contains("//   \"kami-dark\"")
-                    && !updated.contains("//   \"material-you\"")
-                    && updated.contains("\"theme\": \"paper-light\", // prefer light")
-                    && updated.contains("// Keep my comment about Material You.")
-                    && updated.contains("\"example\": \"material-you\""),
+        try expect(updated.contains("//   \"paper-warm\"") && updated.contains("//   \"split-white\"")
+                    && ThemePalette.retiredThemes.keys.allSatisfy { !updated.contains("//   \"\($0)\"") }
+                    && updated.contains("\"theme\": \"paper-warm\", // prefer warm paper")
+                    && updated.contains("// Preserve my note about the old theme.")
+                    && updated.contains("    \"theme\": \"material-you\""),
                    "retiring a theme changed custom settings or left stale choices")
         try expect(Settings.updatedThemeSettings(in: updated) == updated,
                    "refreshing the theme choices twice changed the settings")
@@ -11187,50 +11245,68 @@ enum RegressionTests {
         try expect(object["theme"] as? String == "github-light",
                    "the written theme does not read back: \(String(describing: object["theme"]))")
 
-        // Strings and properties are painted through their roles.
-        try expect(sameColor(SyntaxHighlighter.color(for: "string"), Theme.syntaxString)
-                    && sameColor(SyntaxHighlighter.color(for: "property"), Theme.syntaxProperty),
-                   "strings or properties do not take their syntax roles")
+        try expect(sameColor(SyntaxHighlighter.color(for: "string"), Theme.syntaxString),
+                   "strings do not take their syntax role")
+        for capture in ["property", "field", "variable.member", "string.special.key"] {
+            try expect(sameColor(SyntaxHighlighter.color(for: capture), Theme.syntaxProperty),
+                       "\(capture) does not take the property syntax role")
+        }
         // Setting a name is not saving the file: nothing repainted.
         try expect(Theme.palette.id == painted,
                    "changing the setting repainted without a save: \(Theme.palette.id)")
     }
 
-    /// Every light palette's code reads clearly: thin dark strokes on white read
-    /// lighter than the same contrast on black, and Ayu Light's own colours sat
-    /// at 2:1 or less, a haze over the code. Each colour code is painted in —
-    /// the syntax roles and the hues the colour table also uses — meets the
-    /// palettes' own `minimumContrast` against the code area, comments and
-    /// line numbers their lower bars, and diff text the band it sits on.
+    /// Check readability on code and diff surfaces and separation between syntax roles.
     private static func testLightThemesReadClearly() throws {
+        func channels(_ color: UInt32) -> [Int] {
+            [16, 8, 0].map { Int((color >> $0) & 0xff) }
+        }
         func contrast(_ a: UInt32, _ b: UInt32) -> Double {
             func luminance(_ v: UInt32) -> Double {
-                let channels = [(v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff].map { c -> Double in
+                let linear = channels(v).map { c -> Double in
                     let x = Double(c) / 255
                     return x <= 0.03928 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4)
                 }
-                return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+                return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
             }
             let (l1, l2) = (luminance(a), luminance(b))
             return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
         }
         let minimum = ThemePalette.minimumContrast
-        let code: [(String, KeyPath<ThemePalette, UInt32>)] = [
-            ("keyword", \.syntaxKeyword), ("function", \.syntaxFunction), ("type", \.syntaxType),
-            ("constant", \.syntaxConstant), ("string", \.syntaxString),
-            ("property", \.syntaxProperty), ("operator/escape", \.cyan),
+        let syntax: [(String, KeyPath<ThemePalette, UInt32>)] = [
+            ("keyword", \.syntax.keyword), ("function", \.syntax.function), ("type", \.syntax.type),
+            ("constant", \.syntax.constant), ("string", \.syntax.string),
+            ("property", \.syntax.property),
+        ]
+        let code = syntax + [
+            ("operator/escape", \.cyan),
             ("tag/label", \.red), ("attribute/title", \.yellow), ("orange", \.orange),
             ("link", \.blue), ("purple", \.purple), ("green", \.green),
             ("punctuation", \.punct),
         ]
         let light = ThemePalette.all.filter { !$0.isDark }
-        try expect(light.count == 4, "the light palettes changed: \(light.map(\.id))")
         for palette in light {
             let ground = palette.editorBackground
             for (role, path) in code {
                 let ratio = contrast(palette[keyPath: path], ground)
                 try expect(ratio >= minimum.code,
                            "\(palette.id)'s \(role) reads at \(String(format: "%.2f", ratio)):1")
+            }
+            for (index, (role, path)) in syntax.enumerated() {
+                let color = palette[keyPath: path]
+                let rgb = channels(color)
+                try expect((rgb.max() ?? 0) - (rgb.min() ?? 0) >= 80,
+                           "\(palette.id)'s \(role) is too close to gray ink")
+                for (other, otherPath) in syntax.prefix(index) {
+                    let differences = zip(rgb, channels(palette[keyPath: otherPath])).map { abs($0 - $1) }
+                    try expect((differences.max() ?? 0) >= 64,
+                               "\(palette.id)'s \(role) and \(other) use similar colors")
+                }
+                try expect(contrast(color, palette.stripedRow) >= minimum.code
+                            && contrast(color, palette.lineHighlight) >= minimum.code,
+                           "\(palette.id)'s \(role) is too faint on a shaded line")
+                try expect(contrast(color, palette.selection) >= 4.5,
+                           "\(palette.id)'s \(role) is too faint on the selection")
             }
             let checks: [(String, Double, Double)] = [
                 ("comments", contrast(palette.comment, ground), minimum.comment),
@@ -11248,18 +11324,6 @@ enum RegressionTests {
         }
         // Comments stay a step back from the code they annotate.
         try expect(minimum.comment < minimum.code, "comments are asked to read as loud as code")
-        // And no deeper than they need be: held far over the floor, every hue
-        // on white goes so dark that the highlighting reads as one grey. The
-        // middle of each palette's syntax colours stays light enough to be
-        // seen as colour.
-        let hues = code.filter { $0.0 != "punctuation" }.map(\.1)
-        // Kami intentionally uses warm ink for several code roles.
-        for palette in light where palette.id != ThemePalette.kami.id {
-            let ratios = hues.map { contrast(palette[keyPath: $0], palette.editorBackground) }.sorted()
-            let middle = ratios[ratios.count / 2]
-            try expect(middle <= 6.5, "\(palette.id)'s syntax colours are dark, a grey "
-                       + "over the code: the middle one reads at \(String(format: "%.2f", middle)):1")
-        }
         // The line between a matched pair marks the code, it is not code: every
         // palette's two line hues stay well under what the code itself is read
         // at — at the code's own contrast the line shouted over what it
@@ -11267,7 +11331,7 @@ enum RegressionTests {
         // never taken for one more of them.
         for palette in ThemePalette.all {
             let ground = palette.editorBackground
-            let alpha = Double(PuzzleTextView.indentGuideAlpha)
+            let alpha = ThemePalette.indentGuideStrength
             let guide = [16, 8, 0].reduce(UInt32(0)) { mixed, shift in
                 let over = Double((palette.gutter >> UInt32(shift)) & 0xff) * alpha
                     + Double((ground >> UInt32(shift)) & 0xff) * (1 - alpha)
@@ -11283,6 +11347,276 @@ enum RegressionTests {
                             + "is not plainly over its guides at \(String(format: "%.2f", guides)):1")
             }
         }
+    }
+
+    private static func testThemeOverrideSettings() throws {
+        let fields = ThemePalette.colorGroups.flatMap(\.fields)
+        try expect(fields.count == 52 && Set(fields.map(\.name)).count == 52,
+                   "the settings do not expose 52 distinct colour fields")
+
+        let old = """
+        // keep the note before the object
+        {
+          "theme": "github-light",
+          "buffer_font_family": "Mono // Text", // keep this choice
+          "custom_option": {"flag": true} // keep the last note
+        } // keep the end note
+        """.replacingOccurrences(of: "\n", with: "\r\n")
+        let documented = Settings.addingThemeOverrideExamples(to: old)
+        try expect(documented.contains("\"buffer_font_family\": \"Mono // Text\", // keep this choice")
+                    && documented.contains("\"custom_option\": {\"flag\": true}, // keep the last note")
+                    && documented.contains("} // keep the end note")
+                    && !documented.replacingOccurrences(of: "\r\n", with: "").contains("\n"),
+                   "adding colour examples changed existing values, comments, or line endings")
+        try expect(Settings.addingThemeOverrideExamples(to: documented) == documented,
+                   "a second migration added another theme_overrides object")
+
+        let json5Cases = [
+            // Trailing comma followed by a block comment before the closing brace.
+            """
+            {
+              "theme": "github-light", /* keep trailing block note */
+            }
+            """,
+            // Block comment containing // before the closing brace (no trailing comma).
+            """
+            {
+              "theme": "github-light"
+              /* https://example.com */
+            }
+            """,
+            // Single-quoted string containing // as the final value.
+            """
+            {
+              "theme": "github-light",
+              "buffer_font_family": 'Mono // Text'
+            }
+            """,
+        ]
+        for source in json5Cases {
+            let migrated = Settings.addingThemeOverrideExamples(to: source)
+            let parsed = try JSONSerialization.jsonObject(
+                with: Data(migrated.utf8), options: .json5Allowed) as? [String: Any]
+            try expect(parsed?["theme"] as? String == "github-light"
+                        && (parsed?["theme_overrides"] as? [String: Any])?.isEmpty == true,
+                       "JSON5 migration produced invalid or incomplete settings:\n\(migrated)")
+            try expect(Settings.addingThemeOverrideExamples(to: migrated) == migrated,
+                       "JSON5 migration was not idempotent")
+        }
+
+        let directory = try temporaryDirectory("theme-override-settings")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("settings.json")
+        let settings = Settings()
+        let base = ThemePalette.githubLight
+        func load(_ text: String) throws {
+            try text.write(to: file, atomically: true, encoding: .utf8)
+            settings.load(from: file)
+        }
+        try load(documented)
+        try expect(settings.theme == base.id && settings.fontFamily == "Mono // Text"
+                    && settings.resolvedTheme.appliedOverrides.isEmpty,
+                   "the commented examples changed the existing settings")
+
+        var enabled = documented
+        var expected: [String: UInt32] = [:]
+        for (index, field) in fields.enumerated() {
+            let example = String(format: "#%06X", base[keyPath: field.path])
+            let line = "// \"\(field.name)\": \"\(example)\", // \(field.description)"
+            try expect(documented.contains(line), "missing colour example for \(field.name)")
+            let color = 0x102030 + UInt32(index) * 0x010101
+            expected[field.name] = color
+            enabled = enabled.replacingOccurrences(of: line, with:
+                "\"\(field.name)\": \"\(String(format: "#%06x", color))\", // \(field.description)")
+        }
+        try load(enabled)
+        let configured = settings.resolvedTheme
+        try expect(configured.appliedOverrides == expected, "uncommenting the examples lost colour values")
+        for field in fields {
+            try expect(configured[keyPath: field.path] == expected[field.name],
+                       "\(field.name) did not set its palette colour")
+        }
+        try expect(configured.indentGuideInk.alpha == 1,
+                   "the explicit indent guide colour is not drawn at full opacity")
+        try expect(Settings.addingThemeOverrideExamples(to: enabled) == enabled,
+                   "migration changed active overrides")
+
+        try load("""
+        {
+          "theme": "paper-warm",
+          "theme_overrides": {
+            "syntax_keyword": "334a5b",
+            "syntax_type": "#12345",
+            "foreground": 10,
+            "unknown_colour": "#101010",
+          },
+        }
+        """)
+        let partial = settings.resolvedTheme
+        try expect(partial.appliedOverrides == ["syntax_keyword": 0x334a5b]
+                    && partial.syntax.keyword == 0x334a5b
+                    && partial.syntax.type == ThemePalette.paperWarm.syntax.type
+                    && partial.foreground == ThemePalette.paperWarm.foreground
+                    && partial.divider == ThemePalette.paperWarm.divider,
+                   "invalid or absent overrides did not use the selected base theme")
+        try load(old)
+        try expect(settings.resolvedTheme.appliedOverrides.isEmpty
+                    && settings.resolvedTheme.syntax.keyword == base.syntax.keyword,
+                   "removing the overrides did not restore the base colours")
+    }
+
+    /// Colour fields in settings.json render clickable preview swatches before
+    /// the key and update (or uncomment) the field when a new colour is picked.
+    private static func testSettingsColorSwatchesAndPicker() throws {
+        let documented = Settings().documentedContentsForTesting
+        let parsedDefault = SettingsColorSwatch.parse(text: documented)
+        try expect(parsedDefault.count == 52,
+                   "expected 52 swatches in default settings, got \(parsedDefault.count)")
+        try expect(parsedDefault.allSatisfy(\.isCommented),
+                   "default documented examples should be marked commented")
+
+        let sample = """
+        {
+          "theme": "github-light",
+          "syntax_keyword": "#AAAAAA",
+          "theme_overrides": {
+            /*
+            "syntax_constant": "#111111",
+            */
+            // "syntax_keyword": "#B1004D", // 关键字和三元运算符
+            "syntax_keyword": "#FF00AA", // 生效覆盖
+            // "syntax_type": "#924100", // 类型名和构造器
+            "unknown_key": "#112233",
+            "syntax_string": "#12345"
+          }
+        }
+        """
+        let swatches = SettingsColorSwatch.parse(text: sample)
+        try expect(swatches.count == 3, "expected 3 valid colour swatches inside theme_overrides, got \(swatches.count)")
+        try expect(swatches[0].fieldName == "syntax_keyword" && swatches[0].occurrence == 0
+                    && swatches[0].isCommented && swatches[0].rgb == 0xB1004D,
+                   "first swatch did not parse commented syntax_keyword")
+        try expect(swatches[1].fieldName == "syntax_keyword" && swatches[1].occurrence == 1
+                    && !swatches[1].isCommented && swatches[1].rgb == 0xFF00AA,
+                   "second swatch did not distinguish active duplicate syntax_keyword")
+        try expect(swatches[2].fieldName == "syntax_type" && swatches[2].occurrence == 0
+                    && swatches[2].isCommented && swatches[2].rgb == 0x924100,
+                   "third swatch did not parse commented syntax_type")
+
+        // Render an actual PuzzleTextView and verify swatch placement, hit-test, and painted pixels.
+        let dir = try temporaryDirectory("settings-color-swatches")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileA = dir.appendingPathComponent("settingsA.json")
+        let fileB = dir.appendingPathComponent("settingsB.json")
+        try sample.write(to: fileA, atomically: true, encoding: .utf8)
+        try sample.write(to: fileB, atomically: true, encoding: .utf8)
+
+        let paneA = EditorPaneViewController()
+        paneA.settingsFileURLOverrideForTesting = fileA
+        let paneB = EditorPaneViewController()
+        paneB.settingsFileURLOverrideForTesting = fileB
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        defer {
+            paneA.prepareForClose()
+            paneB.prepareForClose()
+            NSColorPanel.shared.orderOut(nil)
+            window.close()
+        }
+        window.contentView = paneA.view
+        paneA.view.frame = NSRect(x: 0, y: 0, width: 480, height: 300)
+        paneA.view.layoutSubtreeIfNeeded()
+        paneA.open(url: fileA)
+
+        let tv = paneA.textViewForTesting
+        tv.backgroundColor = .white
+        tv.layoutManager?.ensureLayout(for: tv.textContainer!)
+        try expect(tv.showsSettingsColorSwatches && tv.settingsColorSwatches.count == 3,
+                   "opening settings file did not enable and parse colour swatches")
+
+        guard let activeRect = tv.settingsColorSwatchRect(for: tv.settingsColorSwatches[1]) else {
+            throw Failure(description: "settingsColorSwatchRect returned nil for active swatch")
+        }
+        let center = NSPoint(x: activeRect.midX, y: activeRect.midY)
+        try expect(tv.settingsColorSwatchIndex(at: center) == 1,
+                   "swatch hit-test did not return index 1 at \(center)")
+        try expect(activeRect.width >= 9 && activeRect.height >= 9,
+                   "swatch rect too small: \(activeRect)")
+
+        let rep = tv.bitmapImageRepForCachingDisplay(in: tv.bounds)!
+        tv.cacheDisplay(in: tv.bounds, to: rep)
+        let px = Int((activeRect.midX * CGFloat(rep.pixelsWide) / tv.bounds.width).rounded())
+        let py = Int((activeRect.midY * CGFloat(rep.pixelsHigh) / tv.bounds.height).rounded())
+        let sampled = rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB)
+        let sampledR = Int(((sampled?.redComponent ?? 0) * 255).rounded())
+        let sampledG = Int(((sampled?.greenComponent ?? 0) * 255).rounded())
+        let sampledB = Int(((sampled?.blueComponent ?? 0) * 255).rounded())
+        try expect(sampledR > 220 && sampledB > 140 && sampledR - sampledG > 120,
+                   "rendered swatch pixel did not paint #FF00AA (got \(sampledR),\(sampledG),\(sampledB))")
+
+        // Applying a new colour to a commented field uncomments it and keeps the CJK comment.
+        try expect(paneA.applySettingsColorHex("#12AB34", fieldName: "syntax_type", occurrence: 0),
+                   "applySettingsColorHex failed on commented field")
+        try expect(tv.string.contains("    \"syntax_type\": \"#12AB34\", // 类型名和构造器"),
+                   "commented field was not uncommented with new hex:\n\(tv.string)")
+        try expect(tv.settingsColorSwatches.first(where: { $0.fieldName == "syntax_type" })?.isCommented == false
+                    && tv.settingsColorSwatches.first(where: { $0.fieldName == "syntax_type" })?.rgb == 0x12AB34,
+                   "swatch cache did not refresh after uncommenting")
+
+        // Continuous colour drag coalesces into a single undo step and rejects missing occurrences.
+        try expect(paneA.applySettingsColorHex("#223344", fieldName: "syntax_type", occurrence: 0),
+                   "second continuous colour update failed")
+        try expect(tv.string.contains("\"syntax_type\": \"#223344\""),
+                   "continuous colour update did not write final hex")
+        tv.undoManager?.undo()
+        try expect(tv.string.contains("// \"syntax_type\": \"#924100\", // 类型名和构造器"),
+                   "single undo did not revert coalesced colour drag:\n\(tv.string)")
+        try expect(!paneA.applySettingsColorHex("#999999", fieldName: "syntax_type", occurrence: 9),
+                   "missing occurrence should not fall back to another line")
+
+        // Two-pane NSColorPanel ownership handoff: opening in paneB must not mutate paneA,
+        // and detaching paneA must not disconnect paneB.
+        let panel = NSColorPanel.shared
+        window.makeFirstResponder(tv)
+        paneA.openSettingsColorPicker(for: tv.settingsColorSwatches[1])
+        panel.color = NSColor(srgbRed: 0, green: 1, blue: 0, alpha: 1)
+        paneA.settingsColorPanelChanged(panel)
+        try expect(tv.string.contains("\"syntax_keyword\": \"#00FF00\", // 生效覆盖"),
+                   "attached NSColorPanel callback did not update paneA")
+        // Simulating a settings reload (`refreshDisplay()` re-applying `typingAttributes`)
+        // must not overwrite `NSColorPanel.shared.color` or bounce the field back.
+        paneA.refreshDisplay()
+        try expect(tv.string.contains("\"syntax_keyword\": \"#00FF00\", // 生效覆盖"),
+                   "refreshDisplay bounced the picked colour back to another value:\n\(tv.string)")
+        let panelAfterRefresh = panel.color.usingColorSpace(.sRGB)
+        try expect((panelAfterRefresh?.greenComponent ?? 0) > 0.9
+                    && (panelAfterRefresh?.redComponent ?? 1) < 0.1,
+                   "refreshDisplay overwrote NSColorPanel.shared.color")
+
+        paneB.view.frame = NSRect(x: 0, y: 0, width: 480, height: 300)
+        paneB.open(url: fileB)
+        let tvB = paneB.textViewForTesting
+        let paneABeforeHandoff = tv.string
+        paneB.openSettingsColorPicker(for: tvB.settingsColorSwatches[2])
+        try expect(tv.string == paneABeforeHandoff,
+                   "opening colour picker in paneB mutated paneA")
+
+        paneA.detachSettingsColorPicker()
+        panel.color = NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1)
+        paneB.settingsColorPanelChanged(panel)
+        try expect(tvB.string.contains("\"syntax_type\": \"#0000FF\", // 类型名和构造器"),
+                   "detaching paneA disconnected paneB's active colour picker")
+
+        // Closing the last tab detaches the picker and disables swatches.
+        paneB.save()
+        paneB.close(index: 0, reopenable: false)
+        try expect(!tvB.showsSettingsColorSwatches,
+                   "closing last settings tab did not disable colour swatches")
+        let paneBAfterClose = tvB.string
+        panel.color = NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)
+        paneB.settingsColorPanelChanged(panel)
+        try expect(tvB.string == paneBAfterClose,
+                   "colour panel callback still mutated paneB after closing its last tab")
     }
 
     /// A theme saved into settings.json is painted at once. Views built before
@@ -11302,8 +11636,8 @@ enum RegressionTests {
         }
         func rgb(_ colour: CGColor?) -> UInt32? { rgb(colour.flatMap { NSColor(cgColor: $0) }) }
 
-        // Built in Ayu Dark: a layer-backed surface, a text attribute, a window.
-        try expect(Theme.palette.id == "ayu-dark", "the test did not start in Ayu Dark")
+        let initial = ThemePalette.default
+        try expect(Theme.palette.id == initial.id, "the test did not start in the default theme")
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
                               styleMask: [.titled], backing: .buffered, defer: false)
         defer { window.close() }
@@ -11332,9 +11666,9 @@ enum RegressionTests {
         CATransaction.flush()
         surface.needsDisplay = true
         surface.displayIfNeeded()
-        try expect(rgb(surface.layer?.backgroundColor) == ThemePalette.ayuDark.panelBackground,
-                   "the surface did not start in Ayu Dark: \(String(describing: rgb(surface.layer?.backgroundColor)))")
-        let keyword = Theme.textAttributes(color: Theme.syntaxKeyword)[.foregroundColor] as? NSColor
+        try expect(rgb(surface.layer?.backgroundColor) == initial.panelBackground,
+                   "the surface did not start in the default theme")
+        let comment = Theme.textAttributes(color: Theme.comment)[.foregroundColor] as? NSColor
 
         // Saved as GitHub Light: the same objects now paint GitHub Light.
         settings.apply(["theme": "github-light"])
@@ -11343,7 +11677,7 @@ enum RegressionTests {
                     && rgb(Theme.editorBackground) == ThemePalette.githubLight.editorBackground,
                    "the tokens did not take the new palette")
         try expect(NSApp.appearance?.name == .aqua, "AppKit's chrome stayed dark under a light theme")
-        try expect(rgb(keyword) == ThemePalette.githubLight.syntaxKeyword,
+        try expect(rgb(comment) == ThemePalette.githubLight.comment,
                    "a colour kept from before the save still paints the old theme")
         // Only what was asked to draw again draws here: the switch has to have
         // asked. (A layer-backed view's `needsDisplay` does not say.)
@@ -11354,6 +11688,30 @@ enum RegressionTests {
 
         // Saving the same theme again changes nothing.
         try expect(!Theme.followSettings(), "saving the theme already painted repainted anyway")
+
+        let keyword = Theme.syntaxKeyword
+        let existingGuide = TreeRowView.guideColour
+        let overrides = [
+            "panel_background": "#F2E8D5", "syntax_keyword": "#AC2655",
+            "divider": "#9B7654", "match_line_start": "#803976", "indent_guide": "#ADB7C6",
+        ]
+        settings.apply(["theme": "github-light", "theme_overrides": overrides])
+        probe.asked = false
+        try expect(Theme.followSettings() && probe.asked && Theme.palette.id == "github-light",
+                   "changing colours within the same theme did not repaint")
+        surface.displayIfNeeded()
+        try expect(rgb(surface.layer?.backgroundColor) == 0xf2e8d5
+                    && rgb(keyword) == 0xac2655
+                    && rgb(Theme.divider) == 0x9b7654
+                    && rgb(Theme.matchLineStart) == 0x803976
+                    && sameColor(existingGuide, hexColor(0xadb7c6)),
+                   "an existing view or colour token retained its built-in colour")
+        try expect(!Theme.followSettings(), "applying the same overrides repainted again")
+        settings.apply(["theme": "github-light", "theme_overrides": [:]])
+        try expect(Theme.followSettings() && rgb(keyword) == ThemePalette.githubLight.syntax.keyword
+                    && rgb(Theme.divider) == ThemePalette.githubLight.divider
+                    && abs(existingGuide.alphaComponent - ThemePalette.indentGuideStrength) < 0.001,
+                   "removing a colour override did not restore its original colour")
 
         // Light to light: AppKit's appearance stays light, so the switch itself
         // has to ask every view — however deep — to draw again.
@@ -11368,25 +11726,25 @@ enum RegressionTests {
 
         let configuredEditorFont = Theme.editorFont()
         let configuredUIFont = Theme.uiFont()
-        for palette in [ThemePalette.kami, .kamiDark] {
+        for palette in [ThemePalette.paperBright, .paperWarm, .paperGray, .splitWhite] {
             settings.apply(["theme": palette.id])
-            let appearance: NSAppearance.Name = palette.isDark ? .darkAqua : .aqua
-            try expect(Theme.followSettings() && NSApp.appearance?.name == appearance,
+            try expect(Theme.followSettings() && NSApp.appearance?.name == .aqua,
                        "saving \(palette.id) did not switch its appearance")
             surface.displayIfNeeded()
-            try expect(rgb(surface.layer?.backgroundColor) == palette.panelBackground,
+            try expect(rgb(surface.layer?.backgroundColor) == palette.panelBackground
+                        && rgb(Theme.editorBackground) == palette.editorBackground,
                        "\(palette.id) did not repaint the open window")
             try expect(Theme.editorFont() == configuredEditorFont && Theme.uiFont() == configuredUIFont,
                        "\(palette.id) changed the configured editor or interface font")
         }
 
-        // And back: dark chrome, dark surface.
+        // Saving a legacy name sends the live window to its replacement.
         settings.apply(["theme": "ayu-dark"])
-        try expect(Theme.followSettings() && NSApp.appearance?.name == .darkAqua,
-                   "switching back did not bring Ayu Dark and its dark chrome")
+        try expect(Theme.followSettings() && Theme.palette.id == initial.id,
+                   "a retired theme did not switch to its replacement")
         surface.displayIfNeeded()
-        try expect(rgb(surface.layer?.backgroundColor) == ThemePalette.ayuDark.panelBackground,
-                   "the surface did not come back to Ayu Dark")
+        try expect(rgb(surface.layer?.backgroundColor) == initial.panelBackground,
+                   "the surface did not come back to the default theme")
     }
 
     private static func hexColor(_ value: UInt32) -> NSColor {
@@ -12447,7 +12805,7 @@ enum RegressionTests {
                    "the native hover mask cuts a hole in selected/hover overlap")
         let originalPalette = Theme.palette
         defer { _ = Theme.apply(originalPalette) }
-        for palette in [ThemePalette.ayuDark, .ayuLight] {
+        for palette in [ThemePalette.paperWarm, .splitWhite] {
             _ = Theme.apply(palette)
             let snapshot = try bitmap(selected, layer: false)
             let native = try bitmap(selected, layer: true)
@@ -13348,19 +13706,6 @@ enum RegressionTests {
         _ = pane.view
         try expect(sameColor(pane.editorBackgroundForTesting, Theme.editorBackground),
                    "a pane built after the theme loaded is painted in another palette")
-        try expect(sameColor(pane.editorBackgroundForTesting, Theme.panelBackground),
-                   "the code area is not the panel's surface")
-
-        // The band on the active line is the tree's active row, and it is
-        // lighter than the code behind it — the two must not swap.
-        func luminance(_ color: NSColor) -> CGFloat {
-            guard let c = color.usingColorSpace(.sRGB) else { return 0 }
-            return 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
-        }
-        try expect(sameColor(Theme.lineHighlight, Theme.activeRow),
-                   "the active line is not the tree's active row")
-        try expect(luminance(Theme.lineHighlight) > luminance(Theme.editorBackground),
-                   "the active line is darker than the code area, so they read as swapped")
 
         // The delegate prepares them before any window: openFiles: arrives
         // first when Finder or `pz` starts the app with a project.
@@ -13491,19 +13836,11 @@ enum RegressionTests {
                    "the diff panel does not match the visible code area: \(panel.frame) vs \(codeArea)")
         try expect((panel.contentView?.layer?.cornerRadius ?? 0) == 0,
                    "the diff panel content still has rounded corners")
-        // Laid edge to edge over the code, it has to read as on top of it: a
-        // lighter surface than the code, an edge where it meets the code, and
-        // the clicked mark's colour down its left.
+        // Check the popup's themed surface, the edge separating it from the
+        // editor, and the clicked mark's colour down its left.
         if let surface = pane.gitChangePopoverControllerForTesting?.view as? GitChangeSurfaceView,
-           let pixels = surface.bitmapImageRepForCachingDisplay(in: surface.bounds),
-           let code = pane.textViewForTesting.bitmapImageRepForCachingDisplay(
-            in: NSRect(x: pane.textViewForTesting.bounds.maxX - 6,
-                       y: pane.textViewForTesting.visibleRect.maxY - 6, width: 2, height: 2)) {
+           let pixels = surface.bitmapImageRepForCachingDisplay(in: surface.bounds) {
             surface.cacheDisplay(in: surface.bounds, to: pixels)
-            pane.textViewForTesting.cacheDisplay(
-                in: NSRect(x: pane.textViewForTesting.bounds.maxX - 6,
-                           y: pane.textViewForTesting.visibleRect.maxY - 6, width: 2, height: 2),
-                to: code)
             let scale = CGFloat(pixels.pixelsWide) / surface.bounds.width
             func pixel(_ x: CGFloat, _ y: CGFloat) -> NSColor? {
                 pixels.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.sRGB)
@@ -13511,15 +13848,14 @@ enum RegressionTests {
             let inside = pixel(surface.bounds.width - 6, surface.bounds.height - 6)
             let edge = pixel(surface.bounds.width - 6, 0.5)
             let stripe = pixel(1, surface.bounds.midY)
-            let codeColour = code.colorAt(x: 0, y: 0)?.usingColorSpace(.sRGB)
             func near(_ a: NSColor?, _ b: NSColor?) -> Bool {
                 guard let a, let b else { return false }
                 return abs(a.redComponent - b.redComponent) < 0.02
                     && abs(a.greenComponent - b.greenComponent) < 0.02
                     && abs(a.blueComponent - b.blueComponent) < 0.02
             }
-            try expect(!near(inside, codeColour),
-                       "the diff panel is the code's own colour: \(String(describing: inside))")
+            try expect(near(inside, Theme.raisedSurface.usingColorSpace(.sRGB)),
+                       "the diff panel does not use its themed surface: \(String(describing: inside))")
             try expect(!near(edge, inside), "the diff panel has no edge where it meets the code")
             try expect(surface.accent == modified.colour && !near(stripe, inside),
                        "the diff panel does not carry the clicked change's colour")
@@ -16148,9 +16484,13 @@ enum RegressionTests {
     /// says it the selection's way, and loudly enough. File tabs keep their
     /// frame while the sidebar's open row carries a moving background.
     private static func testSelectedControlsAgree() throws {
+        func linear(_ channel: CGFloat) -> CGFloat {
+            channel <= 0.04045 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
+        }
         func luminance(_ colour: NSColor) -> CGFloat {
             guard let c = colour.usingColorSpace(.sRGB) else { return 0 }
-            return 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
+            return 0.2126 * linear(c.redComponent) + 0.7152 * linear(c.greenComponent)
+                + 0.0722 * linear(c.blueComponent)
         }
 
         do {
@@ -16159,8 +16499,7 @@ enum RegressionTests {
                         && sameColor(strip.ink, Theme.selectedControlText),
                        "the Git panel's tabs do not show selection the selection's way")
             let surface = luminance(Theme.selectedControl)
-            // Against the bar it sits on. `activeTab` was two percent away,
-            // which read as nothing at all.
+            // Check the selected fill against the surfaces it appears on.
             try expect(abs(surface - luminance(Theme.barBackground)) > 0.05,
                        "the selected surface barely differs from its bar")
             try expect(abs(surface - luminance(Theme.panelBackground)) > 0.05,
@@ -18039,12 +18378,14 @@ enum RegressionTests {
         // The message sits on the same line typed and at rest. AppKit's own
         // drawing at rest ignores the centred line and set a draft left in
         // the field at the top of the strip.
+        let lightInput = (Theme.inputBackground.usingColorSpace(.sRGB)?.brightnessComponent ?? 0) > 0.5
         func inkRows(_ rep: NSBitmapImageRep) -> ClosedRange<Int>? {
             let scale = CGFloat(rep.pixelsWide) / max(1, bar.bounds.width)
             var rows: [Int] = []
             for y in 0..<rep.pixelsHigh {
                 for x in Int(22 * scale)..<Int(57 * scale) {
-                    if let c = rep.colorAt(x: x, y: y), c.brightnessComponent > 0.5 {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                       (c.brightnessComponent > 0.5) != lightInput {
                         rows.append(y)
                         break
                     }

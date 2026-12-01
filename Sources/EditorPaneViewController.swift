@@ -155,6 +155,11 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
                                   textContainer: textContainer)
         textView.isEditable = true
         textView.isRichText = false
+        // Code editors manage fonts/colours from settings.json; leaving AppKit's
+        // font panel sync on causes `typingAttributes` updates (e.g. during
+        // `refreshDisplay()`) to overwrite `NSColorPanel.shared.color` and fire
+        // the colour picker callback back with `Theme.foreground`.
+        textView.usesFontPanel = false
         textView.allowsUndo = true
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
@@ -204,6 +209,9 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.onToggleMarkdownSource = { [weak self] in self?.toggleMarkdownSource() }
         textView.onCommandHover = { [weak self] location in
             self?.updateDefinitionHover(at: location)
+        }
+        textView.onSettingsColorSwatchClick = { [weak self] swatch in
+            self?.openSettingsColorPicker(for: swatch)
         }
         // Custom find bar (the system one can't be restyled and shows a focus ring).
         textView.usesFindBar = false
@@ -1310,6 +1318,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         if url != previousURL {
             markdownLinkSource = nil
             textView.topSlack = 0
+            detachSettingsColorPicker()
         }
         let doc = DocumentStore.shared.document(for: url)
 
@@ -1349,6 +1358,8 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         suppressSelectionSideEffects = false
         textView.updateJSXTagMatches(doc.jsxTagMatches)
         textView.refreshBracketMatches()
+        textView.showsSettingsColorSwatches = isSettingsFile(url)
+        textView.refreshSettingsColorSwatches()
         // A document whose caret is at its start is shown from its top. The
         // view still holds what the last one was scrolled to; revealing the
         // caret from there scrolled only until its line showed, which left
@@ -1496,6 +1507,8 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         defer { onTabClosed?(url) }
         if openURLs.isEmpty {
             activeIndex = nil
+            detachSettingsColorPicker()
+            textView.showsSettingsColorSwatches = false
             layoutManager.textStorage?.removeLayoutManager(layoutManager)
             blankStorage.addLayoutManager(layoutManager)
             restoreFindState(for: nil)
@@ -1829,13 +1842,30 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// pane leaves its layout manager attached to the document — leaking it,
     /// and pinning that document against eviction forever.
     func detachFromDocument() {
+        detachSettingsColorPicker()
+        textView.showsSettingsColorSwatches = false
         layoutManager.textStorage?.removeLayoutManager(layoutManager)
         blankStorage.addLayoutManager(layoutManager)
+    }
+
+    deinit {
+        if Thread.isMainThread {
+            detachSettingsColorPicker()
+        } else {
+            DispatchQueue.main.async {
+                if Self.colorPanelOwner == nil, NSColorPanel.sharedColorPanelExists {
+                    let panel = NSColorPanel.shared
+                    panel.setTarget(nil)
+                    panel.setAction(nil)
+                }
+            }
+        }
     }
 
     /// Tear down asynchronous/cached state and surrender this pane's tab
     /// ownership. Callers must run confirmClose(urls:) first.
     func prepareForClose() {
+        detachSettingsColorPicker()
         gitChangePopover?.close()
         clearDefinitionHover()
         blameGeneration += 1
@@ -2030,6 +2060,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     func textDidChange(_ notification: Notification) {
         guard let doc = currentDocument else { return }
         guard !doc.isApplyingExternalChange else { return }
+        if !applyingColorPickerEdit { colorPickerUndoActive = false }
         gitChangePopover?.close()
         clearDefinitionHover()
         if let url = currentURL { lineActivatedURLs.insert(url) }
@@ -2053,6 +2084,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         }
         applyMarkdownReveal(for: doc)
         textView.refreshBracketMatches()
+        textView.refreshSettingsColorSwatches()
         scheduleGitLineChanges()
         scheduleIdleSave(for: doc)
         if doc.isSVG { scheduleSVGRender(for: doc) }
@@ -2143,6 +2175,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
               document.url == currentURL else { return }
         textView.updateCodeBlocks(document.codeBlocks, resetFolds: false)
         textView.updateJSXTagMatches(document.jsxTagMatches)
+        textView.refreshSettingsColorSwatches()
         keepingCaretInPlace { presentMarkdown(of: document) }
     }
 
@@ -2183,6 +2216,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         clearInlineBlameRequest()
         textView.updateCodeBlocks(document.codeBlocks, resetFolds: false)
         textView.updateJSXTagMatches(document.jsxTagMatches)
+        textView.refreshSettingsColorSwatches()
         keepingCaretInPlace { presentMarkdown(of: document) }
         textView.refreshBracketMatches()
         textView.needsDisplay = true
@@ -2212,6 +2246,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         clearInlineBlameRequest()
         document.updateJSXTagMatches([])
         textView.refreshBracketMatches()
+        textView.refreshSettingsColorSwatches()
         scheduleGitLineChanges()
         scheduleIdleSave(for: document)
         if document.isSVG { scheduleSVGRender(for: document) }
@@ -2561,6 +2596,12 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     }
     /// Uncommitted changes for the file on screen, per line.
     private var gitLineChanges: [GitLineChanges.Change] = []
+    private static weak var colorPanelOwner: EditorPaneViewController?
+    private var activeColorPickerTarget: (url: URL, fieldName: String, occurrence: Int)?
+    private var suppressColorPanelAction = false
+    private var applyingColorPickerEdit = false
+    private var colorPickerUndoActive = false
+    var settingsFileURLOverrideForTesting: URL?
     private var gitLineChangesURL: URL?
     private var gitChangePopover: GitChangePanel?
     private var gitLineChangeGeneration = 0
@@ -2746,4 +2787,114 @@ extension EditorPaneViewController: DocumentSaveHost {
     }
 
     func documentDidReloadFromDisk(_ document: Document) { reloadTabs() }
+}
+
+// MARK: - Settings colour swatches & picker
+
+extension EditorPaneViewController {
+    private func isSettingsFile(_ url: URL) -> Bool {
+        let target = settingsFileURLOverrideForTesting ?? Settings.fileURL
+        return url.standardizedFileURL.resolvingSymlinksInPath()
+            == target.standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    func openSettingsColorPicker(for swatch: SettingsColorSwatch) {
+        guard let url = currentURL, isSettingsFile(url), textView.isEditable else { return }
+        if let previousOwner = Self.colorPanelOwner, previousOwner !== self {
+            previousOwner.activeColorPickerTarget = nil
+            previousOwner.colorPickerUndoActive = false
+        }
+        Self.colorPanelOwner = self
+        activeColorPickerTarget = (url: url, fieldName: swatch.fieldName, occurrence: swatch.occurrence)
+        colorPickerUndoActive = false
+        let panel = NSColorPanel.shared
+        suppressColorPanelAction = true
+        panel.showsAlpha = false
+        panel.isContinuous = true
+        // Bind target/action before setting `panel.color` so AppKit never fires
+        // the colour change back to a previous pane's target.
+        panel.setTarget(self)
+        panel.setAction(#selector(settingsColorPanelChanged(_:)))
+        panel.color = swatch.color
+        suppressColorPanelAction = false
+        panel.orderFront(nil)
+    }
+
+    func detachSettingsColorPicker() {
+        activeColorPickerTarget = nil
+        colorPickerUndoActive = false
+        guard Self.colorPanelOwner === self else { return }
+        Self.colorPanelOwner = nil
+        if NSColorPanel.sharedColorPanelExists {
+            let panel = NSColorPanel.shared
+            panel.setTarget(nil)
+            panel.setAction(nil)
+        }
+    }
+
+    @objc func settingsColorPanelChanged(_ sender: NSColorPanel) {
+        guard !suppressColorPanelAction,
+              Self.colorPanelOwner === self,
+              let target = activeColorPickerTarget,
+              currentURL == target.url,
+              textView.isEditable,
+              let rgb = sender.color.usingColorSpace(.sRGB) else { return }
+        func byte(_ v: CGFloat) -> Int { max(0, min(255, Int((v * 255).rounded()))) }
+        let hex = String(format: "#%02X%02X%02X",
+                         byte(rgb.redComponent),
+                         byte(rgb.greenComponent),
+                         byte(rgb.blueComponent))
+        _ = applySettingsColorHex(hex, fieldName: target.fieldName, occurrence: target.occurrence)
+    }
+
+    @discardableResult
+    func applySettingsColorHex(_ hex: String, fieldName: String, occurrence: Int) -> Bool {
+        guard textView.isEditable, let storage = textView.textStorage else { return false }
+        if textView.hasMarkedText() {
+            textView.unmarkText()
+        }
+        let text = textView.string
+        let swatches = SettingsColorSwatch.parse(text: text)
+        guard let match = swatches.first(where: { $0.fieldName == fieldName && $0.occurrence == occurrence }) else {
+            return false
+        }
+        let ns = text as NSString
+        let replaceRange: NSRange
+        let replacement: String
+        if let commentRange = match.commentPrefixRange {
+            let betweenStart = NSMaxRange(commentRange)
+            guard betweenStart <= match.valueRange.location,
+                  NSMaxRange(match.valueRange) <= ns.length else { return false }
+            replaceRange = NSRange(location: commentRange.location,
+                                   length: NSMaxRange(match.valueRange) - commentRange.location)
+            let between = ns.substring(with: NSRange(location: betweenStart,
+                                                     length: match.valueRange.location - betweenStart))
+            replacement = between + hex
+        } else {
+            guard NSMaxRange(match.valueRange) <= ns.length else { return false }
+            if ns.substring(with: match.valueRange) == hex { return false }
+            replaceRange = match.valueRange
+            replacement = hex
+        }
+
+        // Coalesce continuous NSColorPanel drags into a single undo step while
+        // keeping the first edit's pre-drag value on the undo stack.
+        let suppressUndo = colorPickerUndoActive
+            && match.commentPrefixRange == nil
+            && replaceRange.length == (replacement as NSString).length
+        let undo = textView.undoManager
+        if suppressUndo { undo?.disableUndoRegistration() }
+        let allowed = textView.shouldChangeText(in: replaceRange, replacementString: replacement)
+        if allowed {
+            applyingColorPickerEdit = true
+            storage.replaceCharacters(in: replaceRange, with: replacement)
+            textView.didChangeText()
+            applyingColorPickerEdit = false
+        }
+        if suppressUndo { undo?.enableUndoRegistration() }
+        if allowed && !suppressUndo {
+            colorPickerUndoActive = true
+        }
+        return allowed
+    }
 }

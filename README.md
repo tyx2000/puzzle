@@ -4,9 +4,8 @@ A tiny AppKit code editor in Swift, styled after Zed, with real tree-sitter
 syntax highlighting. **~3.9 MB app bundle, ~60 MB RAM.**
 
 ## Features
-- **Zed-matched layout, one palette** — Ayu Dark throughout, fixed: it does not
-  follow the system appearance and there is nothing to configure. Monaco 12 with
-  configurable exact code/tree row heights.
+- **Zed-style layout and light themes** — choose a palette in `settings.json`.
+  Paper Light is the default. Font and exact code/tree row heights are configurable.
   Zed-style header (tabs beside the traffic lights), the panel switcher
   (project · search · git) in the sidebar's bottom action bar, the branch beside
   the project name, editor tabs with an active accent, compact file tree with
@@ -26,8 +25,8 @@ syntax highlighting. **~3.9 MB app bundle, ~60 MB RAM.**
 - **Git panel** — flat Changes / Branch / History tabs, automatically staged changed
   files with status codes, branch, full-width commit message editor + commit.
   History starts with a coloured Git graph: curved ancestry tracks, solid
-  commit dots, hollow merge dots, and an outer ring for HEAD. It uses the same
-  Ayu Dark palette as Gift, keeps the first-parent track's colour, and connects
+  commit dots, hollow merge dots, and an outer ring for HEAD. It uses the theme's
+  accent colours, keeps the first-parent track's colour, and connects
   through expanded files and paginated commits. Wide graphs scroll horizontally;
   expanded files retain their hover-only button for opening the current source.
 - **Project history** — under a project's changes, the commits of the branch
@@ -58,7 +57,7 @@ syntax highlighting. **~3.9 MB app bundle, ~60 MB RAM.**
   the conflict, which is the one case saving stops to ask about.
 - **Syntax highlighting** — vendored **tree-sitter** grammars for JSON, YAML,
   Bash, TypeScript/JS, and Markdown, with `#eq?`/`#match?`/`#any-of?` predicate
-  evaluation and an Ayu Dark capture→color map. Adding a language is one entry in
+  evaluation and colours from the active theme. Adding a language is one entry in
   `SyntaxHighlighter.languages` + a bundled `highlights.scm`.
 - **Find in file** — native incremental find bar (⌘F).
 - **Find in folder** — project-wide search via ripgrep (built-in fallback).
@@ -130,6 +129,8 @@ with every property documented inline. Keys and defaults:
 
 | key | default | controls |
 |---|---|---|
+| `theme` | `"paper-light"` | colour theme for the window and editor |
+| `theme_overrides` | `{}` | optional `#RRGGBB` colours for the selected theme, with examples in settings |
 | `buffer_font_family` | `"Monaco"` | code font in the editor |
 | `buffer_font_size` | `12` | code font size (6–72) |
 | `buffer_font_weight` | `400` | code weight; 600+ renders bold |

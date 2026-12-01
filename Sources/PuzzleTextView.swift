@@ -5,8 +5,7 @@ import AppKit
 /// regression-testable.
 ///
 /// A pair on one row is one box round both ends. A pair over several rows is
-/// one line: round the opening end, down the indent guide, and round the
-/// closing end.
+/// one line around the ends and down their shared edge or indent guide.
 struct BracketScopeGeometry: Equatable {
     /// A pair on one row: the box round both ends.
     let box: NSRect?
@@ -44,8 +43,7 @@ struct BracketScopeGeometry: Equatable {
     ///
     /// `opening` and `closing` are the two ends as tinted, each the whole
     /// height of its line. `guideX` is where the line runs down between them:
-    /// the middle of the indent guide of the shallower of the two lines, so
-    /// the two are one line.
+    /// the shared left edge of aligned ends or the shallower indent guide.
     static func make(opening: NSRect, closing: NSRect, guideX: CGFloat,
                      visibleRect: NSRect) -> BracketScopeGeometry {
         let inside = lineWidth / 2
@@ -148,6 +146,18 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     var onCommandClick: ((Int) -> Bool)?
     /// `nil` means Command was released or the pointer left the text.
     var onCommandHover: ((Int?) -> Void)?
+    /// Invoked when the user clicks a colour preview swatch in `settings.json`.
+    var onSettingsColorSwatchClick: ((SettingsColorSwatch) -> Void)?
+    /// Enabled only while displaying `settings.json`.
+    var showsSettingsColorSwatches = false {
+        didSet {
+            if showsSettingsColorSwatches != oldValue {
+                refreshSettingsColorSwatches()
+            }
+        }
+    }
+    private(set) var settingsColorSwatches: [SettingsColorSwatch] = []
+    private var hoveredColorSwatchIndex: Int?
     private var commandHoverTrackingArea: NSTrackingArea?
     private var commandModifierMonitor: Any?
     private(set) var commandHoverRange: NSRange? {
@@ -682,6 +692,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         drawMarkdownLineMarkers(in: dirtyRect)
         drawMarkdownTasks(in: dirtyRect)
         drawMarkdownSpanMarks(in: dirtyRect)
+        drawSettingsColorSwatches(in: dirtyRect)
         NSGraphicsContext.restoreGraphicsState()
         drawMarkdownRules(in: dirtyRect)
         drawMarkdownCodeLabels(in: dirtyRect)
@@ -810,27 +821,34 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         } else {
             return nil
         }
-        let columns = min(leadingColumns(ofLineAt: openingAt), leadingColumns(ofLineAt: closingAt))
-        // The line runs down the shallower line's column's guide, and in its
-        // place: the left edge of the frame round an end in that column. In a
-        // diff the marks are drawn wider than a column, so the code's columns
-        // are found where its first characters are laid out instead.
-        let diffLines = [openingAt, closingAt].filter { isDiffBodyLine(at: lineStart(of: $0)) }
-        let guideX = diffLines.isEmpty
-            ? indentGuideX(columns: columns)
-            : [openingAt, closingAt].compactMap(contentX(ofLineAt:)).min()
-                .map(Self.guideX(beforeCharacterAt:)) ?? indentGuideX(columns: columns)
-        let lineX = guideX + 0.5
-        let frameLeft = lineX - BracketScopeGeometry.lineWidth / 2
         var tints = ends.flatMap { $0 }
+        guard let first = tints.first, let last = tints.last else { return nil }
+        let halfStroke = BracketScopeGeometry.lineWidth / 2
+        let guideX: CGFloat
+        if first.minX == last.minX {
+            // Follow the aligned frames even when the opening line starts
+            // earlier with an operator, as in a multiline ternary.
+            guideX = first.minX + halfStroke - 0.5
+        } else {
+            // The shallower line supplies the indent column. Diff markers may
+            // be wider than a column, so use their laid-out code positions.
+            let columns = min(leadingColumns(ofLineAt: openingAt),
+                              leadingColumns(ofLineAt: closingAt))
+            let endpoints = [openingAt, closingAt]
+            guideX = endpoints.contains { isDiffBodyLine(at: lineStart(of: $0)) }
+                ? endpoints.compactMap(contentX(ofLineAt:)).min()
+                    .map(Self.guideX(beforeCharacterAt:)) ?? indentGuideX(columns: columns)
+                : indentGuideX(columns: columns)
+        }
+        let lineX = guideX + 0.5
+        let frameLeft = lineX - halfStroke
         // A frame in that column starts there to the hair, whatever the sums
         // of character widths left over.
         for (index, tint) in tints.enumerated() where abs(tint.minX - frameLeft) < 1 {
             tints[index] = NSRect(x: frameLeft, y: tint.minY,
                                   width: tint.maxX - frameLeft, height: tint.height)
         }
-        guard let opening = tints.first, let closing = tints.last else { return nil }
-        let geometry = BracketScopeGeometry.make(opening: opening, closing: closing,
+        let geometry = BracketScopeGeometry.make(opening: tints[0], closing: tints[tints.count - 1],
                                                  guideX: lineX, visibleRect: visibleRect)
         return (geometry, tints, geometry.box == nil ? guideX : nil)
     }
@@ -1583,6 +1601,9 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         super.didChangeText()
         endLineFlight()
         refreshHoverLine(animated: false)
+        if showsSettingsColorSwatches {
+            refreshSettingsColorSwatches()
+        }
     }
 
     /// The caret has moved — its line's band flies there from `shown`, if it
@@ -1983,8 +2004,20 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         moveToEndOfLine(sender)
     }
 
+    /// Code buffers never accept rich-text `changeColor:` responder actions
+    /// from `NSColorPanel` (settings swatches update text explicitly via the
+    /// panel's target/action instead).
+    override func changeColor(_ sender: Any?) {}
+
     override func mouseDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if modifiers.isEmpty,
+           isEditable,
+           showsSettingsColorSwatches,
+           let index = settingsColorSwatchIndex(at: convert(event.locationInWindow, from: nil)) {
+            onSettingsColorSwatchClick?(settingsColorSwatches[index])
+            return
+        }
         if modifiers == [.command],
            let location = commandClickCharacterIndex(for: event),
            onCommandClick?(location) == true {
@@ -2022,6 +2055,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         }
         guard window != nil else {
             clearCommandHover()
+            updateColorSwatchHover(at: nil)
             setHoverLineBand(nil, animated: false)
             scopeLine?.finishDrawing()
             scopeLine?.isHidden = true
@@ -2038,6 +2072,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
             ) { [weak self] _ in
                 self?.syncScopeLine()
                 self?.refreshHoverLine(animated: false)
+                self?.refreshColorSwatchHoverFromPointer()
             }
         }
         scheduleScopeLineSync()
@@ -2067,17 +2102,22 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
 
     override func mouseEntered(with event: NSEvent) {
         updateCommandHover(with: event)
-        updateHoverLine(at: convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        updateColorSwatchHover(at: point)
+        updateHoverLine(at: point)
     }
     override func mouseMoved(with event: NSEvent) {
         updateCommandHover(with: event)
         updateLinkHover(with: event)
-        updateHoverLine(at: convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        updateColorSwatchHover(at: point)
+        updateHoverLine(at: point)
     }
 
     override func mouseExited(with event: NSEvent) {
         clearCommandHover()
         updateLinkHover(with: nil)
+        updateColorSwatchHover(at: nil)
         setHoverLineBand(nil, animated: false)
     }
 
@@ -3229,7 +3269,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
                       let c = scope.geometry.closingRing else { return nil }
                 return (x, o.maxY, c.maxY)
             } : nil
-        (markers == .guides ? Theme.gutter.withAlphaComponent(Self.indentGuideAlpha)
+        (markers == .guides ? Theme.indentGuide
                             : Theme.gutter.withAlphaComponent(0.8)).setFill()
         for (row, line, startsLine) in aid.rows where startsLine {
             let lead = Self.leadingColumns(of: text, line: line, index: index, tabSize: tabSize)
@@ -3271,11 +3311,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
             }
         }
     }
-
-    /// How strongly the guides are drawn over the code area: as the tree's
-    /// are, faint enough that the active pair's line — which stands in for
-    /// one of them — is plainly not another guide.
-    static let indentGuideAlpha = CGFloat(ThemePalette.indentGuideStrength)
 
     /// Where the 1pt indent guide for that much indentation stands.
     ///
@@ -3638,5 +3673,327 @@ private final class ScopeLineOverlay: NSView {
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// One colour entry in `settings.json` (`theme_overrides`), active or commented.
+struct SettingsColorSwatch: Equatable {
+    let fieldName: String
+    /// Zero-based occurrence of `fieldName` in the file, distinguishing e.g. a
+    /// commented example from an active override of the same key.
+    let occurrence: Int
+    /// UTF-16 index of the first non-whitespace character on the line.
+    let anchorLocation: Int
+    /// UTF-16 range of the `#RRGGBB` (or `RRGGBB`) value inside its quotes.
+    let valueRange: NSRange
+    /// Leading `// ` (or `//`) on commented example lines; `nil` when active.
+    let commentPrefixRange: NSRange?
+    let rgb: UInt32
+
+    var isCommented: Bool { commentPrefixRange != nil }
+
+    var color: NSColor {
+        NSColor(srgbRed: CGFloat((rgb >> 16) & 0xff) / 255.0,
+                green: CGFloat((rgb >> 8) & 0xff) / 255.0,
+                blue: CGFloat(rgb & 0xff) / 255.0,
+                alpha: 1)
+    }
+
+    static let knownFields: Set<String> = Set(
+        ThemePalette.colorGroups.flatMap(\.fields).map(\.name)
+    )
+
+    static func parse(text: String) -> [SettingsColorSwatch] {
+        let ns = text as NSString
+        let total = ns.length
+        guard total > 0 else { return [] }
+
+        var result: [SettingsColorSwatch] = []
+        var seen: [String: Int] = [:]
+        var offset = 0
+        var inBlockComment = false
+        var waitingForOverridesBrace = false
+        var overridesDepth: Int? = nil
+
+        while offset < total {
+            let lineRange = ns.lineRange(for: NSRange(location: offset, length: 0))
+            offset = NSMaxRange(lineRange)
+
+            var lineEnd = NSMaxRange(lineRange)
+            while lineEnd > lineRange.location {
+                let c = ns.character(at: lineEnd - 1)
+                if c == 0x0A || c == 0x0D { lineEnd -= 1 } else { break }
+            }
+
+            let lineStartedInBlockComment = inBlockComment
+            let depthAtLineStart = overridesDepth
+
+            // Advance JSON5 structural state (block comments and "theme_overrides" brace depth).
+            var scan = lineRange.location
+            var quote: unichar? = nil
+            var escaped = false
+            while scan < lineEnd {
+                let c = ns.character(at: scan)
+                if inBlockComment {
+                    if c == 0x2A, scan + 1 < lineEnd, ns.character(at: scan + 1) == 0x2F {
+                        inBlockComment = false
+                        scan += 2
+                        continue
+                    }
+                    scan += 1
+                    continue
+                }
+                if let q = quote {
+                    if escaped {
+                        escaped = false
+                    } else if c == 0x5C {
+                        escaped = true
+                    } else if c == q {
+                        quote = nil
+                    }
+                    scan += 1
+                    continue
+                }
+                if c == 0x2F, scan + 1 < lineEnd {
+                    let next = ns.character(at: scan + 1)
+                    if next == 0x2F { break }
+                    if next == 0x2A {
+                        inBlockComment = true
+                        scan += 2
+                        continue
+                    }
+                }
+                if c == 0x22 || c == 0x27 {
+                    let strStart = scan + 1
+                    var strEnd = strStart
+                    var esc = false
+                    while strEnd < lineEnd {
+                        let sc = ns.character(at: strEnd)
+                        if esc { esc = false }
+                        else if sc == 0x5C { esc = true }
+                        else if sc == c { break }
+                        strEnd += 1
+                    }
+                    if strEnd < lineEnd {
+                        if overridesDepth == nil {
+                            let token = ns.substring(with: NSRange(location: strStart, length: strEnd - strStart))
+                            if token == "theme_overrides" {
+                                waitingForOverridesBrace = true
+                            }
+                        }
+                        scan = strEnd + 1
+                        continue
+                    } else {
+                        quote = c
+                        scan += 1
+                        continue
+                    }
+                }
+                if waitingForOverridesBrace {
+                    if c == 0x7B { // '{'
+                        overridesDepth = 1
+                        waitingForOverridesBrace = false
+                    } else if c != 0x3A && c != 0x20 && c != 0x09 {
+                        waitingForOverridesBrace = false
+                    }
+                } else if let depth = overridesDepth {
+                    if c == 0x7B { overridesDepth = depth + 1 }
+                    else if c == 0x7D { overridesDepth = depth > 1 ? depth - 1 : nil }
+                }
+                scan += 1
+            }
+
+            guard !lineStartedInBlockComment, depthAtLineStart == 1 else { continue }
+
+            var pos = lineRange.location
+            while pos < lineEnd {
+                let c = ns.character(at: pos)
+                if c == 0x20 || c == 0x09 { pos += 1 } else { break }
+            }
+            guard pos < lineEnd else { continue }
+            let firstNonWS = pos
+
+            var commentPrefixRange: NSRange?
+            if pos + 1 < lineEnd, ns.character(at: pos) == 0x2F, ns.character(at: pos + 1) == 0x2F {
+                let commentStart = pos
+                pos += 2
+                let prefixEnd = (pos < lineEnd && ns.character(at: pos) == 0x20) ? pos + 1 : pos
+                commentPrefixRange = NSRange(location: commentStart, length: prefixEnd - commentStart)
+                while pos < lineEnd {
+                    let c = ns.character(at: pos)
+                    if c == 0x20 || c == 0x09 { pos += 1 } else { break }
+                }
+            }
+
+            guard pos < lineEnd else { continue }
+            let keyQuote = ns.character(at: pos)
+            guard keyQuote == 0x22 || keyQuote == 0x27 else { continue }
+            let keyStart = pos + 1
+            pos = keyStart
+            while pos < lineEnd, ns.character(at: pos) != keyQuote { pos += 1 }
+            guard pos < lineEnd else { continue }
+            let fieldName = ns.substring(with: NSRange(location: keyStart, length: pos - keyStart))
+            guard knownFields.contains(fieldName) else { continue }
+            pos += 1
+
+            while pos < lineEnd {
+                let c = ns.character(at: pos)
+                if c == 0x20 || c == 0x09 { pos += 1 } else { break }
+            }
+            guard pos < lineEnd, ns.character(at: pos) == 0x3A else { continue }
+            pos += 1
+            while pos < lineEnd {
+                let c = ns.character(at: pos)
+                if c == 0x20 || c == 0x09 { pos += 1 } else { break }
+            }
+
+            guard pos < lineEnd else { continue }
+            let valQuote = ns.character(at: pos)
+            guard valQuote == 0x22 || valQuote == 0x27 else { continue }
+            let valStart = pos + 1
+            pos = valStart
+            while pos < lineEnd, ns.character(at: pos) != valQuote { pos += 1 }
+            guard pos < lineEnd else { continue }
+            let valRange = NSRange(location: valStart, length: pos - valStart)
+            let rawValue = ns.substring(with: valRange)
+            let digits = rawValue.hasPrefix("#") ? rawValue.dropFirst() : rawValue[...]
+            guard digits.count == 6, digits.allSatisfy(\.isHexDigit),
+                  let rgb = UInt32(digits, radix: 16) else { continue }
+
+            let occurrence = seen[fieldName, default: 0]
+            seen[fieldName] = occurrence + 1
+            result.append(SettingsColorSwatch(
+                fieldName: fieldName,
+                occurrence: occurrence,
+                anchorLocation: firstNonWS,
+                valueRange: valRange,
+                commentPrefixRange: commentPrefixRange,
+                rgb: rgb
+            ))
+        }
+        return result
+    }
+}
+
+extension PuzzleTextView {
+    func refreshSettingsColorSwatches() {
+        let updated = showsSettingsColorSwatches ? SettingsColorSwatch.parse(text: string) : []
+        if updated != settingsColorSwatches {
+            settingsColorSwatches = updated
+            hoveredColorSwatchIndex = nil
+            needsDisplay = true
+        } else if !showsSettingsColorSwatches, hoveredColorSwatchIndex != nil {
+            hoveredColorSwatchIndex = nil
+            needsDisplay = true
+        }
+    }
+
+    func settingsColorSwatchRect(for swatch: SettingsColorSwatch) -> NSRect? {
+        guard let layoutManager else { return nil }
+        let length = (string as NSString).length
+        guard swatch.anchorLocation < length else { return nil }
+        let glyphIndex = layoutManager.glyphIndexForCharacter(at: swatch.anchorLocation)
+        guard glyphIndex < layoutManager.numberOfGlyphs,
+              !layoutManager.propertyForGlyph(at: glyphIndex).contains(.null) else { return nil }
+        let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex,
+                                                      effectiveRange: nil,
+                                                      withoutAdditionalLayout: true)
+        guard !lineRect.isEmpty else { return nil }
+        let glyphLocation = layoutManager.location(forGlyphAt: glyphIndex)
+        let inset = textContainerInset
+        let side = min(12, max(9, floor(lineRect.height * 0.48)))
+        let firstGlyphX = inset.width + lineRect.minX + glyphLocation.x
+        // Require horizontal clearance so zero-indented lines never overlap the opening quote.
+        guard firstGlyphX - side - 4 >= 2 else { return nil }
+        let x = floor(firstGlyphX - side - 6)
+        let y = floor(inset.height + lineRect.minY + (lineRect.height - side) / 2)
+        return NSRect(x: x, y: y, width: side, height: side)
+    }
+
+    private func characterRangeIntersecting(_ viewRect: NSRect) -> NSRange? {
+        guard let layoutManager, let container = textContainer else { return nil }
+        let inset = textContainerInset
+        let containerRect = viewRect.offsetBy(dx: -inset.width, dy: -inset.height)
+        let glyphRange = layoutManager.glyphRange(
+            forBoundingRectWithoutAdditionalLayout: containerRect, in: container)
+        guard glyphRange.length > 0 else { return nil }
+        return layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+    }
+
+    func settingsColorSwatchIndex(at point: NSPoint) -> Int? {
+        guard showsSettingsColorSwatches, !settingsColorSwatches.isEmpty else { return nil }
+        let query = NSRect(x: 0, y: point.y - 16, width: bounds.width, height: 32)
+        let visibleChars = characterRangeIntersecting(query)
+        for (index, swatch) in settingsColorSwatches.enumerated() {
+            if let visibleChars, !NSLocationInRange(swatch.anchorLocation, visibleChars) {
+                continue
+            }
+            guard let rect = settingsColorSwatchRect(for: swatch) else { continue }
+            if rect.insetBy(dx: -3, dy: -3).contains(point) {
+                return index
+            }
+        }
+        return nil
+    }
+
+    private func drawSettingsColorSwatches(in dirtyRect: NSRect) {
+        guard showsSettingsColorSwatches, !settingsColorSwatches.isEmpty else { return }
+        let query = NSRect(x: 0, y: dirtyRect.minY - 8,
+                           width: bounds.width, height: dirtyRect.height + 16)
+        guard let visibleChars = characterRangeIntersecting(query) else { return }
+        let borderColor = NSColor(white: Theme.palette.isDark ? 1 : 0, alpha: 0.24)
+        for (index, swatch) in settingsColorSwatches.enumerated() {
+            guard NSLocationInRange(swatch.anchorLocation, visibleChars) else { continue }
+            guard let rect = settingsColorSwatchRect(for: swatch),
+                  rect.insetBy(dx: -3, dy: -3).intersects(dirtyRect) else { continue }
+            let path = NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3)
+            swatch.color.setFill()
+            path.fill()
+
+            let borderRect = rect.insetBy(dx: 0.5, dy: 0.5)
+            let borderPath = NSBezierPath(roundedRect: borderRect, xRadius: 2.5, yRadius: 2.5)
+            borderColor.setStroke()
+            borderPath.lineWidth = 1
+            borderPath.stroke()
+
+            if isEditable, index == hoveredColorSwatchIndex {
+                let ring = NSBezierPath(roundedRect: rect.insetBy(dx: -1.5, dy: -1.5),
+                                        xRadius: 4, yRadius: 4)
+                Theme.cursor.setStroke()
+                ring.lineWidth = 1.5
+                ring.stroke()
+            }
+        }
+    }
+
+    private func refreshColorSwatchHoverFromPointer() {
+        guard showsSettingsColorSwatches, isEditable, let window else {
+            updateColorSwatchHover(at: nil)
+            return
+        }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        updateColorSwatchHover(at: visibleRect.contains(point) ? point : nil)
+    }
+
+    private func updateColorSwatchHover(at point: NSPoint?) {
+        let next = (isEditable && showsSettingsColorSwatches)
+            ? point.flatMap { settingsColorSwatchIndex(at: $0) }
+            : nil
+        guard next != hoveredColorSwatchIndex else {
+            if next != nil { NSCursor.pointingHand.set() }
+            return
+        }
+        if let prev = hoveredColorSwatchIndex, settingsColorSwatches.indices.contains(prev),
+           let rect = settingsColorSwatchRect(for: settingsColorSwatches[prev]) {
+            setNeedsDisplay(rect.insetBy(dx: -4, dy: -4))
+        }
+        hoveredColorSwatchIndex = next
+        if let next, settingsColorSwatches.indices.contains(next),
+           let rect = settingsColorSwatchRect(for: settingsColorSwatches[next]) {
+            setNeedsDisplay(rect.insetBy(dx: -4, dy: -4))
+            NSCursor.pointingHand.set()
+        } else if point != nil {
+            NSCursor.iBeam.set()
+        }
+    }
 }
 

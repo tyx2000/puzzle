@@ -1589,7 +1589,7 @@ final class TreeRowView: FlatRowView {
     /// guide costs no bitmap, and it repaints with the theme like the row.
     private var guides: [FlatView] = []
     static var guideColour: NSColor {
-        Theme.gutter.withAlphaComponent(ThemePalette.indentGuideStrength)
+        Theme.indentGuide
     }
 
     override func layout() {

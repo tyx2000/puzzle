@@ -1,7 +1,7 @@
 import AppKit
 
 /// The colours the app paints, from the palette settings.json's "theme" names
-/// — Ayu Dark unless it names another (see `ThemePalette`). Nothing follows the
+/// — Paper Light unless it names another (see `ThemePalette`). Nothing follows the
 /// system appearance. Font and exact row heights also come from settings.json.
 ///
 /// A token is one NSColor for the life of the process, whose value is the
@@ -41,15 +41,15 @@ enum Theme {
     }
     /// The palette being painted: the one settings.json named at launch, or
     /// the one `apply(_:)` switched to since.
-    private(set) static var palette = ThemePalette.named(Settings.shared.theme) ?? .default
+    private(set) static var palette = Settings.shared.resolvedTheme
 
     /// One token's colour in the palette being painted.
     private final class Swatch {
-        let path: KeyPath<ThemePalette, UInt32>
+        let resolve: (ThemePalette) -> NSColor
         var colour: NSColor
-        init(path: KeyPath<ThemePalette, UInt32>, colour: NSColor) {
-            self.path = path
-            self.colour = colour
+        init(resolve: @escaping (ThemePalette) -> NSColor, palette: ThemePalette) {
+            self.resolve = resolve
+            colour = resolve(palette)
         }
     }
     /// Every token made so far. Tokens are made on first use, which can be
@@ -58,11 +58,16 @@ enum Theme {
     private static let swatchLock = NSLock()
 
     private static func token(_ path: KeyPath<ThemePalette, UInt32>) -> NSColor {
-        let swatch = Swatch(path: path, colour: hex(palette[keyPath: path]))
-        swatchLock.lock()
-        swatches.append(swatch)
-        swatchLock.unlock()
-        return NSColor(name: nil) { _ in swatch.colour }
+        token { hex($0[keyPath: path]) }
+    }
+
+    private static func token(_ resolve: @escaping (ThemePalette) -> NSColor) -> NSColor {
+        let swatch = swatchLock.withLock {
+            let swatch = Swatch(resolve: resolve, palette: palette)
+            swatches.append(swatch)
+            return swatch
+        }
+        return NSColor(name: nil) { _ in swatchLock.withLock { swatch.colour } }
     }
 
     /// Paint `newPalette` from now on: every token takes its colour, AppKit's
@@ -70,12 +75,14 @@ enum Theme {
     /// `repaintAllWindows()`. False when it is the palette already painted.
     @discardableResult
     static func apply(_ newPalette: ThemePalette) -> Bool {
-        guard newPalette.id != palette.id else { return false }
-        palette = newPalette
-        swatchLock.lock()
-        let all = swatches
-        swatchLock.unlock()
-        for swatch in all { swatch.colour = hex(newPalette[keyPath: swatch.path]) }
+        let changed = swatchLock.withLock {
+            guard newPalette.id != palette.id
+                    || newPalette.appliedOverrides != palette.appliedOverrides else { return false }
+            palette = newPalette
+            for swatch in swatches { swatch.colour = swatch.resolve(newPalette) }
+            return true
+        }
+        guard changed else { return false }
         applyAppearance()
         invalidateCaches()
         return true
@@ -85,9 +92,7 @@ enum Theme {
     /// and draw every window again in it. True when it switched.
     @discardableResult
     static func followSettings() -> Bool {
-        guard let named = ThemePalette.named(Settings.shared.theme), apply(named) else {
-            return false
-        }
+        guard apply(Settings.shared.resolvedTheme) else { return false }
         repaintAllWindows()
         return true
     }
@@ -109,10 +114,10 @@ enum Theme {
         view.subviews.forEach(repaint)
     }
 
-    private static func hex(_ v: UInt32) -> NSColor {
+    private static func hex(_ v: UInt32, alpha: CGFloat = 1) -> NSColor {
         NSColor(srgbRed: CGFloat((v >> 16) & 0xff) / 255.0,
                 green: CGFloat((v >> 8) & 0xff) / 255.0,
-                blue: CGFloat(v & 0xff) / 255.0, alpha: 1.0)
+                blue: CGFloat(v & 0xff) / 255.0, alpha: alpha)
     }
 
     /// AppKit's own chrome — menus, text selection, scrollers, sheets — takes
@@ -180,8 +185,7 @@ enum Theme {
     static let inputBorder = token(\.inputBorder)
     static let inputBorderFocused = token(\.inputBorderFocused)
     static let toggleActiveBackground = token(\.toggleActiveBackground)
-    // Git diff: Ayu's markup.inserted / markup.deleted, with backgrounds mixed
-    // down to sit under code without drowning it.
+    // Git diff marks and the quieter backgrounds that sit under code.
     static let diffAddedText = token(\.diffAddedText)
     static let diffRemovedText = token(\.diffRemovedText)
     /// A panel laid over the code — the gutter's diff — a step lighter than
@@ -201,8 +205,6 @@ enum Theme {
     static let red = token(\.red)
     static let green = token(\.green)
     static let yellow = token(\.yellow)
-    /// The palette's orange — Ayu paints keywords in it — named here as a hue
-    /// so a panel can ask for it without asking for "keyword".
     static let orange = token(\.orange)
     static let blue = token(\.blue)
     static let purple = token(\.purple)
@@ -216,19 +218,18 @@ enum Theme {
     /// each end's tint is the line's colour where it is.
     static let matchLineStart = token(\.matchLineStart)
     static let matchLineEnd = token(\.matchLineEnd)
+    static let indentGuide = token { palette in
+        let ink = palette.indentGuideInk
+        return hex(ink.rgb, alpha: ink.alpha)
+    }
 
-    // Syntax roles are named for the role, not the hue: Ayu paints types blue
-    // and calls yellow, which is the reverse of most palettes, and code that
-    // asked for `blue` would have to know that.
-    static let syntaxType = token(\.syntaxType)
-    static let syntaxFunction = token(\.syntaxFunction)
-    static let syntaxKeyword = token(\.syntaxKeyword)
-    static let syntaxConstant = token(\.syntaxConstant)
-    /// Strings and properties have roles of their own because not every
-    /// palette paints them in a hue: GitHub's strings are navy and its
-    /// properties blue, where Ayu's are its green and its red.
-    static let syntaxString = token(\.syntaxString)
-    static let syntaxProperty = token(\.syntaxProperty)
+    // Syntax roles
+    static let syntaxType = token(\.syntax.type)
+    static let syntaxFunction = token(\.syntax.function)
+    static let syntaxKeyword = token(\.syntax.keyword)
+    static let syntaxConstant = token(\.syntax.constant)
+    static let syntaxString = token(\.syntax.string)
+    static let syntaxProperty = token(\.syntax.property)
 
     // Font + exact row metrics come from settings.json.
 
