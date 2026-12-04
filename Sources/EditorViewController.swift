@@ -221,7 +221,7 @@ final class EditorViewController: NSViewController {
     func closeTerminal(for directory: URL) {
         guard let terminal = terminalSessions.removeValue(forKey: directory) else { return }
         if activeTerminal === terminal { hideTerminal(restoreFocus: true) }
-        if terminal.process.running { terminal.terminate() }
+        terminal.stopShell()
     }
 
     /// Blame is keyed by file and line; a commit or checkout invalidates it.

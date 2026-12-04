@@ -141,6 +141,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return .terminateNow
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        windows.forEach { $0.editor.detachAllPanes() }
+    }
+
     /// FSEvents normally delivers external Git changes while Puzzle is in the
     /// background. Refresh on activation as a fallback for coalesced/missed
     /// events and for repositories whose metadata directory was replaced.

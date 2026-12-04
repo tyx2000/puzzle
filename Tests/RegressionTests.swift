@@ -911,6 +911,78 @@ enum RegressionTests {
                     && second.signature == "(x: i32)" && second.edit == nil,
                    "explicit JSON null in textEdit/labelDetails or insertText fallback failed: \(second)")
         client.closeDocument()
+
+        // 4. Candidate list cap preserves late exact-prefix matches ahead of fuzzy ones.
+        var bigList: [[String: Any]] = (0..<500).map { ["label": "fuzzy_\($0)", "kind": 6] }
+        bigList.append(["label": "target_exact", "kind": 3])
+        let capped = CodeCompletionItem.candidates(from: ["items": bigList], prefix: "target", limit: 25)
+        try expect(capped.count == 25 && capped.first?.label == "target_exact",
+                   "candidate cap should bound count to 25 while keeping late exact-prefix match first")
+
+        // 5. Idle shutdown tears down the LSP connection and lazily reconnects without backoff.
+        let idleClient = LSPCompletionClient(
+            spec: LanguageServerRegistry.rust,
+            root: root,
+            initialLanguageId: "rust",
+            idleTimeout: 0.25,
+            launchOverride: (URL(fileURLWithPath: "/usr/bin/python3"), [script.path])
+        )
+        var idleFirst: [CodeCompletionItem]?
+        idleClient.complete(snapshot, at: expectedPos, prefix: "", trigger: ":") { idleFirst = $0 }
+        let idleDeadline1 = Date().addingTimeInterval(5)
+        while idleFirst == nil, Date() < idleDeadline1 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        try expect(idleFirst?.count == 2 && idleClient.isConnectedForTesting,
+                   "idleClient did not connect and return initial items")
+        let dropDeadline = Date().addingTimeInterval(2)
+        while idleClient.isConnectedForTesting, Date() < dropDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        try expect(!idleClient.isConnectedForTesting,
+                   "idleClient did not shut down LSP connection after idleTimeout")
+        var idleSecond: [CodeCompletionItem]?
+        idleClient.complete(snapshot, at: expectedPos, prefix: "", trigger: ":") { idleSecond = $0 }
+        let idleDeadline2 = Date().addingTimeInterval(5)
+        while idleSecond == nil, Date() < idleDeadline2 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        try expect(idleSecond?.count == 2 && idleClient.isConnectedForTesting,
+                   "idleClient failed to lazily reconnect after idle shutdown")
+        idleClient.closeDocument()
+
+        // 5b. Cold-start followed by immediate cancel() still arms idle shutdown.
+        let cancelledClient = LSPCompletionClient(
+            spec: LanguageServerRegistry.rust,
+            root: root,
+            initialLanguageId: "rust",
+            idleTimeout: 0.25,
+            launchOverride: (URL(fileURLWithPath: "/usr/bin/python3"), [script.path])
+        )
+        cancelledClient.complete(snapshot, at: expectedPos, prefix: "", trigger: ":") { _ in }
+        cancelledClient.cancel()
+        let cancelDropDeadline = Date().addingTimeInterval(2.5)
+        while cancelledClient.isConnectedForTesting, Date() < cancelDropDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        try expect(!cancelledClient.isConnectedForTesting,
+                   "cold-start cancelled LSP client did not shut down after idleTimeout")
+
+        // 6. Embedded terminal caps Kitty graphics cache and stopShell() exits & reaps the shell.
+        let terminal = ProjectTerminalView(directory: root)
+        try expect(terminal.getTerminal().options.kittyImageCacheLimitBytes <= 8 * 1024 * 1024,
+                   "ProjectTerminalView should cap kittyImageCacheLimitBytes")
+        terminal.startShell()
+        let shellPid = terminal.process.shellPid
+        try expect(shellPid > 0 && terminal.process.running,
+                   "ProjectTerminalView failed to launch shell for stopShell regression test")
+        terminal.stopShell()
+        let reapDeadline = Date().addingTimeInterval(3)
+        while Darwin.kill(shellPid, 0) == 0, Date() < reapDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        try expect(Darwin.kill(shellPid, 0) != 0,
+                   "ProjectTerminalView.stopShell() left shell pid \(shellPid) alive or unreaped")
     }
 
     private static func testLiveLanguageServersSmoke() throws {

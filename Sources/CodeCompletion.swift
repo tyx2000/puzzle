@@ -42,7 +42,7 @@ final class CodeCompletionController {
         }
         dismiss()
         let previous = self.document
-        let root = projectRoot ?? document.url.deletingLastPathComponent()
+        let root = (projectRoot ?? document.url.deletingLastPathComponent()).resolvingSymlinksInPath()
         self.document = document
         self.route = route
         self.root = root
@@ -432,7 +432,7 @@ private final class CodeCompletionList: NSPanel, NSTableViewDataSource, NSTableV
         if opening {
             let font = Theme.editorFont()
             table.rowHeight = max(24, ceil(font.ascender - font.descender) + 8)
-            let longest = items.map { Self.title(for: $0).size().width }.max() ?? 0
+            let longest = items.prefix(40).map { Self.title(for: $0).size().width }.max() ?? 0
             preferredWidth = min(max(180, ceil(longest) + 24), 540)
             surface.layer?.backgroundColor = Theme.raisedSurface.cgColor
             surface.layer?.borderColor = Theme.raisedEdge.cgColor

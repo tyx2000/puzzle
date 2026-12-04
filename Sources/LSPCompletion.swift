@@ -108,9 +108,11 @@ struct CodeCompletionItem: Hashable {
         guard additionalEdits.count == extra.count else { return nil }
     }
 
-    static func candidates(from result: Any?, prefix: String) -> [Self] {
+    static let maxCandidates = 300
+
+    static func candidates(from result: Any?, prefix: String, limit: Int = maxCandidates) -> [Self] {
         let items = (result as? [String: Any])?["items"] ?? result
-        guard let list = items as? [[String: Any]] else { return [] }
+        guard let list = items as? [[String: Any]], limit > 0 else { return [] }
         var seen = Set<Self>()
         var exactPrefix: [Self] = []
         var otherMatches: [Self] = []
@@ -120,11 +122,13 @@ struct CodeCompletionItem: Hashable {
             // case-sensitive prefix matches ahead of fuzzy matches.
             if item.filterText.hasPrefix(prefix) {
                 exactPrefix.append(item)
-            } else {
+                if exactPrefix.count >= limit { break }
+            } else if otherMatches.count < limit {
                 otherMatches.append(item)
             }
         }
-        return exactPrefix + otherMatches
+        let remaining = limit - exactPrefix.count
+        return remaining > 0 ? exactPrefix + otherMatches.prefix(remaining) : exactPrefix
     }
 }
 
@@ -407,7 +411,12 @@ final class LSPCompletionClient {
     }
 
     private struct Request {
-        let snapshot: Snapshot
+        let url: URL
+        let languageId: String
+        let revision: Int
+        /// Cleared immediately once `didOpen`/`didChange` is written to the pipe
+        /// so large source files are not retained while awaiting the reply.
+        var text: String?
         let position: CodeCompletionPosition
         let prefix: String
         let trigger: String?
@@ -441,7 +450,15 @@ final class LSPCompletionClient {
         deinit {
             output.readabilityHandler = nil
             try? input.close()
-            if process.isRunning { process.terminate() }
+            if process.isRunning {
+                let proc = process
+                proc.terminate()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                    if proc.isRunning {
+                        _ = Darwin.kill(proc.processIdentifier, SIGKILL)
+                    }
+                }
+            }
         }
 
         func send(_ message: [String: Any]) throws {
@@ -452,9 +469,12 @@ final class LSPCompletionClient {
         }
     }
 
+    static let defaultIdleTimeout: TimeInterval = 300
+
     let spec: LSPServerSpec
     let root: URL
     let initialLanguageId: String
+    let idleTimeout: TimeInterval
     private let launchOverride: (executable: URL, arguments: [String])?
     private let queue: DispatchQueue
     private var connection: Connection?
@@ -462,35 +482,58 @@ final class LSPCompletionClient {
     private var reopenAfter = Date.distantPast
     private var openDocument: (url: URL, revision: Int, needsIndexRefresh: Bool)?
     private var request: Request?
+    private var idleShutdown: DispatchWorkItem?
     private var nextID = 2 // initialize uses 1
     private static let headerEnd = Data("\r\n\r\n".utf8)
 
+    var isConnectedForTesting: Bool {
+        queue.sync { connection != nil }
+    }
+
     init(spec: LSPServerSpec, root: URL, initialLanguageId: String = "",
+         idleTimeout: TimeInterval = defaultIdleTimeout,
          launchOverride: (executable: URL, arguments: [String])? = nil) {
         self.spec = spec
         self.root = root.resolvingSymlinksInPath()
         self.initialLanguageId = initialLanguageId
+        self.idleTimeout = idleTimeout
         self.launchOverride = launchOverride
         self.queue = DispatchQueue(label: "app.puzzle.lsp-completion.\(spec.id)", qos: .userInitiated)
+    }
+
+    deinit {
+        idleShutdown?.cancel()
     }
 
     func complete(_ snapshot: Snapshot, at position: CodeCompletionPosition,
                   prefix: String, trigger: String?, reply: @escaping ([CodeCompletionItem]) -> Void) {
         queue.async {
             self.cancelRequest()
-            self.request = Request(snapshot: snapshot, position: position, prefix: prefix,
+            self.idleShutdown?.cancel()
+            self.idleShutdown = nil
+            self.request = Request(url: snapshot.url.resolvingSymlinksInPath(),
+                                   languageId: snapshot.languageId,
+                                   revision: snapshot.revision,
+                                   text: snapshot.text,
+                                   position: position, prefix: prefix,
                                    trigger: trigger, reply: reply)
             if self.connection == nil { self.start(languageId: snapshot.languageId) }
             self.sendRequestIfReady()
         }
     }
 
-    func cancel() { queue.async { self.cancelRequest() } }
+    func cancel() {
+        queue.async {
+            self.cancelRequest()
+            self.scheduleIdleShutdown()
+        }
+    }
 
     func closeDocument() {
         queue.async {
             self.cancelRequest()
             self.sendDocumentClose()
+            self.scheduleIdleShutdown()
         }
     }
 
@@ -556,25 +599,27 @@ final class LSPCompletionClient {
 
     private func sendRequestIfReady() {
         guard initialized, let pending = request, pending.id == nil else { return }
-        let snapshot = pending.snapshot
-        let canonicalURL = snapshot.url.resolvingSymlinksInPath()
+        let canonicalURL = pending.url
         let uri = canonicalURL.absoluteString
         if openDocument?.url != canonicalURL {
+            guard let text = pending.text else { return }
             sendDocumentClose()
             guard send(["method": "textDocument/didOpen", "params": ["textDocument": [
                 "uri": uri,
-                "languageId": snapshot.languageId,
-                "version": snapshot.revision,
-                "text": snapshot.text,
+                "languageId": pending.languageId,
+                "version": pending.revision,
+                "text": text,
             ] as [String: Any]]]) else { return }
-            openDocument = (canonicalURL, snapshot.revision, spec.refreshesFirstCompletion)
-        } else if openDocument?.revision != snapshot.revision {
+            openDocument = (canonicalURL, pending.revision, spec.refreshesFirstCompletion)
+        } else if openDocument?.revision != pending.revision {
+            guard let text = pending.text else { return }
             guard send(["method": "textDocument/didChange", "params": [
-                "textDocument": ["uri": uri, "version": snapshot.revision] as [String: Any],
-                "contentChanges": [["text": snapshot.text]],
+                "textDocument": ["uri": uri, "version": pending.revision] as [String: Any],
+                "contentChanges": [["text": text]],
             ] as [String: Any]]) else { return }
-            openDocument?.revision = snapshot.revision
+            openDocument?.revision = pending.revision
         }
+        request?.text = nil
         let id = nextID
         nextID += 1
         request?.id = id
@@ -606,10 +651,34 @@ final class LSPCompletionClient {
     private func finish(_ items: [CodeCompletionItem]) {
         let reply = request?.reply
         request = nil
+        scheduleIdleShutdown()
         if let reply { DispatchQueue.main.async { reply(items) } }
     }
 
+    private func scheduleIdleShutdown() {
+        idleShutdown?.cancel()
+        idleShutdown = nil
+        guard idleTimeout > 0, connection != nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.request == nil, self.connection != nil else { return }
+            self.shutdownForIdle()
+        }
+        idleShutdown = work
+        queue.asyncAfter(deadline: .now() + idleTimeout, execute: work)
+    }
+
+    private func shutdownForIdle() {
+        idleShutdown?.cancel()
+        idleShutdown = nil
+        sendDocumentClose()
+        connection = nil
+        openDocument = nil
+        initialized = false
+    }
+
     private func disconnected() {
+        idleShutdown?.cancel()
+        idleShutdown = nil
         connection = nil
         openDocument = nil
         initialized = false
@@ -653,6 +722,10 @@ final class LSPCompletionClient {
             let end = begin + length
             let body = connection.received.subdata(in: begin..<end)
             connection.received.removeSubrange(..<end)
+            if connection.received.isEmpty {
+                // Release peak backing capacity after large completion payloads.
+                connection.received = Data()
+            }
             guard let message = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
                 disconnected()
                 return
@@ -671,7 +744,11 @@ final class LSPCompletionClient {
                 return
             }
             initialized = true
-            sendRequestIfReady()
+            if request == nil {
+                scheduleIdleShutdown()
+            } else {
+                sendRequestIfReady()
+            }
         } else if let request, let requestID = request.id, id as? Int == requestID {
             if openDocument?.needsIndexRefresh == true, message["result"] != nil {
                 // Some servers (notably clangd) can answer the very first

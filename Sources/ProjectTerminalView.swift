@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftTerm
 
 /// One shell session for an open project. The view can be detached and mounted
@@ -14,6 +15,8 @@ final class ProjectTerminalView: LocalProcessTerminalView {
         super.init(frame: NSRect(x: 0, y: 0, width: 480, height: 220))
         translatesAutoresizingMaskIntoConstraints = false
         setAccessibilityLabel("Terminal in \(directory.lastPathComponent)")
+        // Cap SwiftTerm's Kitty graphics cache (defaults to 320 MB per terminal).
+        getTerminal().options.kittyImageCacheLimitBytes = 4 * 1024 * 1024
         installThemedScroller()
         refreshAppearance()
     }
@@ -21,8 +24,78 @@ final class ProjectTerminalView: LocalProcessTerminalView {
     required init?(coder: NSCoder) { fatalError() }
 
     deinit {
+        stopShell()
         if let scrollerStyleObserver {
             NotificationCenter.default.removeObserver(scrollerStyleObserver)
+        }
+    }
+
+    /// Terminate the interactive login shell cleanly so the PTY master FD and
+    /// SwiftTerm's DispatchIO reader are released instead of hanging on SIGTERM.
+    func stopShell() {
+        guard process.running else { return }
+        let pid = process.shellPid
+        terminate()
+        guard pid > 0 else { return }
+        // Interactive login shells (zsh/bash) ignore SIGTERM; SIGHUP to the
+        // session's process group exits cleanly and unblocks DispatchIO.
+        _ = Darwin.kill(-pid, SIGHUP)
+        _ = Darwin.kill(pid, SIGHUP)
+        Self.reapShell(pid: pid)
+    }
+
+    private static let reaperQueue = DispatchQueue(label: "app.puzzle.terminal-reaper", qos: .utility)
+
+    /// Wait for `pid` to exit and reap it so closing a terminal never leaves a
+    /// zombie shell, escalating to SIGKILL only if `waitpid(WNOHANG) == 0`
+    /// proves `pid` is still our live, unreaped child (preventing recycled-PID kills).
+    private static func reapShell(pid: pid_t) {
+        reaperQueue.async {
+            var status: Int32 = 0
+            if waitpid(pid, &status, WNOHANG) != 0 { return }
+
+            let source = DispatchSource.makeProcessSource(
+                identifier: pid, eventMask: .exit, queue: reaperQueue)
+            var finished = false
+            var escalation: DispatchWorkItem?
+            var finalReap: DispatchWorkItem?
+
+            func complete() {
+                guard !finished else { return }
+                finished = true
+                escalation?.cancel()
+                escalation = nil
+                finalReap?.cancel()
+                finalReap = nil
+                source.cancel()
+            }
+
+            source.setEventHandler {
+                var st: Int32 = 0
+                if waitpid(pid, &st, WNOHANG) != 0 { complete() }
+            }
+
+            let killWork = DispatchWorkItem {
+                guard !finished else { return }
+                var st: Int32 = 0
+                let res = waitpid(pid, &st, WNOHANG)
+                if res != 0 {
+                    complete()
+                    return
+                }
+                _ = Darwin.kill(-pid, SIGKILL)
+                _ = Darwin.kill(pid, SIGKILL)
+                let sweep = DispatchWorkItem {
+                    var st2: Int32 = 0
+                    _ = waitpid(pid, &st2, WNOHANG)
+                    complete()
+                }
+                finalReap = sweep
+                reaperQueue.asyncAfter(deadline: .now() + 0.5, execute: sweep)
+            }
+            escalation = killWork
+            source.resume()
+            reaperQueue.asyncAfter(deadline: .now() + 1.5, execute: killWork)
         }
     }
 
