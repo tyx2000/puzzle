@@ -31,6 +31,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     private var lineActivatedURLs: Set<URL> = []
     private var suppressSelectionSideEffects = false
     private var definitionNavigationGeneration = 0
+    private var formatOnSaveGeneration = 0
     private var definitionHoverGeneration = 0
     private var definitionHoverWork: DispatchWorkItem?
     private var definitionHoverURL: URL?
@@ -1337,6 +1338,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         clearDefinitionHover()
         let url = openURLs[index]
         if url != previousURL {
+            formatOnSaveGeneration += 1
             markdownLinkSource = nil
             textView.topSlack = 0
             detachSettingsColorPicker()
@@ -1529,6 +1531,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         foldedBlocks.removeValue(forKey: url)
         defer { onTabClosed?(url) }
         if openURLs.isEmpty {
+            formatOnSaveGeneration += 1
             activeIndex = nil
             codeCompletion?.activate(nil, projectRoot: repositoryRoot)
             detachSettingsColorPicker()
@@ -1693,7 +1696,70 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
 
     func save() {
         guard let doc = currentDocument else { return }
-        saveCoordinator.save(doc, because: .explicit)
+        formatOnSaveGeneration += 1
+        let generation = formatOnSaveGeneration
+        idleSaveWork?.cancel()
+        idleSaveWork = nil
+        let source = doc.storage.string
+        guard Settings.shared.formatOnSave,
+              !doc.isVirtual, !doc.isReadOnly, doc.url.isFileURL,
+              !isSettingsFile(doc.url),
+              source.utf8.count <= CodeFormatter.maximumBytes,
+              !textView.hasMarkedText(),
+              let launch = CodeFormatter.resolveLaunch(
+                  for: doc.url, languageName: doc.languageSpec?.name, projectRoot: repositoryRoot) else {
+            saveCoordinator.save(doc, because: .explicit)
+            return
+        }
+        let startRevision = doc.textRevision
+        CodeFormatter.format(source, using: launch,
+                             workingDirectory: doc.url.deletingLastPathComponent()) { [weak self, weak doc] formatted in
+            guard let self, let doc,
+                  self.formatOnSaveGeneration == generation,
+                  self.currentDocument === doc else { return }
+            if doc.textRevision == startRevision,
+               !self.textView.hasMarkedText(),
+               let formatted, formatted != source {
+                self.applyFormattedText(formatted, to: doc)
+            }
+            self.idleSaveWork?.cancel()
+            self.idleSaveWork = nil
+            self.saveCoordinator.save(doc, because: .explicit)
+        }
+    }
+
+    private func applyFormattedText(_ formatted: String, to doc: Document) {
+        let oldText = doc.storage.string
+        guard let change = CodeFormatter.minimalReplacement(from: oldText, to: formatted) else { return }
+        let selected = textView.selectedRange()
+        let startLine = doc.lineIndex.line(at: selected.location)
+        let startColumn = selected.location - doc.lineIndex.start(ofLine: startLine)
+        let endLocation = NSMaxRange(selected)
+        let endLine = doc.lineIndex.line(at: endLocation)
+        let endColumn = endLocation - doc.lineIndex.start(ofLine: endLine)
+        let visibleOrigin = scrollView.documentVisibleRect.origin
+
+        // Keep formatting in its own undo step so ⌘Z reverts only the format,
+        // not the user's preceding typing.
+        textView.breakUndoCoalescing()
+        guard textView.shouldChangeText(in: change.range, replacementString: change.replacement) else { return }
+        doc.storage.replaceCharacters(in: change.range, with: change.replacement)
+        textView.didChangeText()
+
+        let newNS = doc.storage.string as NSString
+        let newStart = CodeFormatter.offset(
+            forLine: startLine, column: startColumn, in: doc.lineIndex, text: newNS)
+        let newEnd = selected.length > 0
+            ? max(newStart, CodeFormatter.offset(
+                forLine: endLine, column: endColumn, in: doc.lineIndex, text: newNS))
+            : newStart
+        textView.setSelectedRange(NSRange(location: newStart, length: newEnd - newStart))
+        let docHeight = scrollView.documentView?.bounds.height ?? 0
+        let clipHeight = scrollView.contentView.bounds.height
+        let maxY = max(0, docHeight - clipHeight)
+        let clampedOrigin = NSPoint(x: visibleOrigin.x, y: min(max(0, visibleOrigin.y), maxY))
+        scrollView.contentView.scroll(to: clampedOrigin)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
     /// Write the buffer the user is leaving, the way Zed's
@@ -1886,6 +1952,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// pane leaves its layout manager attached to the document — leaking it,
     /// and pinning that document against eviction forever.
     func detachFromDocument() {
+        formatOnSaveGeneration += 1
         codeCompletion?.activate(nil, projectRoot: repositoryRoot)
         reportCaretPosition(in: nil)
         detachSettingsColorPicker()
@@ -1915,6 +1982,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         detachSettingsColorPicker()
         gitChangePopover?.close()
         clearDefinitionHover()
+        formatOnSaveGeneration += 1
         blameGeneration += 1
         blameWork?.cancel()
         blameWork = nil
@@ -2870,8 +2938,13 @@ extension EditorPaneViewController: DocumentSaveHost {
 extension EditorPaneViewController {
     private func isSettingsFile(_ url: URL) -> Bool {
         let target = settingsFileURLOverrideForTesting ?? Settings.fileURL
-        return url.standardizedFileURL.resolvingSymlinksInPath()
-            == target.standardizedFileURL.resolvingSymlinksInPath()
+        let lhs = url.standardizedFileURL.resolvingSymlinksInPath()
+        let rhs = target.standardizedFileURL.resolvingSymlinksInPath()
+        if let lhsId = try? lhs.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject,
+           let rhsId = try? rhs.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject {
+            return lhsId.isEqual(rhsId)
+        }
+        return lhs == rhs
     }
 
     func openSettingsColorPicker(for swatch: SettingsColorSwatch) {

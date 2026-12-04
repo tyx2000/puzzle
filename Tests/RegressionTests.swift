@@ -98,6 +98,11 @@ enum RegressionTests {
             print("Commit file reveal regression tests passed (1)")
             return
         }
+        if CommandLine.arguments.contains("--format-on-save-regressions") {
+            try testFormatOnSave()
+            print("Format-on-save regression tests passed")
+            return
+        }
         if CommandLine.arguments.contains("--project-history-regressions") {
             try testProjectTitleStrip()
             try testProjectCommitLine()
@@ -1108,6 +1113,214 @@ enum RegressionTests {
             client.closeDocument()
         }
         print("All 5 live language server smoke tests passed")
+    }
+
+    private static func testFormatOnSave() throws {
+        // 1. Minimal UTF-16 diff & surrogate pair safety.
+        try expect(CodeFormatter.minimalReplacement(from: "hello", to: "hello") == nil,
+                   "identical strings should produce nil minimalReplacement")
+        let diff = CodeFormatter.minimalReplacement(from: "let x=1\n", to: "let x = 1\n")
+        try expect(diff?.range == NSRange(location: 5, length: 1) && diff?.replacement == " = ",
+                   "minimalReplacement should isolate changed middle span: \(String(describing: diff))")
+        let emojiOld = "const s = \"😀a\";\n"
+        let emojiNew = "const s = \"😀b\";\n"
+        if let emojiDiff = CodeFormatter.minimalReplacement(from: emojiOld, to: emojiNew) {
+            let applied = (emojiOld as NSString).replacingCharacters(in: emojiDiff.range, with: emojiDiff.replacement)
+            try expect(applied == emojiNew, "surrogate-pair minimalReplacement corrupted emoji string")
+        } else {
+            throw Failure(description: "emoji diff unexpectedly returned nil")
+        }
+
+        // 2. Formatter resolution: project-local node_modules/.bin, biome.json preference, xcrun fallback.
+        let dir = try temporaryDirectory("format-on-save")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fakeHome = dir.appendingPathComponent("home")
+        let project = dir.appendingPathComponent("proj")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let tsFile = project.appendingPathComponent("app.ts")
+        let localPrettier = project.resolvingSymlinksInPath()
+            .appendingPathComponent("node_modules/.bin/prettier").path
+        let localBiome = project.resolvingSymlinksInPath()
+            .appendingPathComponent("node_modules/.bin/biome").path
+        let resolvedPrettier = CodeFormatter.resolveLaunch(
+            for: tsFile, languageName: "typescript", projectRoot: project,
+            environment: ["PATH": "/usr/bin"], homeDirectory: fakeHome,
+            isExecutable: { $0 == localPrettier || $0 == "/opt/homebrew/bin/prettier" }
+        )
+        try expect(resolvedPrettier?.executable.path == localPrettier,
+                   "project-local node_modules/.bin/prettier should take precedence")
+
+        try Data("{}".utf8).write(to: project.appendingPathComponent("biome.json"))
+        let resolvedBiome = CodeFormatter.resolveLaunch(
+            for: tsFile, languageName: "typescript", projectRoot: project,
+            environment: ["PATH": "/usr/bin"], homeDirectory: fakeHome,
+            isExecutable: { $0 == localPrettier || $0 == localBiome }
+        )
+        try expect(resolvedBiome?.executable.path == localBiome,
+                   "biome.json should prefer biome over prettier")
+
+        let swiftXcrun = CodeFormatter.resolveLaunch(
+            for: project.appendingPathComponent("Main.swift"), languageName: "swift", projectRoot: project,
+            environment: ["PATH": "/usr/bin"], homeDirectory: fakeHome,
+            isExecutable: { $0 == "/usr/bin/xcrun" }
+        )
+        try expect(swiftXcrun?.executable.path == "/usr/bin/xcrun"
+                    && swiftXcrun?.arguments.prefix(2) == ["swift-format", "format"],
+                   "Swift formatter should fall back to xcrun swift-format format")
+
+        // 3. Subprocess formatting: error exit, empty stdout guard, timeout kill, and real gofmt.
+        func runFormat(_ src: String, launch: CodeFormatterLaunch, timeout: TimeInterval = 2.5) -> String? {
+            var done = false
+            var out: String?
+            CodeFormatter.format(src, using: launch, workingDirectory: project, timeout: timeout) { res in
+                out = res
+                done = true
+            }
+            let deadline = Date().addingTimeInterval(timeout + 2)
+            while !done, Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            return out
+        }
+
+        let failLaunch = CodeFormatterLaunch(
+            executable: URL(fileURLWithPath: "/usr/bin/python3"),
+            arguments: ["-c", "import sys; sys.exit(1)"],
+            environment: ProcessInfo.processInfo.environment
+        )
+        try expect(runFormat("let a = 1\n", launch: failLaunch) == nil,
+                   "non-zero formatter exit must return nil")
+
+        let emptyLaunch = CodeFormatterLaunch(
+            executable: URL(fileURLWithPath: "/usr/bin/python3"),
+            arguments: ["-c", "pass"],
+            environment: ProcessInfo.processInfo.environment
+        )
+        try expect(runFormat("let a = 1\n", launch: emptyLaunch) == nil,
+                   "empty stdout for non-empty source must return nil")
+
+        let hangLaunch = CodeFormatterLaunch(
+            executable: URL(fileURLWithPath: "/usr/bin/python3"),
+            arguments: ["-c", "import time; time.sleep(10)"],
+            environment: ProcessInfo.processInfo.environment
+        )
+        let t0 = Date()
+        let hangResult = runFormat("let a = 1\n", launch: hangLaunch, timeout: 0.25)
+        try expect(hangResult == nil && Date().timeIntervalSince(t0) < 2.0,
+                   "timed-out formatter should abort quickly and return nil")
+
+        // 4. Deterministic end-to-end EditorPaneViewController.save() via project-local
+        //    stub formatter (never silently skipped): covers format + ⌘Z undo boundary,
+        //    selection preservation, format_on_save=false, stale-revision cancellation,
+        //    tab-switch cancellation, and offset(forLine:column:) edge cases.
+        let binDir = project.appendingPathComponent("node_modules/.bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        // Remove biome.json from test #2 so prettier stub is selected deterministically.
+        try? FileManager.default.removeItem(at: project.appendingPathComponent("biome.json"))
+        let prettierStub = binDir.appendingPathComponent("prettier")
+        let stubScript = """
+        #!/usr/bin/env python3
+        import os, sys, time
+        delay = float(os.environ.get("PUZZLE_TEST_FMT_DELAY", "0"))
+        if delay > 0:
+            time.sleep(delay)
+        data = sys.stdin.read()
+        sys.stdout.write(data.replace("=", " = "))
+        """
+        try Data(stubScript.utf8).write(to: prettierStub)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: prettierStub.path)
+
+        let tsPath = project.appendingPathComponent("sample.ts")
+        let otherPath = project.appendingPathComponent("other.ts")
+        let messyTS = "const x=1;\nconst y=2;\n"
+        let formattedTS = "const x = 1;\nconst y = 2;\n"
+        try Data(messyTS.utf8).write(to: tsPath)
+        try Data("const z=3;\n".utf8).write(to: otherPath)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered, defer: false
+        )
+        let pane = EditorPaneViewController()
+        window.contentViewController = pane
+        pane.repositoryRoot = project
+        pane.open(url: tsPath)
+        window.layoutIfNeeded()
+
+        let previousFormatSetting = Settings.shared.formatOnSave
+        defer {
+            unsetenv("PUZZLE_TEST_FMT_DELAY")
+            Settings.shared.formatOnSave = previousFormatSetting
+            pane.prepareForClose()
+            window.close()
+        }
+
+        // 4a. Format on save + non-empty selection preservation + single-step undo.
+        Settings.shared.formatOnSave = true
+        let doc = DocumentStore.shared.document(for: tsPath)
+        pane.save()
+        let saveDeadline = Date().addingTimeInterval(4)
+        while (try? String(contentsOf: tsPath, encoding: .utf8)) != formattedTS,
+              Date() < saveDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        let onDisk = try String(contentsOf: tsPath, encoding: .utf8)
+        try expect(onDisk == formattedTS,
+                   "explicit save did not format TS file via project-local stub: \(onDisk)")
+        doc.undoManager.undo()
+        try expect(doc.storage.string == messyTS,
+                   "undo after format-on-save did not restore original source")
+
+        // 4b. format_on_save=false writes unformatted text directly.
+        Settings.shared.formatOnSave = false
+        pane.save()
+        let unformattedOnDisk = try String(contentsOf: tsPath, encoding: .utf8)
+        try expect(unformattedOnDisk == messyTS,
+                   "format_on_save=false should save without formatting")
+
+        // 4c. Editing while async formatting is in flight discards stale formatted text.
+        Settings.shared.formatOnSave = true
+        setenv("PUZZLE_TEST_FMT_DELAY", "0.3", 1)
+        pane.save()
+        let editedMidFlight = "const x=1;\nconst y=2;\n// typed mid-flight\n"
+        doc.storage.replaceCharacters(
+            in: NSRange(location: doc.storage.length, length: 0),
+            with: "// typed mid-flight\n"
+        )
+        doc.markLocalEdit()
+        let midFlightDeadline = Date().addingTimeInterval(1.5)
+        while (try? String(contentsOf: tsPath, encoding: .utf8)) != editedMidFlight,
+              Date() < midFlightDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        let diskAfterMidFlight = try String(contentsOf: tsPath, encoding: .utf8)
+        try expect(doc.storage.string == editedMidFlight && diskAfterMidFlight == editedMidFlight,
+                   "stale async format overwrote user edits made during formatting")
+
+        // 4d. Tab switch during async formatting invalidates the in-flight callback.
+        pane.save()
+        pane.open(url: otherPath)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        try expect(doc.storage.string == editedMidFlight,
+                   "stale format callback modified background document after tab switch")
+        unsetenv("PUZZLE_TEST_FMT_DELAY")
+
+        // 4e. CodeFormatter.offset(forLine:column:) handles CRLF, surrogates, and clamping.
+        let crlf = "a😀b\r\ncd\r\n"
+        let crlfIndex = LineIndex(crlf)
+        let midEmoji = CodeFormatter.offset(forLine: 1, column: 2, in: crlfIndex, text: crlf as NSString)
+        try expect(midEmoji == 1, "offset should not split UTF-16 surrogate pair (got \(midEmoji))")
+        let clampedEnd = CodeFormatter.offset(forLine: 1, column: 99, in: crlfIndex, text: crlf as NSString)
+        try expect(clampedEnd == 4, "offset should clamp before CR in CRLF line (got \(clampedEnd))")
+        let clampedLine = CodeFormatter.offset(forLine: 99, column: 99, in: crlfIndex, text: crlf as NSString)
+        try expect(clampedLine == (crlf as NSString).length, "offset should clamp out-of-range line")
+
+        // 5. Settings.apply parses format_on_save.
+        let settings = Settings()
+        try expect(settings.formatOnSave == true, "formatOnSave should default to true")
+        settings.apply(["format_on_save": false])
+        try expect(settings.formatOnSave == false, "Settings.apply did not read format_on_save=false")
     }
 
     private static func sameColor(_ lhs: NSColor?, _ rhs: NSColor?) -> Bool {

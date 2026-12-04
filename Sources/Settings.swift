@@ -25,6 +25,7 @@ final class Settings {
     var tabSize = 4
     var showInlineBlame = true
     var showCompletion = true
+    var formatOnSave = true
     /// Every other code line on a faint band, so the eye keeps its row on the
     /// way back from the end of a long line.
     var zebraStripes = true
@@ -128,8 +129,11 @@ final class Settings {
           // Width of a tab character, in characters. Range 1–16.  Default: 4
           "tab_size": \(tabSize),
 
-          // Suggest C symbols while typing, using clangd on PATH or the Xcode toolchain.
+          // Suggest symbols while typing, using installed language servers (clangd, sourcekit-lsp, etc.).
           "show_completion": \(showCompletion),
+
+          // Format the current code file on explicit Save (⌘S) using an installed CLI formatter.  Default: true
+          "format_on_save": \(formatOnSave),
 
           // Show git blame (author, time, subject) after the cursor's line.  Default: true
           "show_inline_blame": \(showInlineBlame),
@@ -439,6 +443,7 @@ final class Settings {
         }
         if let v = number("tab_size"), v >= 1, v <= 16 { tabSize = Int(v) }
         if let v = json["show_completion"] as? Bool { showCompletion = v }
+        if let v = json["format_on_save"] as? Bool { formatOnSave = v }
         if let v = json["show_inline_blame"] as? Bool { showInlineBlame = v }
         if let v = json["zebra_stripes"] as? Bool { zebraStripes = v }
         if let v = json["indent_markers"] as? String {
