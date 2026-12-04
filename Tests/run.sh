@@ -29,9 +29,10 @@ swiftc -Onone \
   -framework PDFKit \
   -import-objc-header "$ROOT/Sources/ts_bridge.h" \
   -Xcc -I"$ROOT/vendor/tree-sitter/lib/include" \
+  -I "$ROOT/.obj/swiftterm" \
   -o "$ROOT/.obj/regression-tests" \
   "${SOURCES[@]}" \
   "$ROOT/Tests/RegressionTests.swift" \
-  "$ROOT"/.obj/*.o
+  "$ROOT"/.obj/*.o "$ROOT/.obj/swiftterm/libSwiftTerm.a"
 
 "$ROOT/.obj/regression-tests" "$@"

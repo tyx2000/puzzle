@@ -6,17 +6,15 @@ syntax highlighting. **~3.9 MB app bundle, ~60 MB RAM.**
 ## Features
 - **Zed-style layout and light themes** — choose a palette in `settings.json`.
   Paper Light is the default. Font and exact code/tree row heights are configurable.
-  Zed-style header (tabs beside the traffic lights), the panel switcher
-  (project · search · git) in the sidebar's bottom action bar, the branch beside
+  Zed-style header (tabs beside the traffic lights), the branch beside
   the project name, editor tabs with an active accent, compact file tree with
   Material Icon Theme file/folder icons + git-dirty markers, aligned gutter,
   current-line highlight. Fully flat — no Liquid Glass.
 - **Tree ↔ tab sync** — the active tab's file gets a persistent background row in
   the tree; the tree also shows git-dirty coloring.
-- **No status bar** — one evenly-spaced button per panel (project · search ·
-  git) lives in the sidebar's 40pt bottom action bar, whose width is the panel's
-  width and stays fixed when switching panels. The active button has a
-  full-height background; tapping the active one collapses the panel.
+- **Status bar** — open a project, find a recent project, open a new window, or
+  search from the left. The right shows the editor's `line:column` and toggles
+  a shell below the editor, started in the current project directory.
 - **File tabs** — row height follows the window traffic lights and wraps when
   needed; active tabs use the same edge-to-edge background rule as the panel
   action buttons.
@@ -60,6 +58,10 @@ syntax highlighting. **~3.9 MB app bundle, ~60 MB RAM.**
   evaluation and colours from the active theme. Adding a language is one entry in
   `SyntaxHighlighter.languages` + a bundled `highlights.scm`.
 - **Find in file** — native incremental find bar (⌘F).
+- **C completion** — `.c` and `.h` files use `clangd` from the app's PATH, with
+  the active Xcode toolchain as a fallback. Use ↑↓ to choose a result, Tab or Return
+  to insert it with a trailing space, and Esc to dismiss. The list stays open
+  while editing the same prefix. Set `show_completion` to `false` to turn it off.
 - **Find in folder** — project-wide search via ripgrep (built-in fallback).
 - **Git** — branch beside the project name, dirty files marked in the tree,
   per-line gutter marks with revert, and a git panel (⌘3).
@@ -70,9 +72,9 @@ syntax highlighting. **~3.9 MB app bundle, ~60 MB RAM.**
 ```bash
 ./build.sh
 ```
-On first run this clones the tree-sitter runtime + grammars, and the Material
-Icon Theme, into `vendor/` (via `vendor/fetch.sh`), compiles the grammars to
-cached objects in `.obj/`, links them into the Swift build, and bundles the
+On first run this fetches the tree-sitter runtime and grammars, the Material
+Icon Theme, and SwiftTerm into `vendor/` via `vendor/fetch.sh`. The build caches
+the compiled libraries in `.obj/`, links them into the app, and bundles the
 highlight queries plus the file-tree icons (`Tools/generate-file-icons.py`). Requires the Xcode
 command-line tools; targets macOS 13+.
 

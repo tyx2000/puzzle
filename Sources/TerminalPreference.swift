@@ -1,9 +1,7 @@
 import AppKit
 
-/// Which terminal a project opens in, from the title band's T and the file
-/// tree's Open in Terminal alike. Picked from T's right-click menu and kept
-/// across launches; with none picked, or the one picked since removed, iTerm
-/// where it is installed and Terminal otherwise.
+/// The external terminal opened by the menu and the file tree. The status
+/// bar's Terminal context menu keeps the choice across launches.
 enum TerminalPreference {
     struct App: Equatable {
         let bundleID: String
@@ -28,8 +26,6 @@ enum TerminalPreference {
     /// Where the pick is kept. Injectable, so a test picking one does not
     /// reach into the user's own defaults.
     static var defaults: UserDefaults = .standard
-    /// Posted when a terminal is picked, so every window's T names it.
-    static let changed = Notification.Name("PuzzleTerminalPreferenceChanged")
 
     typealias Lookup = (String) -> URL?
     static let workspaceLookup: Lookup = {
@@ -55,6 +51,5 @@ enum TerminalPreference {
 
     static func choose(_ bundleID: String) {
         defaults.set(bundleID, forKey: defaultsKey)
-        NotificationCenter.default.post(name: changed, object: nil)
     }
 }

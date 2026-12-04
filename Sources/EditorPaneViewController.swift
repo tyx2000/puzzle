@@ -1,9 +1,16 @@
 import AppKit
 
+struct EditorCaretPosition: Equatable {
+    let line: Int
+    let column: Int
+}
+
 /// One editor pane: its own tab strip + text view + gutter. Panes are
 /// independent (own tabs) but share document buffers via DocumentStore.
 final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     var onActiveDocumentChanged: ((URL?) -> Void)?
+    var onCaretPositionChanged: ((EditorCaretPosition?) -> Void)?
+    private var reportedCaretPosition: EditorCaretPosition?
     /// A step went past the first or last change of the diff at this URL.
     var onStepPastDiff: ((URL, _ forward: Bool) -> Void)?
     /// The diff's active change index or count changed, so neighbours at either boundary can be prepared.
@@ -38,6 +45,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     private let tabBar = EditorTabBar()
     private var scrollView: NSScrollView!
     private var textView: PuzzleTextView!
+    private var codeCompletion: CodeCompletionController?
     private var layoutManager = FoldingLayoutManager()
     /// Empty storage used when the pane has no open file.
     private let blankStorage = NSTextStorage()
@@ -183,11 +191,23 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
                                   height: CGFloat.greatestFiniteMagnitude)
         textView.autoresizingMask = [.width]
         textView.delegate = self
+        let completion = CodeCompletionController(textView: textView)
+        codeCompletion = completion
+        textView.onCodeCompletionKey = { [weak completion] in completion?.handleKey($0) ?? false }
+        textView.onMarkedTextEnded = { [weak self] in
+            guard let self, let doc = self.currentDocument else { return }
+            HighlightService.shared.scheduleHighlight(doc)
+            self.scheduleIdleSave(for: doc)
+        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(editorWindowResignedKey(_:)),
+            name: NSWindow.didResignKeyNotification, object: nil)
         // Deferred: the responder change is still in flight, and a window being
         // torn down resigns its responder too — by the time this runs, a closed
         // pane has no window and nothing is written. That matters because
         // closing a tab may have just asked the user, who answered Don't Save.
         textView.onLostFocus = { [weak self] in
+            self?.codeCompletion?.dismiss()
             DispatchQueue.main.async {
                 guard let self, self.view.window != nil else { return }
                 self.autosaveIfNeeded()
@@ -862,7 +882,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     var textViewForTesting: PuzzleTextView { textView }
     var svgPreviewForTesting: SVGPreviewView? { svgPreview }
     @discardableResult
-    func focusEditorForTesting() -> Bool { view.window?.makeFirstResponder(textView) ?? false }
+    func focusEditorForTesting() -> Bool { focusTextArea() }
     func insertTextForTesting(_ text: String) {
         textView.insertText(text, replacementRange: textView.selectedRange())
     }
@@ -1249,6 +1269,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     private func rebindStorage(for url: URL) {
         let doc = DocumentStore.shared.document(for: url)
         if layoutManager.textStorage !== doc.storage {
+            textView.clearAutomaticClosers()
             layoutManager.textStorage?.removeLayoutManager(layoutManager)
             doc.storage.addLayoutManager(layoutManager)
         }
@@ -1479,6 +1500,8 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         refreshGitLineChanges()
         scrollView.verticalRulerView?.needsDisplay = true
         textView.needsDisplay = true
+        codeCompletion?.activate(doc, projectRoot: repositoryRoot)
+        reportCaretPosition(in: doc)
         onActiveDocumentChanged?(url)
         if lineIsActive { scheduleInlineBlame() }
     }
@@ -1507,7 +1530,9 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         defer { onTabClosed?(url) }
         if openURLs.isEmpty {
             activeIndex = nil
+            codeCompletion?.activate(nil, projectRoot: repositoryRoot)
             detachSettingsColorPicker()
+            textView.clearAutomaticClosers()
             textView.showsSettingsColorSwatches = false
             layoutManager.textStorage?.removeLayoutManager(layoutManager)
             blankStorage.addLayoutManager(layoutManager)
@@ -1526,6 +1551,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             scrollView.isHidden = false
             refreshGitLineChanges()
             reloadTabs()
+            reportCaretPosition(in: nil)
             onActiveDocumentChanged?(nil)
             onEmptied?(self)
             return
@@ -1713,6 +1739,24 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         return true
     }
 
+    @discardableResult
+    func focusTextArea() -> Bool { view.window?.makeFirstResponder(textView) ?? false }
+
+    private func reportCaretPosition(in document: Document?) {
+        let position: EditorCaretPosition?
+        if let document, !document.isReadOnly, !scrollView.isHidden {
+            let index = document.lineIndex
+            let offset = min(textView.selectedRange().location, index.length)
+            let line = index.line(at: offset)
+            position = EditorCaretPosition(line: line, column: offset - index.start(ofLine: line) + 1)
+        } else {
+            position = nil
+        }
+        guard position != reportedCaretPosition else { return }
+        reportedCaretPosition = position
+        onCaretPositionChanged?(position)
+    }
+
     func jumpToLine(_ line: Int, column: Int? = nil) {
         // Through the document's line index: enumerating by lines walked the
         // whole file, which on a minified bundle — one line, megabytes long —
@@ -1842,7 +1886,10 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// pane leaves its layout manager attached to the document — leaking it,
     /// and pinning that document against eviction forever.
     func detachFromDocument() {
+        codeCompletion?.activate(nil, projectRoot: repositoryRoot)
+        reportCaretPosition(in: nil)
         detachSettingsColorPicker()
+        textView.clearAutomaticClosers()
         textView.showsSettingsColorSwatches = false
         layoutManager.textStorage?.removeLayoutManager(layoutManager)
         blankStorage.addLayoutManager(layoutManager)
@@ -1964,6 +2011,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// Release view-owned payloads that are not currently visible. Documents
     /// themselves are handled separately by `DocumentStore`.
     func releaseTransientMemory() {
+        codeCompletion?.releaseServer()
         if placeholder?.isHidden != false { releasePlaceholder() }
         if svgPreview?.isHidden != false { releaseSVGPreview() }
         if imagePreview?.isHidden != false { releaseImagePreview() }
@@ -1987,6 +2035,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
 
     /// Re-apply font / line metrics after settings change.
     func refreshDisplay() {
+        codeCompletion?.activate(currentDocument, projectRoot: repositoryRoot)
         for url in openURLs {
             HighlightService.shared.highlight(DocumentStore.shared.document(for: url))
         }
@@ -2075,7 +2124,14 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         // Parsed JSX ranges belong to the previous text revision. Remove them
         // immediately; the debounced TSX parse publishes current ranges.
         doc.updateJSXTagMatches([])
-        HighlightService.shared.scheduleHighlight(doc)
+        let composing = textView.hasMarkedText()
+        if composing {
+            HighlightService.shared.cancelPending(for: doc.url)
+            idleSaveWork?.cancel()
+            idleSaveWork = nil
+        } else {
+            HighlightService.shared.scheduleHighlight(doc)
+        }
         // An edit is what shows a line's source: the line the caret is on now.
         if doc.languageSpec?.name == "markdown", let url = currentURL {
             let caret = min(textView.selectedRange().location, doc.storage.length)
@@ -2086,8 +2142,12 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.refreshBracketMatches()
         textView.refreshSettingsColorSwatches()
         scheduleGitLineChanges()
-        scheduleIdleSave(for: doc)
+        if !composing {
+            scheduleIdleSave(for: doc)
+        }
         if doc.isSVG { scheduleSVGRender(for: doc) }
+        codeCompletion?.textDidChange(doc)
+        reportCaretPosition(in: doc)
     }
 
     /// Write the buffer once the typing stops.
@@ -2117,9 +2177,12 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
 
     func textViewDidChangeSelection(_ notification: Notification) {
         guard !suppressSelectionSideEffects else { return }
+        codeCompletion?.selectionDidChange()
         textView.refreshBracketMatches()
         if let url = currentURL { selections[url] = textView.selectedRange() }
-        if let document = currentDocument {
+        let document = currentDocument
+        reportCaretPosition(in: document)
+        if let document {
             // Leaving the line being edited ends its editing: it goes back to
             // being read.
             let selection = textView.selectedRange()
@@ -2210,6 +2273,8 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         // The reload re-decides whether this file can be shown in full, so the
         // buffer may have just become a read-only preview — or stopped being one.
         textView.isEditable = !document.isReadOnly
+        codeCompletion?.activate(document, projectRoot: repositoryRoot)
+        reportCaretPosition(in: document)
         // The whole buffer was replaced, so every range the find bar is holding
         // belongs to text that is gone.
         findBar.invalidateMatches()
@@ -2578,6 +2643,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// is out of sight, with the view moved by as much, so nothing on screen
     /// moves.
     @objc private func clipViewScrolled(_ notification: Notification) {
+        codeCompletion?.viewDidScroll()
         gitChangePopover?.close()
         let slack = textView.topSlack
         let clip = scrollView.contentView
@@ -2588,11 +2654,21 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     }
     var topSlackForTesting: CGFloat { textView.topSlack }
 
+    @objc private func editorWindowResignedKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === textView.window else { return }
+        codeCompletion?.dismiss()
+    }
+
     // MARK: - Inline blame
 
     /// Project root, needed to run `git blame` in the right repository.
     var repositoryRoot: URL? {
-        didSet { refreshGitLineChanges() }
+        didSet {
+            refreshGitLineChanges()
+            if repositoryRoot != oldValue {
+                codeCompletion?.activate(currentDocument, projectRoot: repositoryRoot)
+            }
+        }
     }
     /// Uncommitted changes for the file on screen, per line.
     private var gitLineChanges: [GitLineChanges.Change] = []

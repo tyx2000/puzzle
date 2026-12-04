@@ -27,6 +27,13 @@ clone https://github.com/shunsambongi/tree-sitter-gitignore.git    tree-sitter-g
 # Tools/generate-file-icons.py turns them into the bundled icon set.
 clone https://github.com/material-extensions/vscode-material-icon-theme.git material-icon-theme
 
+# Build the terminal library from a fixed release, without its CLI tools.
+if [ ! -d swiftterm ]; then
+  echo "==> swiftterm v1.10.0"
+  git -c advice.detachedHead=false clone --depth 1 --quiet --branch v1.10.0 \
+    https://github.com/migueldeicaza/SwiftTerm.git swiftterm
+fi
+
 # tree-sitter-swift does not commit its generated parser.c; take the release
 # tarball, which ships src/parser.c + src/scanner.c.
 if [ ! -d tree-sitter-swift ]; then

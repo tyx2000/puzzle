@@ -17,7 +17,7 @@ enum OpenTab: Equatable {
 }
 
 /// Left panel: the projects, a search or Git, running the whole height under
-/// the title band, whose buttons switch between them. Swapping panels never
+/// the title band. The status bar switches to Search. Swapping panels never
 /// changes the panel width.
 final class SidebarViewController: NSViewController {
     let fileTree = FileTreeViewController()
@@ -63,34 +63,7 @@ final class SidebarViewController: NSViewController {
     /// repository — the project on screen, or one the user has since left.
     var onProjectGitChanged: ((URL) -> Void)?
 
-    /// The errands that start a session, at the end of the title band: open
-    /// a project, go back to a recent one, get a shell in this one, open
-    /// another window. They were on the menu bar, where macOS would not let
-    /// them act on one click — a top-level item with no submenu is never drawn
-    /// at all.
-    private let openButton = TitleLetterButton(letter: "O", word: "Open", hint: "Open Project",
-                                               shortcut: "⌘O", icon: "folder-import")
-    private let recentButton = TitleLetterButton(letter: "R", word: "Recent",
-                                                 hint: "Recent Projects", icon: "changelog")
-    private let terminalButton = TitleLetterButton(letter: "T", word: "Terminal",
-                                                   hint: "Open in Terminal", icon: "console")
-    private let windowButton = TitleLetterButton(letter: "W", word: "Window", hint: "New Window",
-                                                 shortcut: "⌘N", icon: "virtual")
-    /// After them, a little apart, Search: a switch rather than an errand,
-    /// marked while its panel is open, and a second click goes back to the
-    /// projects. Git has no switch of its own: the branch beside the
-    /// project's name opens it.
-    private let searchButton = TitleLetterButton(letter: "S", word: "Search", hint: "Search Project",
-                                                 shortcut: "⌘2", icon: "search")
-    private var titleButtons: [TitleLetterButton] {
-        [openButton, recentButton, terminalButton, windowButton, searchButton]
-    }
-    var onOpenProject: (() -> Void)?
-    var onNewWindow: (() -> Void)?
-    /// Carries the button's rect in this view's coordinates, so the window can
-    /// drop the recents menu directly under it.
-    var onShowRecent: ((NSRect) -> Void)?
-    var onOpenTerminal: (() -> Void)?
+    var onPanelChanged: ((SidebarPanel) -> Void)?
 
     private let containerView = NSView()
     /// The 1pt line under the traffic-light band.
@@ -98,7 +71,9 @@ final class SidebarViewController: NSViewController {
     private var containerTopConstraint: NSLayoutConstraint!
     private var projectTitleLeadingConstraint: NSLayoutConstraint!
     /// Which panel is currently visible.
-    private(set) var visiblePanel: SidebarPanel = .project
+    private(set) var visiblePanel: SidebarPanel = .project {
+        didSet { if oldValue != visiblePanel { onPanelChanged?(visiblePanel) } }
+    }
 
     override func loadView() {
         let root = FlatView()
@@ -110,27 +85,6 @@ final class SidebarViewController: NSViewController {
         titleSeparator.fillColor = Theme.divider
         root.addSubview(containerView)
         root.addSubview(projectTitle)
-        for (button, action) in [(openButton, #selector(openProjectAction)),
-                                 (recentButton, #selector(showRecentAction)),
-                                 (terminalButton, #selector(openTerminalAction)),
-                                 (windowButton, #selector(newWindowAction)),
-                                 (searchButton, #selector(searchAction))] {
-            button.target = self
-            button.action = action
-            root.addSubview(button)
-        }
-        // No tooltips: hovering already spells the letter out, and a tooltip
-        // would arrive a second later on top of the word it duplicates. The
-        // accessibility label carries the name for VoiceOver instead.
-        // Nothing to open a shell in until a project is showing.
-        terminalButton.isEnabled = false
-        // A right-click on T picks the terminal it opens, and its card names
-        // the one it will use.
-        terminalButton.contextMenu = { [weak self] in self?.terminalMenu() }
-        refreshTerminalHint()
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(terminalPreferenceChanged),
-            name: TerminalPreference.changed, object: nil)
         root.addSubview(titleSeparator)
 
         containerTopConstraint = containerView.topAnchor.constraint(
@@ -148,35 +102,7 @@ final class SidebarViewController: NSViewController {
             // traffic lights' centre line.
             projectTitle.topAnchor.constraint(equalTo: root.topAnchor),
             projectTitle.bottomAnchor.constraint(equalTo: containerView.topAnchor),
-            // The name truncates against the buttons rather than pushing them
-            // off the end of the band.
-            projectTitle.trailingAnchor.constraint(
-                lessThanOrEqualTo: openButton.leadingAnchor, constant: -6),
-            openButton.trailingAnchor.constraint(equalTo: recentButton.leadingAnchor,
-                                                 constant: -TitleLetterButton.gap),
-            recentButton.trailingAnchor.constraint(equalTo: terminalButton.leadingAnchor,
-                                                   constant: -TitleLetterButton.gap),
-            terminalButton.trailingAnchor.constraint(equalTo: windowButton.leadingAnchor,
-                                                     constant: -TitleLetterButton.gap),
-            windowButton.trailingAnchor.constraint(equalTo: searchButton.leadingAnchor,
-                                                   constant: -TitleLetterButton.groupGap),
-            searchButton.trailingAnchor.constraint(
-                equalTo: root.trailingAnchor, constant: -6),
-            openButton.centerYAnchor.constraint(equalTo: projectTitle.centerYAnchor),
-            openButton.heightAnchor.constraint(equalToConstant: TitleLetterButton.side),
-            openButton.widthAnchor.constraint(equalToConstant: TitleLetterButton.side),
-            recentButton.centerYAnchor.constraint(equalTo: projectTitle.centerYAnchor),
-            recentButton.heightAnchor.constraint(equalToConstant: TitleLetterButton.side),
-            recentButton.widthAnchor.constraint(equalToConstant: TitleLetterButton.side),
-            terminalButton.centerYAnchor.constraint(equalTo: projectTitle.centerYAnchor),
-            terminalButton.heightAnchor.constraint(equalToConstant: TitleLetterButton.side),
-            terminalButton.widthAnchor.constraint(equalToConstant: TitleLetterButton.side),
-            windowButton.centerYAnchor.constraint(equalTo: projectTitle.centerYAnchor),
-            windowButton.heightAnchor.constraint(equalToConstant: TitleLetterButton.side),
-            windowButton.widthAnchor.constraint(equalToConstant: TitleLetterButton.side),
-            searchButton.centerYAnchor.constraint(equalTo: projectTitle.centerYAnchor),
-            searchButton.heightAnchor.constraint(equalToConstant: TitleLetterButton.side),
-            searchButton.widthAnchor.constraint(equalToConstant: TitleLetterButton.side),
+            projectTitle.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -6),
             titleSeparator.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             titleSeparator.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             titleSeparator.bottomAnchor.constraint(equalTo: containerView.topAnchor),
@@ -184,11 +110,8 @@ final class SidebarViewController: NSViewController {
 
             containerView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             containerView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            // Down to the window's foot: the panels have nothing under them.
             containerView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
         ])
-        // Back to the projects, from the switch while it is on.
-        searchButton.onHint = (text: "Back to Projects", shortcut: "⌘1")
         self.view = root
 
         projectsPanel.onSelect = { [weak self] in self?.onSelectProjectRow?($0) }
@@ -310,62 +233,6 @@ final class SidebarViewController: NSViewController {
         projectTitle.configure(project: project, branch: branch)
     }
 
-    /// A terminal needs a directory to open in.
-    func setHasProject(_ hasProject: Bool) {
-        terminalButton.isEnabled = hasProject
-    }
-
-    @objc private func openProjectAction() { onOpenProject?() }
-    @objc private func newWindowAction() { onNewWindow?() }
-    @objc private func openTerminalAction() { onOpenTerminal?() }
-
-    /// The terminals installed here, the one T opens ticked. Picking one only
-    /// changes what the next click opens.
-    private func terminalMenu() -> NSMenu {
-        let menu = NSMenu()
-        let heading = NSMenuItem(title: "Open Projects In", action: nil, keyEquivalent: "")
-        heading.isEnabled = false
-        menu.addItem(heading)
-        let current = TerminalPreference.current()?.bundleID
-        for app in TerminalPreference.installed() {
-            let item = NSMenuItem(title: app.name, action: #selector(terminalChosen(_:)),
-                                  keyEquivalent: "")
-            item.target = self
-            item.representedObject = app.bundleID
-            item.state = app.bundleID == current ? .on : .off
-            let icon = NSWorkspace.shared.icon(forFile: app.url.path)
-            icon.size = NSSize(width: 16, height: 16)
-            item.image = icon
-            menu.addItem(item)
-        }
-        return menu
-    }
-
-    @objc private func terminalChosen(_ sender: NSMenuItem) {
-        guard let bundleID = sender.representedObject as? String else { return }
-        TerminalPreference.choose(bundleID)
-    }
-
-    @objc private func terminalPreferenceChanged() { refreshTerminalHint() }
-
-    private func refreshTerminalHint() {
-        terminalButton.hint = "Open in " + (TerminalPreference.current()?.name ?? "Terminal")
-    }
-    @objc private func showRecentAction() {
-        onShowRecent?(recentButton.convert(recentButton.bounds, to: view))
-    }
-    /// A switch: its panel, or back to the projects if that is what is open.
-    @objc private func searchAction() {
-        if visiblePanel == .search { showFiles() } else { showSearch() }
-    }
-
-    /// The switch is marked while its panel is on show.
-    private func markVisiblePanel() {
-        searchButton.isOn = visiblePanel == .search
-    }
-
-    var titleButtonsForTesting: [TitleLetterButton] { titleButtons }
-
     var fileTreeTopInsetForTesting: CGFloat { containerTopConstraint.constant }
     /// The Git panel, if it has been built.
     var gitPanelForTesting: GitPanelViewController? { gitController }
@@ -394,7 +261,6 @@ final class SidebarViewController: NSViewController {
     func showFiles() {
         visiblePanel = .project
         reveal(projectsPanel)
-        markVisiblePanel()
     }
 
     /// The window's projects, newest last, and which one is showing.
@@ -433,14 +299,12 @@ final class SidebarViewController: NSViewController {
         let search = ensureSearch()
         visiblePanel = .search
         reveal(search)
-        markVisiblePanel()
         search.focusSearchField()
     }
     func showGit() {
         let gitPanel = ensureGit()
         visiblePanel = .git
         reveal(gitPanel)
-        markVisiblePanel()
     }
 
     /// Re-apply the UI font (`ui_font_*`) across every panel in the sidebar.
@@ -448,7 +312,6 @@ final class SidebarViewController: NSViewController {
         (view as? FlatView)?.fillColor = Theme.panelBackground
         titleSeparator.fillColor = Theme.divider
         projectTitle.refreshAppearance()
-        titleButtons.forEach { $0.refreshFonts() }
         fileTree.refreshAppearance()
         searchController?.refreshFonts()
         gitController?.refreshFonts()
@@ -562,192 +425,6 @@ final class SidebarViewController: NSViewController {
         ensureGit().openCommitFile(commitIndex: commitIndex, fileIndex: fileIndex)
     }
 
-}
-
-/// A button for the title band, drawn as one of the coloured icons the file
-/// tree uses: open a project, the recents, a terminal, a new window, and the
-/// Search switch. Each keeps a letter as its short name.
-///
-/// No edge of its own: the icon's colour is enough to read as a target. Under
-/// the pointer a ground comes up behind it; a switch keeps that ground while
-/// its panel is open. Resting on one names it, with its shortcut, in a card
-/// under it: the icon alone did not say what it does.
-final class TitleLetterButton: NSButton {
-    /// The hit area, which is deliberately wider than the icon.
-    static let side: CGFloat = 26
-    /// Gap between neighbours, so they read as separate targets instead of
-    /// one strip of icons.
-    static let gap: CGFloat = 3
-    /// Between the errands and the switch after them.
-    static let groupGap: CGFloat = 8
-    /// The ground inside the hit area.
-    static let capInset: CGFloat = 2
-    static let iconSide: CGFloat = 16
-    /// How long the pointer rests before the name shows: long enough that
-    /// passing over the band shows nothing.
-    static let hintDelay: TimeInterval = 0.4
-
-    private let letter: String
-    /// The Material icon it is drawn as.
-    private let icon: String
-    /// What it does, said in full, and its shortcut.
-    var hint: String {
-        didSet { setAccessibilityHelp(hint) }
-    }
-    let shortcut: String?
-    /// What a right-click on it offers, built as it opens.
-    var contextMenu: (() -> NSMenu?)?
-    /// A switch whose panel is open: marked with the ground, and its card says
-    /// what a click on it now does.
-    var isOn = false {
-        didSet {
-            guard isOn != oldValue else { return }
-            setAccessibilityValue(isOn ? "on" : "off")
-            needsDisplay = true
-        }
-    }
-    var onHint: (text: String, shortcut: String?)?
-    private var isHovered = false
-    private var hoverTracking: NSTrackingArea?
-    private var hintWork: DispatchWorkItem?
-    /// One card for all of them, and the sidebar's toggle: only one is ever
-    /// under the pointer.
-    private static var hintCard: TitleButtonHintCard { .shared }
-
-    init(letter: String, word: String, hint: String, shortcut: String? = nil, icon: String) {
-        self.letter = letter
-        self.icon = icon
-        self.hint = hint
-        self.shortcut = shortcut
-        super.init(frame: NSRect(x: 0, y: 0, width: Self.side, height: Self.side))
-        isBordered = false
-        bezelStyle = .regularSquare
-        title = ""
-        setAccessibilityRole(.button)
-        // No tooltip: the card under the button names it, sooner and in the
-        // app's own look. The accessibility label carries the name for
-        // VoiceOver.
-        setAccessibilityLabel(word)
-        setAccessibilityHelp(hint)
-        translatesAutoresizingMaskIntoConstraints = false
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    override var isEnabled: Bool {
-        didSet {
-            needsDisplay = true
-            window?.invalidateCursorRects(for: self)
-            if !isEnabled { setHovered(false) }
-        }
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let hoverTracking { removeTrackingArea(hoverTracking) }
-        let area = NSTrackingArea(rect: .zero, options: PointerCursor.trackingOptions,
-                                  owner: self, userInfo: nil)
-        addTrackingArea(area)
-        hoverTracking = area
-    }
-
-    var trackingOptionsForTesting: NSTrackingArea.Options? { hoverTracking?.options }
-
-    override func mouseEntered(with event: NSEvent) {
-        guard isEnabled else { return }
-        setHovered(true)
-        PointerCursor.enter()
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        if isEnabled { PointerCursor.enter() }
-    }
-
-    override func cursorUpdate(with event: NSEvent) {
-        if isEnabled { PointerCursor.enter() } else { NSCursor.arrow.set() }
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        setHovered(false)
-        PointerCursor.leave(self, event: event)
-    }
-
-    /// Clicking is past needing the name.
-    override func mouseDown(with event: NSEvent) {
-        hideHint()
-        super.mouseDown(with: event)
-    }
-
-    override func menu(for event: NSEvent) -> NSMenu? {
-        guard let menu = contextMenu?() else { return super.menu(for: event) }
-        hideHint()
-        return menu
-    }
-
-    override func resetCursorRects() {
-        if isEnabled { addCursorRect(bounds, cursor: .pointingHand) }
-    }
-
-    private func setHovered(_ hovered: Bool) {
-        guard hovered != isHovered else { return }
-        isHovered = hovered
-        needsDisplay = true
-        hintWork?.cancel()
-        hintWork = nil
-        guard hovered else {
-            hideHint()
-            return
-        }
-        let work = DispatchWorkItem { [weak self] in self?.showHint() }
-        hintWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hintDelay, execute: work)
-    }
-
-    private func showHint() {
-        guard isHovered, isEnabled, let window else { return }
-        let onScreen = window.convertToScreen(convert(bounds, to: nil))
-        let said = isOn ? onHint ?? (hint, shortcut) : (hint, shortcut)
-        Self.hintCard.show(said.0, shortcut: said.1, below: onScreen, in: window, owner: self)
-    }
-
-    private func hideHint() {
-        hintWork?.cancel()
-        hintWork = nil
-        Self.hintCard.hide(owner: self)
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window == nil { setHovered(false) }
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        if isEnabled, isHovered || isOn {
-            Theme.selectedControl.setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: Self.capInset, dy: Self.capInset),
-                         xRadius: 5, yRadius: 5).fill()
-        }
-        let side = Self.iconSide
-        // A dead one keeps its icon, faded: a terminal with nowhere to open.
-        SidebarCellDrawing.icon(.material(icon), in: NSRect(
-            x: (bounds.width - side) / 2, y: (bounds.height - side) / 2,
-            width: side, height: side), opacity: isEnabled ? 1 : 0.35)
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-
-    func refreshFonts() { needsDisplay = true }
-
-    var isHoveredForTesting: Bool { isHovered }
-    /// The pointer arriving or leaving, as the tracking area reports it.
-    func setHoveredForTesting(_ hovered: Bool) { setHovered(hovered) }
-    var letterForTesting: String { letter }
-    var contextMenuForTesting: NSMenu? { contextMenu?() }
-    var iconForTesting: String { icon }
-    var wordForTesting: String { accessibilityLabel() ?? "" }
-    static var hintCardForTesting: TitleButtonHintCard { hintCard }
 }
 
 /// The card under a title-band button that names it: what it does, and its

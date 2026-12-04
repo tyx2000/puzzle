@@ -191,16 +191,27 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
             // one it ran in still counts the changes it committed.
             if directory != self.projectURL { self.refreshProjectSummaries(all: true) }
         }
-        // The name goes back to the list it was chosen from; the terminal has
-        // its own button at the end of the band.
+        // The name goes back to the list it was chosen from.
         sidebar.projectTitle.onProjectClick = { [weak self] in self?.sidebar.showFiles() }
         // The branch in the title band opens the project's Git panel. (The
         // branch on a project row only says which branch it is.)
         sidebar.projectTitle.onBranchClick = { [weak self] in self?.sidebar.showGit() }
-        sidebar.onOpenProject = { [weak self] in self?.openFolder(nil) }
-        sidebar.onNewWindow = { (NSApp.delegate as? AppDelegate)?.newWindow(nil) }
-        sidebar.onOpenTerminal = { [weak self] in self?.openProjectInTerminal(nil) }
-        sidebar.onShowRecent = { [weak self] rect in self?.showRecentProjectsMenu(from: rect) }
+        let status = root.statusBar
+        for (button, action) in [(status.openButton, #selector(openFolder(_:))),
+                                 (status.recentButton, #selector(showRecentProjects(_:))),
+                                 (status.windowButton, #selector(openNewWindow(_:))),
+                                 (status.searchButton, #selector(toggleProjectSearch(_:))),
+                                 (status.terminalButton, #selector(toggleProjectTerminal(_:)))] {
+            button.target = self
+            button.action = action
+        }
+        status.terminalButton.contextMenu = { [weak self] in self?.externalTerminalMenu() }
+        sidebar.onPanelChanged = { [weak status] panel in
+            status?.searchButton.isOn = panel == .search
+            status?.searchButton.setAccessibilityHelp(panel == .search ? "Back to Projects" : "Search Project")
+        }
+        editor.onCaretPositionChanged = { [weak status] position in status?.showCaret(position) }
+        editor.onTerminalVisibilityChanged = { [weak status] visible in status?.terminalButton.isOn = visible }
         editor.onOpenFolder = { [weak self] in self?.openFolder(nil) }
         editor.onWelcomeVisibilityChanged = { [weak self] _ in
             self?.updateSidebarVisibility()
@@ -535,7 +546,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         sidebar.setDirectory(url)
         // Show the name straight away; the branch follows the Git refresh.
         sidebar.setProjectTitle(project: url.lastPathComponent, branch: "")
-        sidebar.setHasProject(true)
+        root.statusBar.setProjectAvailable(true)
         refreshWindowTitle(activeFile: nil)
         refreshGit()
         // Opened or switched to: find out what its remote has now. This
@@ -1359,9 +1370,9 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
     }
 
     /// The recents in a dialog over the window, listed and handled as the
-    /// start page lists them. A click on R while it is up lands on the
+    /// start page lists them. A click on Recent Projects while it is up lands on the
     /// dimming over the window and only closes it.
-    private func showRecentProjectsMenu(from rect: NSRect) {
+    @objc private func showRecentProjects(_ sender: Any?) {
         if recentProjectsPanel.isShown {
             recentProjectsPanel.dismiss()
             return
@@ -1375,11 +1386,9 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         return panel
     }()
     var recentProjectsPanelForTesting: RecentProjectsPanel { recentProjectsPanel }
-    /// The R button's action, sent as its click sends it. Not `performClick`:
-    /// a simulated click left AppKit routing later keys away from a window
-    /// that was not key, which a later test types into on purpose.
+    /// Send the Recent Projects button's action with the test window's focus intact.
     func showRecentProjectsForTesting() {
-        let button = sidebar.titleButtonsForTesting[1]
+        let button = root.statusBar.recentButton
         if let action = button.action { NSApp.sendAction(action, to: button.target, from: button) }
     }
 
@@ -1400,8 +1409,45 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         Self.openTerminal(at: projectURL)
     }
 
-    /// Open a terminal window at `directory`, in the terminal T's right-click
-    /// menu picked — T and the file tree's context menu both land here.
+    @objc func toggleProjectTerminal(_ sender: Any?) { editor.toggleTerminal() }
+
+    @objc private func openNewWindow(_ sender: Any?) { (NSApp.delegate as? AppDelegate)?.newWindow(sender) }
+
+    @objc private func toggleProjectSearch(_ sender: Any?) {
+        guard hasProject else { return }
+        if sidebar.visiblePanel == .search, !root.sidebarCollapsed {
+            showFiles(sender)
+        } else {
+            findInFolder(sender)
+        }
+    }
+
+    private func externalTerminalMenu() -> NSMenu {
+        let menu = NSMenu()
+        let heading = NSMenuItem(title: "External Terminal", action: nil, keyEquivalent: "")
+        heading.isEnabled = false
+        menu.addItem(heading)
+        let current = TerminalPreference.current()?.bundleID
+        for app in TerminalPreference.installed() {
+            let item = NSMenuItem(title: app.name, action: #selector(externalTerminalChosen(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = app.bundleID
+            item.state = app.bundleID == current ? .on : .off
+            let icon = NSWorkspace.shared.icon(forFile: app.url.path)
+            icon.size = NSSize(width: 16, height: 16)
+            item.image = icon
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    @objc private func externalTerminalChosen(_ sender: NSMenuItem) {
+        if let bundleID = sender.representedObject as? String { TerminalPreference.choose(bundleID) }
+    }
+
+    /// Open an external terminal window at `directory`, as chosen in the
+    /// status bar's Terminal context menu.
     ///
     /// iTerm is asked by script for a window of its own: a folder opened
     /// through `NSWorkspace` lets it reuse whatever window it already has. The
@@ -1675,6 +1721,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         }
         projects.remove(at: index)
         tabSessions[resolved] = nil
+        editor.closeTerminal(for: resolved)
         defer { updateSidebarVisibility() }
         // A summary outliving its project was also a wrong one: the sweep reads
         // only projects with none, so the same folder added back later showed
@@ -1727,7 +1774,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         sidebar.clearChanges(for: nil)
         sidebar.setDirectory(nil)
         sidebar.setProjectTitle(project: "", branch: "")
-        sidebar.setHasProject(false)
+        root.statusBar.setProjectAvailable(false)
         // Bumping the generation discards a refresh that is already in flight,
         // which would otherwise arrive and speak for a project that is no
         // longer on screen.

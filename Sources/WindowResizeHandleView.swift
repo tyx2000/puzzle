@@ -120,7 +120,7 @@ enum DividerGrip {
     }
 }
 
-/// An explicit target over the sidebar/editor divider, its whole height.
+/// An explicit target along the length of a divider.
 /// Keeping this separate from the drawn one-pixel divider makes the
 /// interaction predictable even when AppKit's effective-divider rect varies
 /// between macOS releases.
@@ -129,12 +129,20 @@ final class SplitDividerHandleView: NSView, ScrollerCursorRebuilding {
 
     var onDragBegan: (() -> Void)?
     var onDrag: ((CGFloat) -> Void)?
-    /// A double-click: put the panel back at its opening width.
+    /// A double-click puts the panel back at its opening size.
     var onReset: (() -> Void)?
+    var lineIsVertical = true {
+        didSet {
+            light.lineIsVertical = lineIsVertical
+            needsDisplay = true
+            needsLayout = true
+            window?.invalidateCursorRects(for: self)
+        }
+    }
     /// Width of the hairline this view paints over — AppKit's own divider,
     /// which has no colour API. Set from the split view's `dividerThickness`.
     var dividerThickness: CGFloat = 1 { didSet { needsDisplay = true; needsLayout = true } }
-    private var initialMouseX: CGFloat = 0
+    private var initialMouse: CGFloat = 0
     private let light = DividerGrip.Light()
     private var lightArea: NSTrackingArea?
     private var isDragging = false
@@ -178,7 +186,15 @@ final class SplitDividerHandleView: NSView, ScrollerCursorRebuilding {
     }
 
     private var paintedDividerRect: NSRect {
-        NSRect(x: bounds.midX, y: 0, width: dividerThickness, height: bounds.height)
+        lineIsVertical
+            ? NSRect(x: bounds.midX, y: 0, width: dividerThickness, height: bounds.height)
+            : NSRect(x: 0, y: bounds.midY, width: bounds.width, height: dividerThickness)
+    }
+
+    private var cursor: NSCursor { DividerGrip.cursor(lineIsVertical: lineIsVertical) }
+
+    private func dragPosition(of event: NSEvent) -> CGFloat {
+        lineIsVertical ? event.locationInWindow.x : event.locationInWindow.y
     }
 
     /// The constraints that size the handle do not always lay out what is
@@ -190,7 +206,7 @@ final class SplitDividerHandleView: NSView, ScrollerCursorRebuilding {
 
     override func layout() {
         super.layout()
-        light.frame = DividerGrip.lightRect(over: paintedDividerRect, lineIsVertical: true)
+        light.frame = DividerGrip.lightRect(over: paintedDividerRect, lineIsVertical: lineIsVertical)
         updateTrackingAreas()
     }
 
@@ -208,7 +224,7 @@ final class SplitDividerHandleView: NSView, ScrollerCursorRebuilding {
     override func resetCursorRects() {
         super.resetCursorRects()
         for rect in PuzzleScroller.uncovered(bounds, in: self) {
-            addCursorRect(rect, cursor: DividerGrip.cursor(lineIsVertical: true))
+            addCursorRect(rect, cursor: cursor)
         }
     }
 
@@ -252,8 +268,8 @@ final class SplitDividerHandleView: NSView, ScrollerCursorRebuilding {
     /// starts from there.
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 { onReset?() }
-        initialMouseX = Pointer.location.x
-        if !isDragging { DividerGrip.cursor(lineIsVertical: true).push() }
+        initialMouse = dragPosition(of: event)
+        if !isDragging { cursor.push() }
         isDragging = true
         refreshLight()
         onDragBegan?()
@@ -262,8 +278,9 @@ final class SplitDividerHandleView: NSView, ScrollerCursorRebuilding {
     /// The window works the cursors out again as the pointer moves, and the
     /// pointer can leave the line sideways while the line follows it.
     override func mouseDragged(with event: NSEvent) {
-        DividerGrip.cursor(lineIsVertical: true).set()
-        onDrag?(Pointer.location.x - initialMouseX)
+        guard isDragging else { return }
+        cursor.set()
+        onDrag?(dragPosition(of: event) - initialMouse)
     }
 
     override func mouseUp(with event: NSEvent) {

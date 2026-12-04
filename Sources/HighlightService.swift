@@ -57,9 +57,22 @@ final class HighlightService {
         paint(doc)
     }
 
+    /// True while any text view showing `doc` is mid-IME composition. Mutating
+    /// `NSTextStorage` attributes during marked text interferes with AppKit's
+    /// input context and can disrupt the active composition session.
+    private func hasMarkedText(in doc: Document) -> Bool {
+        for manager in doc.storage.layoutManagers {
+            for container in manager.textContainers {
+                if container.textView?.hasMarkedText() == true { return true }
+            }
+        }
+        return false
+    }
+
     /// One pass: whatever `doc` has waiting, or as much of it as one pass
     /// takes, and another pass queued for the rest.
     private func paint(_ doc: Document) {
+        guard !hasMarkedText(in: doc) else { return }
         let storage = doc.storage
         doc.refreshCodeBlocksIfEdited()
         // Generated diff buffers get the diff painter, not tree-sitter.

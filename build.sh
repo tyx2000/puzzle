@@ -17,8 +17,8 @@ MODE="${1:-fast}"
 if [ "$MODE" = "release" ]; then SWIFT_OPT="-O"; else SWIFT_OPT="-Onone"; fi
 echo "==> Mode: $MODE ($SWIFT_OPT)"
 
-if [ ! -d "$V/tree-sitter" ] || [ ! -d "$V/material-icon-theme" ]; then
-  echo "==> Fetching tree-sitter + grammars + icons"
+if [ ! -d "$V/tree-sitter" ] || [ ! -d "$V/material-icon-theme" ] || [ ! -d "$V/swiftterm" ]; then
+  echo "==> Fetching editor dependencies"
   "$V/fetch.sh"
 fi
 
@@ -73,6 +73,7 @@ cc_obj dock_p.o     "$V/tree-sitter-dockerfile/src/parser.c"                    
 cc_obj dock_s.o     "$V/tree-sitter-dockerfile/src/scanner.c"                      "$V/tree-sitter-dockerfile/src"
 cc_obj gi_p.o       "$V/tree-sitter-gitignore/src/parser.c"                        "$V/tree-sitter-gitignore/src"
 echo "$TARGET" > "$OBJ/.target"
+bash "$ROOT/script/build_swiftterm.sh" "$SDK" "$TARGET"
 
 echo "==> Cleaning app bundle"
 rm -rf "$APP"
@@ -85,17 +86,19 @@ ICNS="$OBJ/$ICON_BASENAME.icns"
 if [ ! -f "$ICNS" ] || [ "$ROOT/Tools/makeicon.swift" -nt "$ICNS" ] \
    || [ "$ROOT/Tools/appicon.jpg" -nt "$ICNS" ]; then
   echo "==> Generating app icon"
-  swiftc -Onone -sdk "$SDK" -target "$TARGET" -framework AppKit \
+  swiftc -Onone -sdk "$SDK" -target "$TARGET" -module-cache-path "$OBJ/module-cache" -framework AppKit \
     "$ROOT/Tools/makeicon.swift" -o "$OBJ/makeicon" 2>/dev/null
   rm -rf "$ICONSET"
   "$OBJ/makeicon" "$ICONSET" "$ROOT/Tools/appicon.jpg" >/dev/null
   iconutil -c icns "$ICONSET" -o "$ICNS"
 fi
 cp "$ICNS" "$APP/Contents/Resources/$ICON_BASENAME.icns"
+cp "$V/swiftterm/LICENSE" "$APP/Contents/Resources/SwiftTerm-LICENSE.txt"
 
 echo "==> Compiling Swift (arm64, $MODE)"
 swiftc \
   $SWIFT_OPT \
+  -module-cache-path "$OBJ/module-cache" \
   -sdk "$SDK" \
   -target "$TARGET" \
   -framework AppKit \
@@ -105,9 +108,10 @@ swiftc \
   -framework PDFKit \
   -import-objc-header "$ROOT/Sources/ts_bridge.h" \
   -Xcc -I"$TS_INC" \
+  -I "$OBJ/swiftterm" \
   -o "$APP/Contents/MacOS/Puzzle" \
   "$ROOT"/Sources/*.swift \
-  "$OBJ"/*.o
+  "$OBJ"/*.o "$OBJ/swiftterm/libSwiftTerm.a"
 
 echo "==> Bundling highlight queries"
 cp "$V/tree-sitter-json/queries/highlights.scm"                             "$APP/Contents/Resources/queries/json.scm"

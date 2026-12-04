@@ -139,7 +139,8 @@ enum RegressionTests {
             try testSidebarTogglesAndFloats()
             try testFullScreenStripTakesTheLightsPlace()
             try testStartPageHasTheWindowToItself()
-            print("Sidebar regression tests passed (3)")
+            try testProjectsPanelDividersStayAligned()
+            print("Sidebar regression tests passed (4)")
             return
         }
         if CommandLine.arguments.contains("--reader-regressions") {
@@ -173,6 +174,30 @@ enum RegressionTests {
             try testSideBySideDiffScrollsLongLines()
             try testWholeFileDiffsFrameEachKind()
             print("Diff regression tests passed (14)")
+            return
+        }
+        if CommandLine.arguments.contains("--c-completion-regressions") {
+            try testLSPRegistryAndGenericClient()
+            try testCCompletion()
+            print("LSP and C completion regression tests passed")
+            return
+        }
+        if CommandLine.arguments.contains("--live-lsp-smoke") {
+            try testLiveLanguageServersSmoke()
+            return
+        }
+        if CommandLine.arguments.contains("--status-bar-regressions") {
+            try testStartingErrandsAreStatusBarButtons()
+            try testEmbeddedProjectTerminal()
+            try testTerminalAnsiPaletteContrast()
+            print("Workspace status bar and embedded terminal regression tests passed")
+            return
+        }
+        if CommandLine.arguments.contains("--edit-experience-regressions") {
+            try testSidebarRightDividerDragsWithOpenProject()
+            try testMarkedTextDefersHighlightAndKeepsCaret()
+            try testTerminalAnsiPaletteContrast()
+            print("Edit experience regression tests passed (3)")
             return
         }
         if CommandLine.arguments.contains("--editor-regressions") {
@@ -239,7 +264,7 @@ enum RegressionTests {
         try testUndisplayableFilesCentreTheirMessage()
         try testTabMenuClosesEveryTab()
         try testStartingErrandsAreOnTheMenuBar()
-        try testStartingErrandsAreTitleBandButtons()
+        try testStartingErrandsAreStatusBarButtons()
         try testStartPageHasTheWindowToItself()
         try testSidebarTogglesAndFloats()
         try testCollapsingTheLastProjectKeepsThePanel()
@@ -260,6 +285,10 @@ enum RegressionTests {
         try testFullScreenStripTakesTheLightsPlace()
         try testFullScreenWindowOnNoDisplayIsRecognised()
         try testNarrowWindowNarrowsThePanel()
+        try testSidebarRightDividerDragsWithOpenProject()
+        try testMarkedTextDefersHighlightAndKeepsCaret()
+        try testTerminalAnsiPaletteContrast()
+        try testLSPRegistryAndGenericClient()
         try testDefaultWindowPlacement()
         try testDocumentStoreProtectsNewBuffer()
         try testVirtualDocumentRefreshesInPlace()
@@ -360,6 +389,7 @@ enum RegressionTests {
         try testSplitterAndRowGestures()
         try testDividersLightAlongTheirLength()
         try testDividersResetAndHold()
+        try testProjectsPanelDividersStayAligned()
         try testLitDividerHoldsRowHover()
         try testCutHistoryRowsSayTheRest()
         try testEmptyListsSaySo()
@@ -451,6 +481,561 @@ enum RegressionTests {
             .appendingPathComponent("puzzle-\(label)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
+    }
+
+    /// Exercise the editor, the actual Xcode clangd, and the commit path in
+    /// one window. The emoji before the prefix makes byte offsets unusable.
+    private static func testCCompletion() throws {
+        // Keep the fixture's geometry and focus when the test host has no
+        // screen and does not register the harness as an active application.
+        final class KeyWindow: NSWindow {
+            override var isKeyWindow: Bool { true }
+            override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+                guard let screen else { return frameRect }
+                return super.constrainFrameRect(frameRect, to: screen)
+            }
+        }
+        let root = try temporaryDirectory("c-completion")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("sample.c")
+        let swiftFile = root.appendingPathComponent("sample.swift")
+        let source = """
+        #include <stdint.h>
+        #include <stdio.h>
+
+        void example(void) {
+            /* 😀 */\u{20}
+            /* call */\u{20}\u{20}
+        }
+        """
+        try source.write(to: file, atomically: true, encoding: .utf8)
+        try "let example = 0\n".write(to: swiftFile, atomically: true, encoding: .utf8)
+
+        let enabled = Settings.shared.showCompletion
+        Settings.shared.showCompletion = true
+        defer { Settings.shared.showCompletion = enabled }
+        let pane = EditorPaneViewController()
+        let size = NSSize(width: 640, height: 420)
+        let window = KeyWindow(contentRect: NSRect(origin: NSPoint(x: 120, y: 160), size: size),
+                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        pane.view.setFrameSize(size)
+        window.contentView = pane.view
+        defer {
+            pane.prepareForClose()
+            window.close()
+        }
+        window.makeKeyAndOrderFront(nil)
+        pane.repositoryRoot = root
+        pane.open(url: file)
+        window.setContentSize(size)
+        pane.view.layoutSubtreeIfNeeded()
+        try expect(pane.focusEditorForTesting(), "could not focus the C editor")
+        let editor = pane.textViewForTesting
+
+        func caret(after text: String) throws {
+            let range = (editor.string as NSString).range(of: text)
+            try expect(range.location != NSNotFound, "completion fixture is missing \(text)")
+            pane.setCaretForTesting(NSMaxRange(range))
+        }
+        func popup() -> NSTableView? {
+            (window.childWindows ?? []).filter(\.isVisible).compactMap { child in
+                child.contentView?.subviews.compactMap {
+                    ($0 as? NSScrollView)?.documentView as? NSTableView
+                }.first
+            }.first
+        }
+        func awaitPopup(for prefix: String) throws -> NSTableView {
+            let now = Date()
+            while Date().timeIntervalSince(now) < 5 {
+                if let popup = popup(), popup.numberOfRows > 0 { return popup }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+            }
+            throw Failure(description: "no popup for \(prefix) at \(editor.selectedRange()), "
+                          + "key window = \(window.isKeyWindow)")
+        }
+        func titles(in table: NSTableView) -> [String] {
+            (0..<table.numberOfRows).map { row in
+                let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView
+                return cell?.textField?.stringValue ?? ""
+            }
+        }
+        func key(_ code: UInt16, _ characters: String) throws {
+            guard let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: characters,
+                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code) else {
+                throw Failure(description: "could not construct a completion key event")
+            }
+            editor.keyDown(with: event)
+        }
+
+        try caret(after: "/* 😀 */ ")
+        pane.insertTextForTesting("uint")
+        let typePopup = try awaitPopup(for: "uint")
+        let typeTitles = titles(in: typePopup)
+        guard let typeRow = typeTitles.firstIndex(where: { $0.hasPrefix("uint16_t") }) else {
+            throw Failure(description: "missing uint16_t from \(typeTitles)")
+        }
+        try expect(typeTitles[0].hasPrefix("uint"), "case-insensitive matches ranked before uint")
+        try expect(window.firstResponder === editor, "the completion popup took editor focus")
+        try key(125, "\u{f701}")
+        try expect(typePopup.selectedRow == 1, "down arrow did not move selection")
+        try key(126, "\u{f700}")
+        for _ in 0..<typeRow { try key(125, "\u{f701}") }
+        try expect(typePopup.selectedRow == typeRow, "arrow keys did not select the candidate")
+        try key(48, "\t")
+        try expect(editor.string.contains("/* 😀 */ uint16_t \n") && popup() == nil,
+                   "Tab did not replace the prefix and insert a space at its UTF-16 range")
+        editor.undoManager?.undo()
+        try expect(editor.string.contains("/* 😀 */ uint\n"), "one undo did not restore the prefix")
+
+        // Update the same open document after the first completion request.
+        // clangd must use the edited draft to see the new function.
+        try caret(after: "/* 😀 */ uint")
+        pane.insertTextForTesting("16_t value;")
+        try caret(after: "#include <stdio.h>\n")
+        pane.insertTextForTesting("\nstatic void print_sample(int value) {}\nstatic void prin_alias(void) {}\n")
+        try caret(after: "/* call */ ")
+        pane.insertTextForTesting("prin")
+        let callPopup = try awaitPopup(for: "prin")
+        let callTitles = titles(in: callPopup)
+        try expect(callTitles.contains { $0.contains("print_sample(int value)") },
+                   "the edited local function or its signature is missing: \(callTitles)")
+        try expect(callTitles.contains { $0.contains("printf(const char *") },
+                   "the standard library signature is missing: \(callTitles)")
+        try key(53, "\u{1b}")
+        try expect(popup() == nil && editor.string.contains("/* call */ prin \n"),
+                   "Escape did not dismiss the list without editing")
+
+        editor.deleteBackward(nil)
+        pane.insertTextForTesting("n")
+        let stablePopup = try awaitPopup(for: "prin again")
+        let choices = titles(in: stablePopup)
+        guard let functionRow = choices.firstIndex(where: { $0.hasPrefix("print_sample(") }) else {
+            throw Failure(description: "missing the local function from \(choices)")
+        }
+        for _ in 0..<functionRow { try key(125, "\u{f701}") }
+        try expect(choices.contains { $0.hasPrefix("prin_alias(") }, "missing the wider prefix's candidate")
+        guard let listWindow = stablePopup.window else {
+            throw Failure(description: "the completion table is not attached to its popup")
+        }
+        let popupFrame = listWindow.frame
+        func checkFittedPopup() throws {
+            let frame = listWindow.frame
+            let rows = min(stablePopup.numberOfRows, 8)
+            try expect(popup() === stablePopup && stablePopup.window === listWindow,
+                       "changing the candidates replaced the popup")
+            try expect(abs(frame.height - (CGFloat(rows) * stablePopup.rowHeight + 8)) <= 0.5,
+                       "the completion popup is \(frame.height)pt high for \(rows) visible rows")
+            try expect(frame.width == popupFrame.width && abs(frame.maxY - popupFrame.maxY) <= 0.5,
+                       "the completion popup lost its anchor during the resize")
+        }
+        pane.insertTextForTesting("t")
+        try checkFittedPopup()
+        try expect(listWindow.frame.height < popupFrame.height,
+                   "filtering out candidates did not shrink the popup")
+        try expect(!titles(in: stablePopup).contains { $0.hasPrefix("prin_alias(") },
+                   "the list did not filter its candidates while the request was pending")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        try checkFittedPopup()
+        let refreshed = titles(in: stablePopup)
+        try expect(refreshed.indices.contains(stablePopup.selectedRow)
+                    && refreshed[stablePopup.selectedRow].hasPrefix("print_sample("),
+                   "refreshing the candidates lost the selected function")
+        editor.deleteBackward(nil)
+        try checkFittedPopup()
+        let broadenedDeadline = Date().addingTimeInterval(2)
+        while !titles(in: stablePopup).contains(where: { $0.hasPrefix("prin_alias(") }),
+              Date() < broadenedDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+        }
+        try checkFittedPopup()
+        try expect(listWindow.frame.height == popupFrame.height,
+                   "restoring the candidates did not expand the popup")
+        pane.insertTextForTesting("t")
+        editor.deleteBackward(nil)
+        try key(36, "\r")
+        let deadline = Date().addingTimeInterval(2)
+        while !editor.string.contains("/* call */ print_sample() \n"), Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+        }
+        try expect(editor.string.contains("/* call */ print_sample() \n") && popup() == nil,
+                   "Return did not insert parentheses for a function completion")
+        let insideParens = NSMaxRange((editor.string as NSString).range(of: "/* call */ print_sample("))
+        try expect(editor.selectedRange() == NSRange(location: insideParens, length: 0),
+                   "function completion did not place the caret inside parentheses")
+        pane.insertTextForTesting("42")
+        pane.insertTextForTesting(")")
+        try expect(editor.string.contains("/* call */ print_sample(42) \n")
+                    && editor.selectedRange().location == insideParens + 3,
+                   "typing the function completion's closing parenthesis inserted it twice")
+
+        let afterCall = NSMaxRange((editor.string as NSString).range(of: "/* call */ print_sample(42) "))
+        pane.setCaretForTesting(afterCall)
+        for (open, close) in [("(", ")"), ("[", "]"), ("{", "}")] {
+            let beforePair = editor.string
+            pane.insertTextForTesting(open)
+            try expect(editor.string.contains("/* call */ print_sample(42) " + open + close + "\n")
+                        && editor.selectedRange() == NSRange(location: afterCall + 1, length: 0),
+                       "typing \(open) did not insert its closer and leave the caret between them")
+            editor.deleteBackward(nil)
+            try expect(editor.string == beforePair && editor.selectedRange().location == afterCall,
+                       "deleting an empty generated pair left its closer behind")
+        }
+        // Separate the test's batch of direct text edits from the next key press.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        let beforeUndoPair = editor.string
+        pane.insertTextForTesting("(")
+        editor.undoManager?.undo()
+        try expect(editor.string == beforeUndoPair,
+                   "a single undo did not remove both inserted parentheses")
+        pane.setCaretForTesting(afterCall)
+        pane.insertTextForTesting("(")
+        pane.insertTextForTesting("7")
+        pane.insertTextForTesting(")")
+        try expect(editor.string.contains("/* call */ print_sample(42) (7)\n")
+                    && editor.selectedRange().location == afterCall + 3,
+                   "typing the generated closer inserted it twice")
+
+        // Switching away before the debounce expires also cancels the request.
+        try caret(after: "/* call */ ")
+        pane.insertTextForTesting("pri")
+        pane.open(url: swiftFile)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        try expect(popup() == nil && editor.string == "let example = 0\n",
+                   "a C completion followed the caret into another language")
+    }
+
+    private static func testLSPRegistryAndGenericClient() throws {
+        // 1. Routing across Batch 1 (Swift, TS/JS/TSX, Python) and Batch 2 (Rust, Go, C/C++).
+        let cases: [(ext: String, lang: String?, serverID: String, languageId: String)] = [
+            ("c", "c", "clangd", "c"),
+            ("h", "c", "clangd", "c"),
+            ("cpp", nil, "clangd", "cpp"),
+            ("hpp", nil, "clangd", "cpp"),
+            ("swift", "swift", "sourcekit-lsp", "swift"),
+            ("ts", "typescript", "typescript", "typescript"),
+            ("tsx", "tsx", "typescript", "typescriptreact"),
+            ("js", "tsx", "typescript", "javascript"),
+            ("jsx", "tsx", "typescript", "javascriptreact"),
+            ("py", "python", "python", "python"),
+            ("rs", "rust", "rust", "rust"),
+            ("go", "go", "go", "go"),
+        ]
+        for entry in cases {
+            guard let route = LanguageServerRegistry.route(languageName: entry.lang,
+                                                           pathExtension: entry.ext) else {
+                throw Failure(description: "missing LSP route for .\(entry.ext)")
+            }
+            try expect(route.spec.id == entry.serverID && route.languageId == entry.languageId,
+                       "wrong LSP route for .\(entry.ext): \(route.spec.id)/\(route.languageId)")
+        }
+        try expect(LanguageServerRegistry.route(languageName: "markdown", pathExtension: "md") == nil
+                    && LanguageServerRegistry.route(languageName: "json", pathExtension: "json") == nil,
+                   "non-LSP documents should not route to a language server")
+        try expect(LanguageServerRegistry.rust.triggers.contains(LSPTrigger(sequence: "::")),
+                   "Rust server spec is missing :: trigger")
+
+        // 2. Executable resolution across minimal GUI PATH and Python fallback order.
+        let minimalEnv = ["PATH": "/usr/bin:/bin"]
+        let fakeHome = URL(fileURLWithPath: "/Users/example")
+        let goplsResolved = LanguageServerRegistry.resolveLaunch(
+            for: LanguageServerRegistry.go, environment: minimalEnv, homeDirectory: fakeHome,
+            isExecutable: { $0 == "/Users/example/go/bin/gopls" }
+        )
+        try expect(goplsResolved?.executable.path == "/Users/example/go/bin/gopls"
+                    && goplsResolved?.environment["PATH"]?.contains("/opt/homebrew/bin") == true,
+                   "gopls was not resolved from ~/go/bin under minimal GUI PATH")
+        let pyFallback = LanguageServerRegistry.resolveLaunch(
+            for: LanguageServerRegistry.python, environment: minimalEnv, homeDirectory: fakeHome,
+            isExecutable: { $0 == "/opt/homebrew/bin/pyright-langserver" || $0 == "/usr/local/bin/pylsp" }
+        )
+        try expect(pyFallback?.executable.path == "/opt/homebrew/bin/pyright-langserver"
+                    && pyFallback?.arguments == ["--stdio"],
+                   "Python server resolution did not prefer pyright-langserver over pylsp")
+        let swiftXcrun = LanguageServerRegistry.resolveLaunch(
+            for: LanguageServerRegistry.swift, environment: minimalEnv, homeDirectory: fakeHome,
+            isExecutable: { $0 == "/usr/bin/xcrun" }
+        )
+        try expect(swiftXcrun?.executable.path == "/usr/bin/xcrun"
+                    && swiftXcrun?.arguments == ["sourcekit-lsp"],
+                   "Swift server did not fall back to xcrun sourcekit-lsp")
+        let missingRust = LanguageServerRegistry.resolveLaunch(
+            for: LanguageServerRegistry.rust, environment: minimalEnv, homeDirectory: fakeHome,
+            isExecutable: { $0 == "/usr/bin/xcrun" }
+        )
+        try expect(missingRust == nil, "missing rust-analyzer should return nil")
+        let tsNative = LanguageServerRegistry.resolveLaunch(
+            for: LanguageServerRegistry.typescript, environment: minimalEnv, homeDirectory: fakeHome,
+            isExecutable: { $0 == "/opt/homebrew/bin/tsc" || $0 == "/opt/homebrew/bin/typescript-language-server" },
+            isNativeBinary: { $0 == "/opt/homebrew/bin/tsc" }
+        )
+        try expect(tsNative?.executable.path == "/opt/homebrew/bin/tsc"
+                    && tsNative?.arguments == ["--lsp", "--stdio"],
+                   "TypeScript 7 native tsc should be chosen with --lsp --stdio")
+        let tsLegacyFallback = LanguageServerRegistry.resolveLaunch(
+            for: LanguageServerRegistry.typescript, environment: minimalEnv, homeDirectory: fakeHome,
+            isExecutable: { $0 == "/opt/homebrew/bin/tsc" || $0 == "/opt/homebrew/bin/typescript-language-server" },
+            isNativeBinary: { _ in false }
+        )
+        try expect(tsLegacyFallback?.executable.path == "/opt/homebrew/bin/typescript-language-server"
+                    && tsLegacyFallback?.arguments == ["--stdio"],
+                   "TypeScript 5 JS tsc must be skipped in favor of typescript-language-server")
+
+        // 3. End-to-end JSON-RPC test against a subprocess mock LSP server
+        //    covering server requests (registerCapability, workspace/configuration),
+        //    custom languageId, triggerCharacter, and InsertReplaceEdit.
+        let root = try temporaryDirectory("lsp-mock-client")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let script = root.appendingPathComponent("mock_lsp.py")
+        let serverCode = """
+        import json, sys
+
+        def send(obj):
+            body = json.dumps(obj).encode("utf-8")
+            sys.stdout.buffer.write(f"Content-Length: {len(body)}\\r\\n\\r\\n".encode("ascii") + body)
+            sys.stdout.buffer.flush()
+
+        def read():
+            headers = {}
+            while True:
+                line = sys.stdin.buffer.readline()
+                if not line:
+                    return None
+                if line in (b"\\r\\n", b"\\n"):
+                    break
+                k, _, v = line.decode("ascii").partition(":")
+                headers[k.strip().lower()] = v.strip()
+            length = int(headers.get("content-length", "0"))
+            return json.loads(sys.stdin.buffer.read(length).decode("utf-8"))
+
+        opened_lang = None
+        server_replies = {}
+        pending_completion = None
+
+        def flush_completion():
+            global pending_completion
+            if pending_completion is None:
+                return
+            if 100 not in server_replies or 101 not in server_replies:
+                return
+            msg = pending_completion
+            pending_completion = None
+            ctx = msg["params"].get("context", {})
+            trig = ctx.get("triggerCharacter", "")
+            pos = msg["params"]["position"]
+            replies_ok = (server_replies[100] is None and server_replies.get(101) == [{}])
+            tag = "ok" if replies_ok else "bad"
+            send({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "isIncomplete": False,
+                    "items": [
+                        {
+                            "label": f"{opened_lang}_{trig}_{tag}_fn",
+                            "kind": 3,
+                            "textEdit": {
+                                "range": None,
+                                "insert": {"start": {"line": pos["line"], "character": max(0, pos["character"] - 1)}, "end": pos},
+                                "replace": {"start": {"line": pos["line"], "character": max(0, pos["character"] - 2)}, "end": pos},
+                                "newText": f"{opened_lang}_{trig}_{tag}_fn"
+                            }
+                        },
+                        {
+                            "label": "null_edit_item",
+                            "filterText": "different_filter_key",
+                            "kind": 6,
+                            "textEdit": None,
+                            "labelDetails": {"detail": "(x: i32)", "description": None}
+                        }
+                    ]
+                }
+            })
+
+        while True:
+            msg = read()
+            if msg is None:
+                break
+            method = msg.get("method")
+            if method is None and "id" in msg:
+                server_replies[msg["id"]] = msg.get("result")
+                flush_completion()
+                continue
+            if method == "initialize":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+                send({"jsonrpc": "2.0", "id": 100, "method": "client/registerCapability", "params": {"registrations": []}})
+                send({"jsonrpc": "2.0", "id": 101, "method": "workspace/configuration", "params": {"items": [{"section": "rust"}]}})
+            elif method == "textDocument/didOpen":
+                opened_lang = msg["params"]["textDocument"]["languageId"]
+            elif method == "textDocument/completion":
+                pending_completion = msg
+                flush_completion()
+        """
+        try Data(serverCode.utf8).write(to: script)
+        let client = LSPCompletionClient(
+            spec: LanguageServerRegistry.rust,
+            root: root,
+            initialLanguageId: "rust",
+            launchOverride: (URL(fileURLWithPath: "/usr/bin/python3"), [script.path])
+        )
+        let rustFile = root.appendingPathComponent("main.rs")
+        let source = "fn main() { std:: }\n"
+        let index = LineIndex(source)
+        let caret = (source as NSString).range(of: "std::").upperBound
+        let snapshot = LSPCompletionClient.Snapshot(
+            url: rustFile, languageId: "rust", revision: 1, text: source
+        )
+        var received: [CodeCompletionItem]?
+        client.complete(snapshot, at: CodeCompletionPosition(offset: caret, in: index),
+                        prefix: "", trigger: ":") { items in
+            received = items
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while received == nil, Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        guard let items = received, items.count == 2 else {
+            throw Failure(description: "mock LSP server returned unexpected items: \(String(describing: received))")
+        }
+        let first = items[0]
+        let expectedPos = CodeCompletionPosition(offset: caret, in: index)
+        try expect(first.label == "rust_:_ok_fn" && first.isCallable,
+                   "mock LSP completion did not verify server request replies or languageId/trigger: \(first)")
+        try expect(first.edit?.start.character == expectedPos.character - 2
+                    && first.edit?.end == expectedPos,
+                   "InsertReplaceEdit did not parse replace range over explicit null range: \(String(describing: first.edit))")
+        let second = items[1]
+        try expect(second.label == "null_edit_item" && second.insertText == "null_edit_item"
+                    && second.signature == "(x: i32)" && second.edit == nil,
+                   "explicit JSON null in textEdit/labelDetails or insertText fallback failed: \(second)")
+        client.closeDocument()
+    }
+
+    private static func testLiveLanguageServersSmoke() throws {
+        struct Probe {
+            let name: String
+            let spec: LSPServerSpec
+            let filename: String
+            let languageId: String
+            let content: String
+            let marker: String
+            let prefix: String
+            let trigger: String?
+            let expected: String
+            let extraFiles: [(String, String)]
+        }
+        let probes: [Probe] = [
+            Probe(
+                name: "TypeScript",
+                spec: LanguageServerRegistry.typescript,
+                filename: "app.ts",
+                languageId: "typescript",
+                content: "const user = { greeting: 'hi', greetCount: 1 };\nconst x = user.gr;\n",
+                marker: "user.gr",
+                prefix: "gr",
+                trigger: nil,
+                expected: "greeting",
+                extraFiles: [("tsconfig.json", "{}")]
+            ),
+            Probe(
+                name: "Python",
+                spec: LanguageServerRegistry.python,
+                filename: "app.py",
+                languageId: "python",
+                content: "def compute_total(value: int) -> int:\n    return value\n\ncomp\n",
+                marker: "\ncomp",
+                prefix: "comp",
+                trigger: nil,
+                expected: "compute_total",
+                extraFiles: []
+            ),
+            Probe(
+                name: "Go",
+                spec: LanguageServerRegistry.go,
+                filename: "main.go",
+                languageId: "go",
+                content: "package main\n\nfunc helperSum(a int) int { return a }\n\nfunc main() {\n\thelper\n}\n",
+                marker: "\thelper",
+                prefix: "helper",
+                trigger: nil,
+                expected: "helperSum",
+                extraFiles: [("go.mod", "module example.com/smoke\n\ngo 1.22\n")]
+            ),
+            Probe(
+                name: "Swift",
+                spec: LanguageServerRegistry.swift,
+                filename: "main.swift",
+                languageId: "swift",
+                content: "struct Greeter { let message = \"hi\" }\nlet g = Greeter()\n_ = g.mes\n",
+                marker: "g.mes",
+                prefix: "mes",
+                trigger: nil,
+                expected: "message",
+                extraFiles: []
+            ),
+            Probe(
+                name: "Rust",
+                spec: LanguageServerRegistry.rust,
+                filename: "src/main.rs",
+                languageId: "rust",
+                content: "fn local_helper() -> i32 { 1 }\nfn main() { local_h }\n",
+                marker: "{ local_h",
+                prefix: "local_h",
+                trigger: nil,
+                expected: "local_helper",
+                extraFiles: [("Cargo.toml", "[package]\nname = \"smoke\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")]
+            ),
+        ]
+
+        for probe in probes {
+            guard let resolved = LanguageServerRegistry.resolveLaunch(for: probe.spec) else {
+                try expect(false, "\(probe.name) LSP executable was not resolved")
+                continue
+            }
+            print("PROBE \(probe.name): \(resolved.executable.path) \(resolved.arguments.joined(separator: " "))")
+            let dir = try temporaryDirectory("live-lsp-\(probe.name.lowercased())")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            for (rel, body) in probe.extraFiles {
+                let target = dir.appendingPathComponent(rel)
+                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(),
+                                                        withIntermediateDirectories: true)
+                try Data(body.utf8).write(to: target)
+            }
+            let fileURL = dir.appendingPathComponent(probe.filename)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data(probe.content.utf8).write(to: fileURL)
+
+            let client = LSPCompletionClient(spec: probe.spec, root: dir, initialLanguageId: probe.languageId)
+            let index = LineIndex(probe.content)
+            let caret = (probe.content as NSString).range(of: probe.marker).upperBound
+            let snapshot = LSPCompletionClient.Snapshot(
+                url: fileURL, languageId: probe.languageId, revision: 1, text: probe.content
+            )
+            var matched: [CodeCompletionItem] = []
+            for attempt in 1...12 {
+                var received: [CodeCompletionItem]?
+                client.complete(snapshot, at: CodeCompletionPosition(offset: caret, in: index),
+                                prefix: probe.prefix, trigger: probe.trigger) { items in
+                    received = items
+                }
+                let deadline = Date().addingTimeInterval(attempt == 1 ? 10 : 4)
+                while received == nil, Date() < deadline {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                }
+                matched = received ?? []
+                if matched.contains(where: { $0.label.contains(probe.expected) }) { break }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+            }
+            let labels = matched.prefix(5).map(\.label)
+            print("  -> count=\(matched.count) sample=\(labels)")
+            try expect(matched.contains(where: { $0.label.contains(probe.expected) }),
+                       "\(probe.name) LSP did not return '\(probe.expected)' (got \(labels))")
+            client.closeDocument()
+        }
+        print("All 5 live language server smoke tests passed")
     }
 
     private static func sameColor(_ lhs: NSColor?, _ rhs: NSColor?) -> Bool {
@@ -3132,9 +3717,11 @@ enum RegressionTests {
         try expect(root.isFloating && sidebar.isDescendant(of: root.floatViewForTesting),
                    "resting on the toggle did not float the sidebar out")
         let float = inWindow(root.floatViewForTesting)
+        let status = inWindow(root.statusBar)
         try expect(float.minX == 0 && float.width == width
-                    && float.height == window.contentView?.bounds.height,
-                   "the sidebar floats at \(float), not at its own width from the edge")
+                    && abs(float.minY - status.maxY) < 1
+                    && abs(float.maxY - editorFrame.maxY) < 1,
+                   "the sidebar does not float at its own width above the status bar: \(float)")
         try expect(inWindow(workspace.editor.view) == editorFrame && root.sidebarIsHiddenForTesting,
                    "floating moved the editor: \(inWindow(workspace.editor.view))")
 
@@ -3279,166 +3866,388 @@ enum RegressionTests {
                    "a project name squeezed its path out of the row: \(pathWidths)")
     }
 
-    private static func testStartingErrandsAreTitleBandButtons() throws {
-        let directory = try temporaryDirectory("title-band")
+    private static func testStartingErrandsAreStatusBarButtons() throws {
+        let project = try temporaryDirectory("status-bar")
+        defer { try? FileManager.default.removeItem(at: project) }
+        let workspace = WorkspaceWindowController()
+        defer { workspace.window?.close() }
+        let size = NSSize(width: 1000, height: 640)
+        workspace.window?.setContentSize(size)
+        let root = workspace.rootForTesting
+        root.view.setFrameSize(size)
+        root.view.layoutSubtreeIfNeeded()
+
+        let bar = root.statusBar
+        let buttons = bar.buttons
+        try expect(buttons.map(\.title) == ["Open Project", "Recent Projects", "New Window", "Search", "Terminal"],
+                   "status bar labels do not name their actions")
+        try expect(buttons.allSatisfy { $0.accessibilityLabel() == $0.title },
+                   "a status bar button has no accessible label")
+        try expect(!bar.searchButton.isEnabled && !bar.terminalButton.isEnabled,
+                   "project-specific actions are live without a project")
+
+        workspace.openSelection([project])
+        root.view.setFrameSize(size)
+        root.view.layoutSubtreeIfNeeded()
+        try expect(bar.searchButton.isEnabled && bar.terminalButton.isEnabled,
+                   "project-specific actions stayed disabled")
+        let frame = bar.convert(bar.bounds, to: root.view)
+        let editorFrame = workspace.editor.view.convert(workspace.editor.view.bounds, to: root.view)
+        let belowEditor = root.view.isFlipped ? frame.minY >= editorFrame.maxY - 1
+                                            : frame.maxY <= editorFrame.minY + 1
+        try expect(belowEditor && abs(frame.width - root.view.bounds.width) < 1,
+                   "the status bar does not span the bottom of the workspace")
+        let boxes = buttons.map { $0.convert($0.bounds, to: bar) }
+        try expect(boxes.allSatisfy { $0.width >= 24 && $0.width <= 32 && $0.height >= 24 }
+                    && zip(boxes, boxes.dropFirst()).allSatisfy { $0.0.maxX < $0.1.minX },
+                   "a status bar icon hit area has an unexpected size or overlaps its neighbour")
+        try expect(buttons.allSatisfy { $0.toolTip == $0.title },
+                   "icon-only status bar buttons lost their tooltips")
+        try expect(boxes[0].minX <= 10 && boxes[4].maxX > frame.width - 12,
+                   "the actions are not aligned to the left and the terminal to the right")
+
+        let open = bar.openButton
+        func pixels() -> NSBitmapImageRep? {
+            guard let image = open.bitmapImageRepForCachingDisplay(in: open.bounds) else { return nil }
+            open.cacheDisplay(in: open.bounds, to: image)
+            return image
+        }
+        let resting = pixels()
+        guard let enter = NSEvent.enterExitEvent(with: .mouseEntered, location: .zero,
+                                                 modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                                 context: nil, eventNumber: 0, trackingNumber: 0,
+                                                 userData: nil),
+              let exit = NSEvent.enterExitEvent(with: .mouseExited, location: .zero,
+                                                modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                                context: nil, eventNumber: 0, trackingNumber: 0,
+                                                userData: nil) else {
+            throw Failure(description: "could not create status bar hover events")
+        }
+        open.mouseEntered(with: enter)
+        try expect(open.isHovered, "hover did not reach the status bar button")
+        if let image = pixels(), let resting {
+            let middle = image.pixelsHigh / 2
+            try expect((resting.colorAt(x: 2, y: middle)?.alphaComponent ?? 1) < 0.1
+                        && (image.colorAt(x: 2, y: middle)?.alphaComponent ?? 0) > 0.5
+                        && (image.colorAt(x: image.pixelsWide - 3, y: middle)?.alphaComponent ?? 0) > 0.5
+                        && (image.colorAt(x: 0, y: 0)?.alphaComponent ?? 1) < 0.5,
+                       "hover did not fill the rounded icon-and-label hit area")
+        }
+        open.mouseExited(with: exit)
+        try expect(!open.isHovered, "the button stayed highlighted after leaving")
+
+        let search = bar.searchButton
+        search.performClick(nil)
+        try expect(workspace.sidebar.visiblePanel == .search && search.isOn,
+                   "Search did not open and mark its sidebar panel")
+        search.performClick(nil)
+        try expect(workspace.sidebar.visiblePanel == .project && !search.isOn,
+                   "a second click did not return to Projects")
+        workspace.sidebar.showGit()
+        try expect(!search.isOn, "Search is marked with Git showing")
+
+        let file = project.appendingPathComponent("position.c")
+        let lines = Array(repeating: "// " + String(repeating: "0", count: 30), count: 12)
+        try lines.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
+        workspace.editor.open(url: file)
+        workspace.editor.jumpToLine(12, column: 22)
+        try expect(bar.caretTextForTesting == "12:22",
+                   "the status bar did not report the editor's caret: \(bar.caretTextForTesting)")
+        _ = workspace.editor.closeActiveTab()
+        try expect(bar.caretTextForTesting.isEmpty, "the caret remained after closing the last tab")
+    }
+
+    private static func testEmbeddedProjectTerminal() throws {
+        let directory = try temporaryDirectory("embedded-terminal")
         defer { try? FileManager.default.removeItem(at: directory) }
-        let project = directory.appendingPathComponent("project", isDirectory: true)
-        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let project = directory.appendingPathComponent("first project", isDirectory: true)
+        let next = directory.appendingPathComponent("second project", isDirectory: true)
+        for folder in [project, next] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        // Use an isolated login shell configuration for this test.
+        let shellEnvironment = ProcessInfo.processInfo.environment
+        setenv("SHELL", "/bin/zsh", 1)
+        setenv("ZDOTDIR", directory.path, 1)
+        defer {
+            for key in ["SHELL", "ZDOTDIR"] {
+                if let value = shellEnvironment[key] { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
 
         let workspace = WorkspaceWindowController()
         defer { workspace.window?.close() }
-        workspace.window?.setContentSize(NSSize(width: 1000, height: 640))
-        workspace.window?.contentView?.layoutSubtreeIfNeeded()
-
-        let buttons = workspace.sidebar.titleButtonsForTesting
-        // Git has no button: the branch beside the project's name opens it.
-        try expect(buttons.map(\.letterForTesting) == ["O", "R", "T", "W", "S"],
-                   "the title band does not carry O, R, T, W, S")
-        try expect(buttons.map(\.wordForTesting)
-                    == ["Open", "Recent", "Terminal", "Window", "Search"],
-                   "a button carries the wrong name: \(buttons.map(\.wordForTesting))")
-        // Drawn as the file tree's own coloured icons.
-        try expect(buttons.map(\.iconForTesting)
-                    == ["folder-import", "changelog", "console", "virtual", "search"],
-                   "the buttons are not drawn as their icons: \(buttons.map(\.iconForTesting))")
-        for button in buttons {
-            // Hovering spells the letter out, so a tooltip would land on top of
-            // the word a moment later saying the same thing.
-            try expect(button.toolTip == nil,
-                       "a title-band button still has a tooltip")
-            try expect(button.accessibilityLabel()?.isEmpty == false,
-                       "a title-band button has no name for VoiceOver")
-        }
-
-        // At rest a button is its icon and nothing else: no edge, and no
-        // ground, which stood out from the band. Sampled clear of the icon.
-        func capPixels(_ button: TitleLetterButton)
-            -> (edge: NSColor?, inside: NSColor?, outside: NSColor?) {
-            guard let pixels = button.bitmapImageRepForCachingDisplay(in: button.bounds)
-            else { return (nil, nil, nil) }
-            button.cacheDisplay(in: button.bounds, to: pixels)
-            let scale = CGFloat(pixels.pixelsWide) / button.bounds.width
-            let middle = Int(button.bounds.height / 2 * scale)
-            let edge = TitleLetterButton.capInset + 0.5
-            return (pixels.colorAt(x: Int(edge * scale), y: middle),
-                    pixels.colorAt(x: Int(4.5 * scale), y: Int(4.5 * scale)),
-                    pixels.colorAt(x: Int(0.5 * scale), y: middle))
-        }
-        for button in buttons {
-            let resting = capPixels(button)
-            try expect((resting.edge?.alphaComponent ?? 1) < 0.1
-                        && (resting.outside?.alphaComponent ?? 1) < 0.1,
-                       "\(button.letterForTesting) is drawn with an edge at rest")
-            try expect((resting.inside?.alphaComponent ?? 1) < 0.1,
-                       "\(button.letterForTesting) has a ground at rest, standing out from the band")
-        }
-
-        // A terminal needs a directory, so T is dead until a project is open.
-        try expect(buttons[2].isEnabled == false,
-                   "T is live with no project to open a shell in")
+        workspace.window?.setContentSize(NSSize(width: 1100, height: 700))
+        let root = workspace.rootForTesting
+        root.view.setFrameSize(NSSize(width: 1100, height: 700))
         workspace.openSelection([project])
-        workspace.window?.contentView?.layoutSubtreeIfNeeded()
-        try expect(buttons[2].isEnabled, "T stayed dead after a project opened")
+        let button = root.statusBar.terminalButton
 
-        // The ground under the pointer is what says it is about to be pressed.
-        let open = buttons[0]
-        try expect(!open.isHoveredForTesting, "a button starts out hovered")
-        open.setHoveredForTesting(true)
-        try expect(open.isHoveredForTesting, "the button does not track hover")
-        try expect((capPixels(open).inside?.alphaComponent ?? 0) > 0.5,
-                   "the button does not fill under the pointer")
-        open.setHoveredForTesting(false)
-        try expect(!open.isHoveredForTesting, "the button stayed hovered")
+        func checkDirectory(_ terminal: ProjectTerminalView, _ path: URL) throws {
+            try expect(terminal.process.running, "the integrated terminal did not start a shell")
+            terminal.send(txt: "/bin/pwd -P\r")
+            let expected = path.resolvingSymlinksInPath().path
+            let model = terminal.getTerminal()
+            let deadline = Date().addingTimeInterval(4)
+            repeat {
+                let output = (0..<model.rows).compactMap {
+                    model.getLine(row: $0)?.translateToString(trimRight: true)
+                }.joined()
+                if output.contains(expected) { return }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            } while Date() < deadline
+            throw Failure(description: "the shell did not print its project working directory")
+        }
 
-        // Resting on one names it, with its shortcut, under it and inside the
-        // window — S at the band's end too. Passing over shows nothing.
-        let card = TitleLetterButton.hintCardForTesting
-        try expect(buttons.map(\.hint) == ["Open Project", "Recent Projects",
-                                            "Open in " + (TerminalPreference.current()?.name
-                                                          ?? "Terminal"),
-                                            "New Window",
-                                            "Search Project"]
-                    && buttons[0].shortcut == "⌘O" && buttons[3].shortcut == "⌘N"
-                    && buttons[4].shortcut == "⌘2",
-                   "the buttons are not named for what they do: \(buttons.map(\.hint))")
-        open.setHoveredForTesting(true)
-        open.setHoveredForTesting(false)
-        RunLoop.main.run(until: Date().addingTimeInterval(TitleLetterButton.hintDelay + 0.2))
-        try expect(!card.isVisible, "passing over a button put its name up")
-        for button in [buttons[0], buttons[4]] {
-            button.setHoveredForTesting(true)
-            try expect(!card.isVisible, "the name came up before the pointer had rested")
-            RunLoop.main.run(until: Date().addingTimeInterval(TitleLetterButton.hintDelay + 0.2))
-            guard let window = button.window else {
-                throw Failure(description: "the button is not in a window")
+        button.performClick(nil)
+        guard let first = workspace.editor.activeTerminal,
+              let pane = workspace.editor.activePaneForTesting else {
+            throw Failure(description: "the Terminal button did not display a terminal")
+        }
+        try expect(button.isOn, "the Terminal button did not reflect visibility")
+        let container = workspace.editor.view
+        let terminalFrame = first.convert(first.bounds, to: container)
+        let codeFrame = pane.view.convert(pane.view.bounds, to: container)
+        try expect(terminalFrame.height > 0 && terminalFrame.maxY <= codeFrame.minY + 1,
+                   "the terminal is not below the code")
+        try expect(codeFrame.minY - terminalFrame.maxY <= 3,
+                   "the gap between the terminal first line and divider is too large: \(codeFrame.minY - terminalFrame.maxY)")
+        try expect(abs(terminalFrame.maxX - container.bounds.maxX) <= 1,
+                   "the terminal is not flush with the right edge: \(terminalFrame.maxX) vs \(container.bounds.maxX)")
+        let scrollerInContainer = first.terminalScroller.convert(first.terminalScroller.bounds, to: container)
+        try expect(abs(scrollerInContainer.maxX - container.bounds.maxX) <= 1,
+                   "the terminal PuzzleScroller is not flush with the right edge: \(scrollerInContainer.maxX)")
+        let visibleLegacyScrollers = first.subviews.filter {
+            $0 is NSScroller && $0 !== first.terminalScroller && !$0.isHidden
+        }
+        try expect(visibleLegacyScrollers.isEmpty,
+                   "SwiftTerm's built-in legacy scroller is still visible")
+        // Produce scrollback and verify user scrolling syncs and reveals PuzzleScroller.
+        first.feed(text: (1...120).map { "line \($0)\r\n" }.joined())
+        try expect(first.canScroll && !first.terminalScroller.isHidden,
+                   "terminal PuzzleScroller stayed hidden after scrollback filled")
+        first.scrollUp(lines: 20)
+        try expect(first.terminalScroller.isRevealed && first.terminalScroller.doubleValue < 0.99,
+                   "user scrolling did not reveal or update terminal PuzzleScroller: revealed=\(first.terminalScroller.isRevealed) value=\(first.terminalScroller.doubleValue)")
+        first.scroll(toPosition: 1.0)
+        try expect(first.terminalScroller.doubleValue > 0.99,
+                   "scrolling back to bottom did not update terminal PuzzleScroller: \(first.terminalScroller.doubleValue)")
+        let seam = container.convert(NSPoint(x: terminalFrame.midX, y: codeFrame.minY),
+                                     to: container.superview)
+        guard let handle = container.hitTest(seam) as? SplitDividerHandleView,
+              let window = workspace.window else {
+            throw Failure(description: "the terminal's upper divider is not draggable")
+        }
+        func dragTerminal(by travel: CGFloat) {
+            let start = handle.convert(NSPoint(x: handle.bounds.midX, y: handle.bounds.midY), to: nil)
+            let end = NSPoint(x: start.x, y: start.y + travel)
+            func event(_ type: NSEvent.EventType, at point: NSPoint) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                                   windowNumber: window.windowNumber, context: nil,
+                                   eventNumber: 0, clickCount: 1, pressure: 1)!
             }
-            let below = window.convertToScreen(button.convert(button.bounds, to: nil))
-            try expect(card.isVisible
-                        && card.textForTesting == button.hint + "  " + (button.shortcut ?? ""),
-                       "resting on \(button.letterForTesting) did not name it: "
-                         + "'\(card.textForTesting)'")
-            try expect(card.screenFrame.maxY <= below.minY
-                        && card.screenFrame.minX >= window.frame.minX
-                        && card.screenFrame.maxX <= window.frame.maxX,
-                       "\(button.letterForTesting)'s name is not under it, in the window: "
-                         + "\(card.screenFrame) for \(below) in \(window.frame)")
-            button.setHoveredForTesting(false)
-            try expect(!card.isVisible, "the name stayed after the pointer left")
+            handle.mouseDown(with: event(.leftMouseDown, at: start))
+            handle.mouseDragged(with: event(.leftMouseDragged, at: end))
+            handle.mouseUp(with: event(.leftMouseUp, at: end))
         }
+        dragTerminal(by: 85)
+        try expect(abs(first.frame.height - terminalFrame.height - 85) <= 1
+                    && abs(pane.view.frame.height - codeFrame.height + 85) <= 1,
+                   "dragging the terminal divider did not resize the terminal and editor")
+        dragTerminal(by: -30)
+        let resizedHeight = first.frame.height
+        try expect(abs(resizedHeight - terminalFrame.height - 55) <= 1,
+                   "dragging the terminal divider down did not shrink it")
+        try checkDirectory(first, project)
 
-        // The last switches panels: it is marked while its panel is open,
-        // says so when rested on, and a second click goes back to the
-        // projects.
-        let search = buttons[4]
-        try expect(workspace.sidebar.visiblePanel == .project && !search.isOn,
-                   "the switch is marked with the projects showing")
-        search.performClick(nil)
-        try expect(workspace.sidebar.visiblePanel == .search && search.isOn,
-                   "S did not open Search, or is not marked: \(workspace.sidebar.visiblePanel)")
-        try expect((capPixels(search).inside?.alphaComponent ?? 0) > 0.5,
-                   "the switch for the open panel has no ground")
-        search.setHoveredForTesting(true)
-        RunLoop.main.run(until: Date().addingTimeInterval(TitleLetterButton.hintDelay + 0.2))
-        try expect(card.textForTesting == "Back to Projects  ⌘1",
-                   "resting on the open panel's switch says '\(card.textForTesting)'")
-        search.setHoveredForTesting(false)
-        search.performClick(nil)
-        try expect(workspace.sidebar.visiblePanel == .project && !search.isOn,
-                   "a second click on S did not go back to the projects")
-        // Git, opened from the branch or ⌘3, leaves the switch unmarked.
-        workspace.sidebar.showGit()
-        try expect(!search.isOn, "S is marked with Git showing")
-        workspace.sidebar.showFiles()
-
-        // The hit area is bigger than the icon, and the buttons do not run
-        // together into one strip.
-        workspace.window?.contentView?.layoutSubtreeIfNeeded()
-        let boxes = buttons.map { $0.convert($0.bounds, to: workspace.sidebar.view) }
-        for box in boxes {
-            try expect(box.width >= 24 && box.height >= 24,
-                       "a title-band button is too small to hit: \(box.size)")
+        button.performClick(nil)
+        try expect(workspace.editor.activeTerminal == nil && !button.isOn && first.process.running,
+                   "hiding the panel did not preserve the shell")
+        button.performClick(nil)
+        try expect(workspace.editor.activeTerminal === first, "reopening started a second shell")
+        try expect(abs(first.frame.height - resizedHeight) <= 1,
+                   "reopening the terminal lost its adjusted height")
+        workspace.openSelection([next])
+        try expect(workspace.editor.activeTerminal == nil, "a shell followed into the wrong project")
+        button.performClick(nil)
+        guard let second = workspace.editor.activeTerminal, second !== first else {
+            throw Failure(description: "the second project did not get its own terminal")
         }
-        for (left, right) in zip(boxes, boxes.dropFirst()) {
-            try expect(right.minX - left.maxX >= 2,
-                       "two buttons are touching: \(left.maxX) then \(right.minX)")
+        try checkDirectory(second, next)
+        workspace.closeProject(project.resolvingSymlinksInPath())
+        try expect(!first.process.running, "closing a project did not close its shell")
+    }
+
+    private static func testSidebarRightDividerDragsWithOpenProject() throws {
+        let project = try temporaryDirectory("sidebar-divider-drag")
+        defer { try? FileManager.default.removeItem(at: project) }
+        try Data("int main(void) { return 0; }\n".utf8)
+            .write(to: project.appendingPathComponent("main.c"))
+        let workspace = WorkspaceWindowController()
+        defer { workspace.window?.close() }
+        guard let window = workspace.window else {
+            throw Failure(description: "the workspace has no window")
         }
+        window.setFrame(NSRect(x: 20, y: 30, width: 1200, height: 740), display: false)
+        workspace.openSelection([project])
+        window.makeKeyAndOrderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        window.contentView?.layoutSubtreeIfNeeded()
 
-        // They sit at the end of the band, in order, inside it, the switch
-        // a little apart from the errands.
-        workspace.window?.contentView?.layoutSubtreeIfNeeded()
-        let frames = buttons.map { $0.convert($0.bounds, to: workspace.sidebar.view) }
-        try expect(zip(frames, frames.dropFirst()).allSatisfy { $0.maxX <= $1.minX + 1 },
-                   "the buttons are out of order: \(frames.map(\.minX))")
-        try expect(frames[4].maxX <= workspace.sidebar.view.bounds.maxX,
-                   "S hangs off the end of the band: \(frames[4])")
-        try expect(abs(frames[4].minX - frames[3].maxX - TitleLetterButton.groupGap) < 0.5,
-                   "the switch is not set apart from the errands: "
-                     + "\(frames[3].maxX) then \(frames[4].minX)")
+        let root = workspace.rootForTesting
+        let initialWidth = root.sidebarLaidOutWidthForTesting
+        try expect(abs(initialWidth - 600) <= 1,
+                   "sidebar did not open at half the 1200pt window: \(initialWidth)")
+        guard let handle = root.view.subviews.compactMap({ $0 as? SplitDividerHandleView }).first else {
+            throw Failure(description: "missing sidebar divider handle")
+        }
+        func dragSidebar(by deltaX: CGFloat) {
+            let start = handle.convert(NSPoint(x: handle.bounds.midX, y: handle.bounds.midY), to: nil)
+            let end = NSPoint(x: start.x + deltaX, y: start.y)
+            func event(_ type: NSEvent.EventType, at point: NSPoint) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                                   windowNumber: window.windowNumber, context: nil,
+                                   eventNumber: 0, clickCount: 1, pressure: 1)!
+            }
+            handle.mouseDown(with: event(.leftMouseDown, at: start))
+            handle.mouseDragged(with: event(.leftMouseDragged, at: end))
+            handle.mouseUp(with: event(.leftMouseUp, at: end))
+            window.contentView?.layoutSubtreeIfNeeded()
+        }
+        dragSidebar(by: 120)
+        try expect(abs(root.sidebarLaidOutWidthForTesting - 720) <= 1,
+                   "dragging sidebar divider right did not widen sidebar: \(root.sidebarLaidOutWidthForTesting)")
+        dragSidebar(by: -320)
+        try expect(abs(root.sidebarLaidOutWidthForTesting - 400) <= 1,
+                   "dragging sidebar divider left did not narrow sidebar: \(root.sidebarLaidOutWidthForTesting)")
+    }
 
-        var opened = 0
-        workspace.sidebar.onOpenProject = { opened += 1 }
-        buttons[0].performClick(nil)
-        try expect(opened == 1, "O did nothing")
+    private static func testMarkedTextDefersHighlightAndKeepsCaret() throws {
+        let project = try temporaryDirectory("ime-marked-text")
+        defer { try? FileManager.default.removeItem(at: project) }
+        let file = project.appendingPathComponent("sample.c")
+        let source = "// \n" + (2...50).map { "int v\($0) = \($0);" }.joined(separator: "\n") + "\n"
+        try Data(source.utf8).write(to: file)
+        let workspace = WorkspaceWindowController()
+        defer { workspace.window?.close() }
+        guard let window = workspace.window else {
+            throw Failure(description: "the workspace has no window")
+        }
+        workspace.openSelection([project])
+        workspace.editor.open(url: file)
+        window.makeKeyAndOrderFront(nil)
+        window.contentView?.layoutSubtreeIfNeeded()
+        guard let pane = workspace.editor.activePaneForTesting else {
+            throw Failure(description: "missing active editor pane")
+        }
+        let editor = pane.textViewForTesting
+        _ = pane.focusEditorForTesting()
+        editor.setSelectedRange(NSRange(location: 3, length: 0))
+        let passesBefore = HighlightService.shared.passCountForTesting
+        // Entering an editable code view from another cursor (e.g. pointingHand) must switch to I-beam.
+        NSCursor.pointingHand.set()
+        let enterPoint = editor.convert(NSPoint(x: 24, y: 12), to: nil)
+        if let enterEvent = NSEvent.enterExitEvent(
+            with: .mouseEntered, location: enterPoint, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0,
+            userData: nil
+        ) {
+            editor.mouseEntered(with: enterEvent)
+            try expect(NSCursor.current === NSCursor.iBeam,
+                       "entering editable code area did not switch cursor to I-beam")
+        }
+        editor.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0),
+                             replacementRange: NSRange(location: NSNotFound, length: 0))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        try expect(editor.hasMarkedText() && editor.selectedRange() == NSRange(location: 8, length: 0),
+                   "marked text lost selection during composition: \(editor.selectedRange())")
+        try expect(HighlightService.shared.passCountForTesting == passesBefore,
+                   "HighlightService painted text storage while IME composition was active")
+        editor.insertText("你好", replacementRange: NSRange(location: NSNotFound, length: 0))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        try expect(!editor.hasMarkedText() && editor.selectedRange() == NSRange(location: 5, length: 0),
+                   "committing Chinese text moved the caret away from line 1: \(editor.selectedRange())")
+        try expect(HighlightService.shared.passCountForTesting > passesBefore,
+                   "HighlightService did not resume after IME composition committed")
+
+        // Ending composition via unmarkText() without a follow-up insertText must also resume highlighting.
+        let passesBeforeUnmark = HighlightService.shared.passCountForTesting
+        editor.setMarkedText("ceshi", selectedRange: NSRange(location: 5, length: 0),
+                             replacementRange: NSRange(location: NSNotFound, length: 0))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        try expect(HighlightService.shared.passCountForTesting == passesBeforeUnmark,
+                   "HighlightService painted during second IME composition")
+        editor.unmarkText()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        try expect(!editor.hasMarkedText() && editor.selectedRange() == NSRange(location: 10, length: 0),
+                   "unmarkText moved the caret unexpectedly: \(editor.selectedRange())")
+        try expect(HighlightService.shared.passCountForTesting > passesBeforeUnmark,
+                   "HighlightService did not resume after unmarkText()")
+
+        // When unmarked, markedRange() must report NSNotFound rather than EOF so
+        // IMEs (like WeType) passing markedRange() as replacementRange stay on line 1.
+        let unmarked = editor.markedRange()
+        try expect(unmarked.location == NSNotFound && unmarked.length == 0,
+                   "unmarked markedRange() did not return NSNotFound: \(unmarked)")
+        editor.setSelectedRange(NSRange(location: 3, length: 0))
+        editor.setMarkedText("f", selectedRange: NSRange(location: 1, length: 0),
+                             replacementRange: editor.markedRange())
+        try expect(editor.selectedRange() == NSRange(location: 4, length: 0)
+                    && editor.markedRange() == NSRange(location: 3, length: 1),
+                   "setMarkedText using markedRange() jumped away from line 1: sel=\(editor.selectedRange()) marked=\(editor.markedRange())")
+        editor.unmarkText()
+    }
+
+    private static func testTerminalAnsiPaletteContrast() throws {
+        func luminance(_ r: Double, _ g: Double, _ b: Double) -> Double {
+            func lin(_ c: Double) -> Double {
+                c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        }
+        func contrast(_ c1: (Double, Double, Double), _ c2: (Double, Double, Double)) -> Double {
+            let l1 = luminance(c1.0, c1.1, c1.2)
+            let l2 = luminance(c2.0, c2.1, c2.2)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+        }
+        for palette in ThemePalette.all {
+            let colors = ProjectTerminalView.ansiPalette(for: palette)
+            try expect(colors.count == 16, "ANSI palette for \(palette.id) has \(colors.count) entries")
+            let bg = (
+                Double((palette.editorBackground >> 16) & 0xff) / 255.0,
+                Double((palette.editorBackground >> 8) & 0xff) / 255.0,
+                Double(palette.editorBackground & 0xff) / 255.0
+            )
+            let brightBlack = colors[8]
+            let bbRatio = contrast((Double(brightBlack.red) / 65535.0,
+                                    Double(brightBlack.green) / 65535.0,
+                                    Double(brightBlack.blue) / 65535.0), bg)
+            try expect(bbRatio >= 2.9,
+                       "ANSI brightBlack in \(palette.id) has low contrast \(bbRatio) against background")
+            for index in [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15] {
+                let c = colors[index]
+                let ratio = contrast((Double(c.red) / 65535.0, Double(c.green) / 65535.0, Double(c.blue) / 65535.0), bg)
+                try expect(ratio >= 4.4,
+                           "ANSI color \(index) in \(palette.id) has low contrast \(ratio) against background")
+            }
+        }
+        // Verify a live ProjectTerminalView applies theme colors on refreshAppearance().
+        let previousPalette = Theme.palette
+        defer { _ = Theme.apply(previousPalette) }
+        let directory = try temporaryDirectory("terminal-theme-refresh")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = Theme.apply(.githubLight)
+        let terminal = ProjectTerminalView(directory: directory)
+        try expect(sameColor(terminal.nativeBackgroundColor, Theme.editorBackground),
+                   "terminal did not adopt github-light background")
+        let lightPalette = ProjectTerminalView.ansiPalette(for: .githubLight)
+        _ = Theme.apply(.paperLight)
+        terminal.refreshAppearance()
+        try expect(sameColor(terminal.nativeBackgroundColor, Theme.editorBackground),
+                   "terminal did not update background on live theme switch")
+        let paperPalette = ProjectTerminalView.ansiPalette(for: .paperLight)
+        try expect(lightPalette.count == 16 && paperPalette.count == 16,
+                   "live theme switch did not produce 16 ANSI entries")
     }
 
     private static func testStartingErrandsAreOnTheMenuBar() throws {
@@ -7786,13 +8595,11 @@ enum RegressionTests {
         workspace.showRecentProjectsForTesting()
         try expect(!dialog.isShown, "R did not close the dialog it had opened")
 
-        // The title band's letters take the hand, which they set themselves:
-        // they had no cursor of their own and kept the code's I-beam.
-        for button in workspace.sidebar.titleButtonsForTesting where button.isEnabled {
+        // The status bar actions have their own pointing hand cursor.
+        for button in workspace.rootForTesting.statusBar.buttons where button.isEnabled {
             button.updateTrackingAreas()
-            try expect(button.trackingOptionsForTesting?
-                        .isSuperset(of: [.cursorUpdate, .mouseMoved]) == true,
-                       "\(button.letterForTesting) does not follow the pointer for its cursor")
+            try expect(button.trackingAreas.contains { $0.options.contains(.cursorUpdate) },
+                       "\(button.title) does not follow the pointer for its cursor")
             NSCursor.iBeam.set()
             if let update = NSEvent.enterExitEvent(
                 with: .cursorUpdate, location: .zero, modifierFlags: [], timestamp: 0,
@@ -7800,7 +8607,7 @@ enum RegressionTests {
                 button.cursorUpdate(with: update)
             }
             try expect(NSCursor.current == .pointingHand,
-                       "\(button.letterForTesting) does not show the hand")
+                       "\(button.title) does not show the hand")
         }
     }
 
@@ -11912,12 +12719,12 @@ enum RegressionTests {
                    "re-clicking the open project did not collapse it")
         try expect(!host.editor.hasProject && host.editor.openURLs.isEmpty,
                    "the collapsed window still claims a project")
-        // No title-band button carries a count: it would have to answer for
+        // No status bar button carries a count: it would have to answer for
         // one of several projects, and each row answers for its own.
-        try expect(host.sidebar.titleButtonsForTesting.allSatisfy {
-                       !$0.wordForTesting.contains { $0.isNumber } },
-                   "a title-band button carries a count: "
-                     + "\(host.sidebar.titleButtonsForTesting.map(\.wordForTesting))")
+        try expect(host.rootForTesting.statusBar.buttons.allSatisfy {
+                       !$0.title.contains { $0.isNumber } },
+                   "a status bar button carries a count: "
+                     + "\(host.rootForTesting.statusBar.buttons.map(\.title))")
         try expect(panel.rowsForTesting.allSatisfy { !$0.isActiveForTesting },
                    "a project is still marked as showing after collapsing")
         // Under a list of collapsed projects the space is left blank.
@@ -17923,6 +18730,86 @@ enum RegressionTests {
     /// A double-click anywhere along a divider puts the line back where it
     /// started — halves in the panel, half the window beside the code — and
     /// one off it is the pane's.
+    private static func testProjectsPanelDividersStayAligned() throws {
+        let size = NSSize(width: 1160, height: 700)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let sidebar = SidebarViewController()
+        let panel = sidebar.projectsPanel
+        let defaultsName = "puzzle-sidebar-dividers-\(UUID())"
+        panel.dividerDefaults = UserDefaults(suiteName: defaultsName)!
+        defer { panel.dividerDefaults.removePersistentDomain(forName: defaultsName) }
+        let root = RootViewController(sidebar: sidebar, editor: EditorViewController())
+        window.contentViewController = root
+        let host = root.view
+        host.setFrameSize(size)
+        let projects = [
+            (name: "First", branch: "main", user: "Puzzle Test", changes: 0, path: "/tmp/first"),
+            (name: "Second", branch: "main", user: "Puzzle Test", changes: 0, path: "/tmp/second"),
+        ]
+        panel.configure(projects: projects, active: 0)
+        host.layoutSubtreeIfNeeded()
+        let columns = panel.columnsForTesting
+        let git = panel.gitColumnForTesting
+
+        func frame(_ view: NSView) -> NSRect { view.convert(view.bounds, to: host) }
+        func checkAlignment() throws {
+            let tree = frame(panel.fileTree.view)
+            let changes = frame(panel.changes.view)
+            let history = frame(panel.history.view)
+            try expect(changes.minX == history.minX && changes.maxX == history.maxX
+                        && changes.maxY == tree.maxY && history.minY == tree.minY
+                        && changes.minX == tree.maxX + 1 && changes.minY == history.maxY + 1,
+                       "the sidebar regions are misaligned: \(tree), \(changes), \(history)")
+            guard let changesScroll = panel.changes.view.subviews.first(where: { $0 is NSScrollView }),
+                  let historyScroll = panel.history.view.subviews.first(where: { $0 is NSScrollView })
+            else { throw Failure(description: "missing Git list scroll views") }
+            let commitBar = frame(panel.changes.commitBarForTesting)
+            let changesList = frame(changesScroll)
+            try expect(commitBar.maxY == changes.maxY && changesList.maxY == commitBar.minY
+                        && changesList.minY == changes.minY && changesList.width == changes.width
+                        && frame(historyScroll) == history,
+                       "the Git lists are offset inside their regions")
+        }
+
+        func drag(_ splitter: ProjectColumnsView, by dx: CGFloat, _ dy: CGFloat) throws {
+            let band = splitter.bandForTesting
+            let start = splitter.convert(NSPoint(x: band.midX, y: band.midY), to: nil)
+            let end = NSPoint(x: start.x + dx, y: start.y + dy)
+            guard let target = host.hitTest(host.superview?.convert(start, from: nil) ?? start),
+                  target === splitter else {
+                throw Failure(description: "a sidebar divider missed its visible grab band")
+            }
+            func event(_ type: NSEvent.EventType, at point: NSPoint) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                                   windowNumber: window.windowNumber, context: nil,
+                                   eventNumber: 0, clickCount: 1, pressure: 1)!
+            }
+            let down = event(.leftMouseDown, at: start)
+            try expect(target.acceptsFirstMouse(for: down), "the divider ignored the first press")
+            target.mouseDown(with: down)
+            target.mouseDragged(with: event(.leftMouseDragged, at: end))
+            target.mouseUp(with: event(.leftMouseUp, at: end))
+        }
+
+        try checkAlignment()
+        let treeWidth = columns.divider
+        try drag(columns, by: 35, 0)
+        try expect(abs(columns.divider - treeWidth - 35) <= 1, "the file/Git divider did not move")
+        try checkAlignment()
+        let changesHeight = git.divider
+        try drag(git, by: 0, 55)
+        try expect(abs(git.divider - changesHeight + 55) <= 1, "the Changes/history divider did not move")
+        try checkAlignment()
+
+        panel.configure(projects: projects, active: 1)
+        host.setFrameSize(NSSize(width: 1040, height: 540))
+        host.layoutSubtreeIfNeeded()
+        try checkAlignment()
+    }
+
     private static func testDividersResetAndHold() throws {
         defer { pinPointer(at: pointerNowhere) }
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
@@ -21356,15 +22243,11 @@ enum RegressionTests {
                    }?.url == iTerm,
                    "a picked terminal since removed left the click with nothing")
 
-        // T's right-click menu lists what is installed here, the one a click
-        // opens ticked, and its card names that one. Picking another moves
-        // the tick and the name, and nothing else happens.
+        // The context menu still chooses the external terminal for the file tree.
         terminalDefaults.removeObject(forKey: TerminalPreference.defaultsKey)
-        NotificationCenter.default.post(name: TerminalPreference.changed, object: nil)
-        guard let terminalButton = workspace.sidebar.titleButtonsForTesting
-                .first(where: { $0.letterForTesting == "T" }),
-              let terminalMenu = terminalButton.contextMenuForTesting else {
-            throw Failure(description: "T has no right-click menu")
+        let terminalButton = workspace.rootForTesting.statusBar.terminalButton
+        guard let terminalMenu = terminalButton.contextMenu?() else {
+            throw Failure(description: "Terminal has no external application menu")
         }
         let installedHere = TerminalPreference.installed()
         let offered = terminalMenu.items.filter { $0.representedObject is String }
@@ -21377,17 +22260,13 @@ enum RegressionTests {
                     == [currentHere?.name].compactMap { $0 },
                    "T's menu does not tick the one a click opens: "
                      + "\(offered.filter { $0.state == .on }.map(\.title))")
-        try expect(terminalButton.hint == "Open in " + (currentHere?.name ?? "Terminal"),
-                   "T's card does not name the terminal it opens: \(terminalButton.hint)")
         if let other = offered.first(where: { $0.state != .on }),
            let action = other.action {
             NSApp.sendAction(action, to: other.target, from: other)
             try expect(terminalDefaults.string(forKey: TerminalPreference.defaultsKey)
                         == other.representedObject as? String,
                        "picking \(other.title) from T's menu was not kept")
-            try expect(terminalButton.hint == "Open in " + other.title,
-                       "T's card still names the old terminal: \(terminalButton.hint)")
-            let ticked = terminalButton.contextMenuForTesting?.items
+            let ticked = terminalButton.contextMenu?()?.items
                 .filter { $0.state == .on }.map(\.title)
             try expect(ticked == [other.title],
                        "the tick did not move to \(other.title): \(String(describing: ticked))")
@@ -21447,7 +22326,7 @@ enum RegressionTests {
                     + "band edge at \(bandEdge)")
 
         // A narrow panel truncates the strip instead of pushing it off-window.
-        try expect(title.frame.maxX <= workspace.sidebar.view.bounds.width - 8 + 0.5,
+        try expect(title.frame.maxX <= workspace.sidebar.view.bounds.width - 6 + 0.5,
                    "the project strip overflowed the panel")
 
         // The Git panel's own line above the commit box names the author the

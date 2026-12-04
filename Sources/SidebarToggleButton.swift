@@ -96,7 +96,7 @@ final class SidebarToggleButton: NSButton {
         if hovered, showsHint {
             let work = DispatchWorkItem { [weak self] in self?.showHint() }
             hintWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + TitleLetterButton.hintDelay,
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4,
                                           execute: work)
         }
         onHoverChange?(hovered)

@@ -111,6 +111,10 @@ final class PuzzleScroller: NSScroller {
     /// own knob and track, and this view's own layer — where the knob is
     /// painted — was never drawn again: the list scrolled and the knob stayed
     /// where it was. The layer is asked directly.
+    func refreshAppearance() {
+        redrawKnob()
+    }
+
     private func redrawKnob() {
         if let layer { layer.setNeedsDisplay() } else { needsDisplay = true }
     }
@@ -128,6 +132,10 @@ final class PuzzleScroller: NSScroller {
 
     /// Up, and caught by the pointer if it was already resting there: the
     /// pointer did not bring it up, but now it is, it keeps it.
+    func notifyScrolled() {
+        contentScrolled()
+    }
+
     @objc private func contentScrolled() {
         redrawKnob()
         reveal()

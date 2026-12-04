@@ -24,6 +24,7 @@ final class Settings {
     var codeLineHeight: CGFloat = 27
     var tabSize = 4
     var showInlineBlame = true
+    var showCompletion = true
     /// Every other code line on a faint band, so the eye keeps its row on the
     /// way back from the end of a long line.
     var zebraStripes = true
@@ -127,6 +128,9 @@ final class Settings {
           // Width of a tab character, in characters. Range 1–16.  Default: 4
           "tab_size": \(tabSize),
 
+          // Suggest C symbols while typing, using clangd on PATH or the Xcode toolchain.
+          "show_completion": \(showCompletion),
+
           // Show git blame (author, time, subject) after the cursor's line.  Default: true
           "show_inline_blame": \(showInlineBlame),
 
@@ -169,7 +173,7 @@ final class Settings {
 
     /// Accepted by older settings files but no longer backed by UI behavior.
     private static let retiredKeys = [
-        "show_wrap_guides", "wrap_column", "show_indent_guides", "show_completion",
+        "show_wrap_guides", "wrap_column", "show_indent_guides",
         "buffer_line_height", "ui_line_height",
         "active_code_foreground", "active_code_background",
         "active_file_foreground", "active_file_background",
@@ -434,6 +438,7 @@ final class Settings {
             }
         }
         if let v = number("tab_size"), v >= 1, v <= 16 { tabSize = Int(v) }
+        if let v = json["show_completion"] as? Bool { showCompletion = v }
         if let v = json["show_inline_blame"] as? Bool { showInlineBlame = v }
         if let v = json["zebra_stripes"] as? Bool { zebraStripes = v }
         if let v = json["indent_markers"] as? String {

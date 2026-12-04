@@ -494,16 +494,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                          keyEquivalent: "T")
         fileMenuItem.submenu = fileMenu
 
-        // Open, Recent and Terminal sit on the bar itself rather than inside
-        // File. These are the three errands that start a session — pick a
-        // project, go back to one, get a shell in it — and burying them one
-        // level down was what the two icons in the sidebar's title band were
-        // compensating for. Those icons are gone; this is where they went.
-        //
-        // Each is a menu rather than a title that acts on click, because the
-        // menu bar will not have the latter: a top-level item with no submenu
-        // is dropped from the bar entirely, even though the menu still holds
-        // it and still reports it enabled.
+        // Keep the menu actions and shortcuts alongside the workspace status bar.
         let openMenuItem = NSMenuItem()
         mainMenu.addItem(openMenuItem)
         let openMenu = NSMenu(title: "Open")
@@ -634,11 +625,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         windowMenuItem.submenu = windowMenu
         NSApp.windowsMenu = windowMenu
 
-        // Nothing is on the bar but the application menu. Opening a project,
-        // the recents and a terminal are three buttons at the end of the
-        // sidebar's title band instead, where a single click can do the thing
-        // — which is the one arrangement the menu bar refuses, since a
-        // top-level item with no submenu is never drawn.
+        // The application menu is visible. The workspace's status bar offers
+        // the project, recent, window, search, and terminal actions in one click.
         //
         // Hidden, not deleted. A key equivalent is dispatched by walking the
         // main menu, so deleting the Edit menu takes ⌘C, ⌘V, ⌘X, ⌘A and ⌘Z

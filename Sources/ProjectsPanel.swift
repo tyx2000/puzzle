@@ -716,10 +716,13 @@ final class ProjectColumnsView: FlatView, ScrollerCursorRebuilding {
     /// The grab band lies over the two lists, so the press that moves the line
     /// has to be claimed before a scroll view swallows it.
     override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHiddenOrHasHiddenAncestor else { return nil }
         let local = convert(point, from: superview)
         if isOnGrabBand(local) { return self }
         return super.hitTest(point)
     }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     /// Whether a point (in this view's own coordinates) is on the band that
     /// moves the line. Anything else that lands on this view is not the
@@ -755,6 +758,7 @@ final class ProjectColumnsView: FlatView, ScrollerCursorRebuilding {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         PuzzleScroller.rebuildCursors(of: self)
+        if window == nil { endDividerDrag() }
     }
 
     @objc func scrollersMoved() {
@@ -790,7 +794,7 @@ final class ProjectColumnsView: FlatView, ScrollerCursorRebuilding {
     /// would take hold of it.
     private func refreshLight() {
         let shown: Bool
-        if isDraggingDivider {
+        if dividerDragOffset != nil {
             shown = true
         } else if let window, !isHiddenOrHasHiddenAncestor {
             shown = isOnGrabBand(convert(window.pointerLocation, from: nil))
@@ -801,7 +805,7 @@ final class ProjectColumnsView: FlatView, ScrollerCursorRebuilding {
         light.frame = DividerGrip.lightRect(over: line.frame, lineIsVertical: axis == .horizontal)
         light.show(shown)
     }
-    private var isDraggingDivider = false
+    private var dividerDragOffset: CGFloat?
 
     var showsLightForTesting: Bool { light.isShown }
     var lightFadeForTesting: CAAnimation? { light.fadeForTesting }
@@ -851,28 +855,20 @@ final class ProjectColumnsView: FlatView, ScrollerCursorRebuilding {
     }
     private var forwardingScroll = false
 
-    /// Tracked in its own event loop, like the rows' own drag: the panes are
-    /// laid out as it travels, so what is on screen is the size being chosen.
-    /// A double-click on the line puts it back at halves first.
     override func mouseDown(with event: NSEvent) {
-        let tracked = press(at: convert(event.locationInWindow, from: nil),
-                            clicks: event.clickCount) { [weak self] in
-            self?.window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp])
+        if !beginDividerDrag(at: convert(event.locationInWindow, from: nil), clicks: event.clickCount) {
+            super.mouseDown(with: event)
         }
-        if !tracked { super.mouseDown(with: event) }
     }
 
-    /// A press, the `clicks`th in a row, and what follows it. Returns whether
-    /// it took hold of the line.
-    private func press(at start: NSPoint, clicks: Int, nextEvent: () -> NSEvent?) -> Bool {
-        guard clicks == 2, isOnGrabBand(start) else {
-            return trackDivider(from: start, nextEvent: nextEvent)
-        }
-        resetDivider()
-        // The line went back, out from under the pointer: what is left of
-        // this press is only its release.
-        while let next = nextEvent(), next.type != .leftMouseUp {}
-        return true
+    override func mouseDragged(with event: NSEvent) {
+        guard let dividerDragOffset else { return }
+        cursor.set()
+        moveDivider(to: position(of: convert(event.locationInWindow, from: nil)) + dividerDragOffset)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        endDividerDrag()
     }
 
     /// The line back at halves, and the panel told, as after a drag.
@@ -883,27 +879,32 @@ final class ProjectColumnsView: FlatView, ScrollerCursorRebuilding {
         onFractionChanged?(fraction)
     }
 
-    /// The press, from the button going down to its release. Only a press on
-    /// the band moves the line. Returns whether it did.
-    @discardableResult
-    func trackDivider(from start: NSPoint, nextEvent: () -> NSEvent?) -> Bool {
+    private func beginDividerDrag(at start: NSPoint, clicks: Int) -> Bool {
         guard isOnGrabBand(start) else { return false }
-        isDraggingDivider = true
+        if clicks == 2 {
+            resetDivider()
+            return true
+        }
+        guard dividerDragOffset == nil else { return true }
+        dividerDragOffset = divider - position(of: start)
         cursor.push()
         refreshLight()
-        defer {
-            isDraggingDivider = false
-            NSCursor.pop()
-            refreshLight()
-        }
-        var tracking = true
-        while tracking, let next = nextEvent() {
-            switch next.type {
-            case .leftMouseDragged:
-                moveDivider(to: position(of: convert(next.locationInWindow, from: nil)))
-            default:
-                tracking = false
-            }
+        return true
+    }
+
+    private func endDividerDrag() {
+        guard dividerDragOffset != nil else { return }
+        dividerDragOffset = nil
+        NSCursor.pop()
+        refreshLight()
+    }
+
+    @discardableResult
+    func trackDivider(from start: NSPoint, nextEvent: () -> NSEvent?) -> Bool {
+        guard beginDividerDrag(at: start, clicks: 1) else { return false }
+        defer { endDividerDrag() }
+        while let next = nextEvent(), next.type == .leftMouseDragged {
+            mouseDragged(with: next)
         }
         return true
     }
@@ -912,10 +913,7 @@ final class ProjectColumnsView: FlatView, ScrollerCursorRebuilding {
     /// points.
     @discardableResult
     func doubleClickForTesting(at point: NSPoint) -> Bool {
-        var up = [NSEvent.mouseEvent(with: .leftMouseUp, location: convert(point, to: nil),
-                                     modifierFlags: [], timestamp: 0, windowNumber: 0,
-                                     context: nil, eventNumber: 0, clickCount: 2, pressure: 1)!]
-        return press(at: point, clicks: 2) { up.isEmpty ? nil : up.removeFirst() }
+        beginDividerDrag(at: point, clicks: 2)
     }
 
     /// A whole press, scripted in this view's own points.
@@ -981,6 +979,7 @@ final class ProjectColumnsView: FlatView, ScrollerCursorRebuilding {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        autoresizesSubviews = false
         line.fillColor = Theme.divider
         addSubview(line)
         addSubview(light)
@@ -1032,11 +1031,14 @@ final class ProjectColumnsView: FlatView, ScrollerCursorRebuilding {
         line.isHidden = !showsSecond
         line.frame = dividerRect(radius: 0)
         second?.isHidden = !showsSecond
-        first?.frame = firstPaneRect
-        first?.layoutSubtreeIfNeeded()
-        if showsSecond {
-            second?.frame = secondPaneRect
-            second?.layoutSubtreeIfNeeded()
+        // The scroll views inside the panes use constraints. Apply both pane
+        // frames before settling those constraints in the same layout pass.
+        NSAnimationContext.runAnimationGroup { context in
+            context.allowsImplicitAnimation = false
+            first?.frame = firstPaneRect
+            if showsSecond { second?.frame = secondPaneRect }
+            first?.layoutSubtreeIfNeeded()
+            if showsSecond { second?.layoutSubtreeIfNeeded() }
         }
         updateTrackingAreas()
         refreshLight()
@@ -1178,10 +1180,10 @@ final class ProjectsPanelViewController: NSViewController {
         // Both columns live in the container for good: taking a view out of
         // the hierarchy and putting it back leaves an outline view that draws
         // nothing until it is reloaded.
-        fileTree.view.translatesAutoresizingMaskIntoConstraints = true
-        changes.view.translatesAutoresizingMaskIntoConstraints = true
-        history.view.translatesAutoresizingMaskIntoConstraints = true
-        gitColumn.translatesAutoresizingMaskIntoConstraints = true
+        for pane in [fileTree.view, changes.view, history.view, gitColumn] {
+            pane.translatesAutoresizingMaskIntoConstraints = true
+            pane.clipsToBounds = true
+        }
         // The Git column is itself two lists, one over the other.
         gitColumn.axis = .vertical
         gitColumn.minimumPane = ProjectColumnsView.minimumRow

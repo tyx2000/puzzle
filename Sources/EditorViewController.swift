@@ -6,6 +6,8 @@ final class EditorViewController: NSViewController {
     var onDocumentSaved: ((URL) -> Void)?
     var onOpenSettings: (() -> Void)?
     var onActiveDocumentChanged: ((URL?) -> Void)?
+    var onCaretPositionChanged: ((EditorCaretPosition?) -> Void)?
+    var onTerminalVisibilityChanged: ((Bool) -> Void)?
     var onStepPastDiff: ((URL, _ forward: Bool) -> Void)?
     var onDiffChangeChanged: ((URL, _ index: Int, _ count: Int) -> Void)?
     /// Welcome-screen actions, forwarded to the window controller.
@@ -34,6 +36,16 @@ final class EditorViewController: NSViewController {
     private var tabRowHeight = EditorTabBar.defaultRowHeight
     private var tabLeadingInset: CGFloat = 0
     private var fileHistories: [URL: FileHistoryModel] = [:]
+    private static let openingTerminalHeight: CGFloat = 230
+    private static let minimumTerminalHeight: CGFloat = 90
+    private static let maximumTerminalShare: CGFloat = 0.75
+    private let terminalHost = FlatView()
+    private let terminalDivider = SplitDividerHandleView()
+    private var terminalHeight: NSLayoutConstraint!
+    private var preferredTerminalHeight = openingTerminalHeight
+    private var terminalDragStartHeight: CGFloat = 0
+    private var terminalSessions: [URL: ProjectTerminalView] = [:]
+    private(set) var activeTerminal: ProjectTerminalView?
 
     var currentURL: URL? { pane?.currentURL }
     var openURLs: [URL] { pane?.openURLs ?? [] }
@@ -54,6 +66,12 @@ final class EditorViewController: NSViewController {
     override func loadView() {
         let container = FlatView()
         container.fillColor = Theme.editorBackground
+        terminalHost.translatesAutoresizingMaskIntoConstraints = false
+        terminalHost.isHidden = true
+        terminalHost.fillColor = Theme.editorBackground
+        container.addSubview(terminalHost)
+        terminalHeight = terminalHost.heightAnchor.constraint(equalToConstant: 0)
+        terminalHeight.priority = .defaultHigh
 
         let pane = makePane()
         pane.view.translatesAutoresizingMaskIntoConstraints = false
@@ -61,6 +79,22 @@ final class EditorViewController: NSViewController {
 
         emptyHints.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(emptyHints)
+
+        terminalDivider.translatesAutoresizingMaskIntoConstraints = false
+        terminalDivider.isHidden = true
+        terminalDivider.lineIsVertical = false
+        terminalDivider.onDragBegan = { [weak self] in
+            guard let self else { return }
+            self.terminalDragStartHeight = self.terminalHost.bounds.height
+        }
+        terminalDivider.onDrag = { [weak self] travel in
+            guard let self else { return }
+            self.resizeTerminal(to: self.terminalDragStartHeight + travel)
+        }
+        terminalDivider.onReset = { [weak self] in
+            self?.setTerminalHeight(Self.openingTerminalHeight)
+        }
+        container.addSubview(terminalDivider)
 
         settingsButton.image = NSImage(systemSymbolName: "gearshape",
                                        accessibilityDescription: "Settings")?
@@ -82,16 +116,26 @@ final class EditorViewController: NSViewController {
             pane.view.topAnchor.constraint(equalTo: container.topAnchor),
             pane.view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             pane.view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            pane.view.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            pane.view.bottomAnchor.constraint(equalTo: terminalHost.topAnchor),
             emptyHints.topAnchor.constraint(equalTo: container.topAnchor),
             emptyHints.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             emptyHints.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            emptyHints.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            emptyHints.bottomAnchor.constraint(equalTo: terminalHost.topAnchor),
             settingsButton.trailingAnchor.constraint(equalTo: container.trailingAnchor,
                                                      constant: -10),
             settingsButtonTop,
             settingsButton.widthAnchor.constraint(equalToConstant: 22),
             settingsButton.heightAnchor.constraint(equalToConstant: 20),
+            terminalHost.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            terminalHost.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            terminalHost.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            terminalHost.heightAnchor.constraint(lessThanOrEqualTo: container.heightAnchor,
+                                                 multiplier: Self.maximumTerminalShare),
+            terminalHeight,
+            terminalDivider.centerYAnchor.constraint(equalTo: terminalHost.topAnchor),
+            terminalDivider.leadingAnchor.constraint(equalTo: terminalHost.leadingAnchor),
+            terminalDivider.trailingAnchor.constraint(equalTo: terminalHost.trailingAnchor),
+            terminalDivider.heightAnchor.constraint(equalToConstant: SplitDividerHandleView.hitWidth),
         ])
         self.view = container
         updatePlaceholder()
@@ -112,7 +156,72 @@ final class EditorViewController: NSViewController {
     /// Project root, forwarded to the pane so inline blame knows which repo to
     /// ask.
     var repositoryRoot: URL? {
-        didSet { pane?.repositoryRoot = repositoryRoot }
+        didSet {
+            pane?.repositoryRoot = repositoryRoot
+            if oldValue != repositoryRoot { hideTerminal() }
+        }
+    }
+
+    // MARK: - Terminal
+
+    func toggleTerminal() {
+        guard let directory = repositoryRoot else { return }
+        if activeTerminal != nil {
+            hideTerminal(restoreFocus: true)
+            return
+        }
+        _ = view
+        let runningSession = terminalSessions[directory].flatMap { $0.process.running ? $0 : nil }
+        let terminal = runningSession ?? ProjectTerminalView(directory: directory)
+        terminalSessions[directory] = terminal
+        terminal.onExit = { [weak self] exiting in
+            guard self?.terminalSessions[exiting.directory] === exiting else { return }
+            self?.closeTerminal(for: exiting.directory)
+        }
+        terminalHost.addSubview(terminal)
+        NSLayoutConstraint.activate([
+            terminal.topAnchor.constraint(equalTo: terminalHost.topAnchor, constant: 2),
+            terminal.leadingAnchor.constraint(equalTo: terminalHost.leadingAnchor, constant: 8),
+            terminal.trailingAnchor.constraint(equalTo: terminalHost.trailingAnchor),
+            terminal.bottomAnchor.constraint(equalTo: terminalHost.bottomAnchor, constant: -2),
+        ])
+        activeTerminal = terminal
+        terminalHost.isHidden = false
+        terminalDivider.isHidden = false
+        setTerminalHeight(preferredTerminalHeight)
+        if runningSession == nil { terminal.startShell() }
+        view.window?.makeFirstResponder(terminal)
+        onTerminalVisibilityChanged?(true)
+    }
+
+    private func resizeTerminal(to height: CGFloat) {
+        let maximum = view.bounds.height * Self.maximumTerminalShare
+        setTerminalHeight(min(max(Self.minimumTerminalHeight, height.rounded()), maximum))
+    }
+
+    private func setTerminalHeight(_ height: CGFloat) {
+        guard activeTerminal != nil else { return }
+        preferredTerminalHeight = height
+        terminalHeight.constant = height
+        view.layoutSubtreeIfNeeded()
+    }
+
+    private func hideTerminal(restoreFocus: Bool = false) {
+        guard let terminal = activeTerminal else { return }
+        let terminalHadFocus = view.window?.firstResponder === terminal
+        activeTerminal = nil
+        terminal.removeFromSuperview()
+        terminalHost.isHidden = true
+        terminalDivider.isHidden = true
+        terminalHeight.constant = 0
+        if restoreFocus, terminalHadFocus, pane?.currentURL != nil { pane.focusTextArea() }
+        onTerminalVisibilityChanged?(false)
+    }
+
+    func closeTerminal(for directory: URL) {
+        guard let terminal = terminalSessions.removeValue(forKey: directory) else { return }
+        if activeTerminal === terminal { hideTerminal(restoreFocus: true) }
+        if terminal.process.running { terminal.terminate() }
     }
 
     /// Blame is keyed by file and line; a commit or checkout invalidates it.
@@ -144,6 +253,7 @@ final class EditorViewController: NSViewController {
             self.onActiveDocumentChanged?(url)
             self.updatePlaceholder()
         }
+        pane.onCaretPositionChanged = { [weak self] in self?.onCaretPositionChanged?($0) }
         pane.onStepPastDiff = { [weak self] url, forward in
             self?.onStepPastDiff?(url, forward)
         }
@@ -174,6 +284,8 @@ final class EditorViewController: NSViewController {
 
     /// Detach the pane's layout manager — called after confirmClose().
     func detachAllPanes() {
+        hideTerminal()
+        for directory in Array(terminalSessions.keys) { closeTerminal(for: directory) }
         pane?.prepareForClose()
     }
 
@@ -419,6 +531,9 @@ final class EditorViewController: NSViewController {
     func refreshDisplay() {
         pane?.refreshDisplay()
         welcome?.refreshFonts()
+        terminalHost.fillColor = Theme.editorBackground
+        terminalDivider.needsDisplay = true
+        terminalSessions.values.forEach { $0.refreshAppearance() }
     }
 }
 

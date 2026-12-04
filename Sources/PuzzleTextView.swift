@@ -142,6 +142,8 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// like a user-selected line. The pane uses this callback to activate line
     /// UI only for real pointer/keyboard interaction.
     var onExplicitCaretInteraction: (() -> Void)?
+    var onCodeCompletionKey: ((NSEvent) -> Bool)?
+    var onMarkedTextEnded: (() -> Void)?
     /// Return true to consume a Command-click and resolve its file/symbol.
     var onCommandClick: ((Int) -> Bool)?
     /// `nil` means Command was released or the pointer left the text.
@@ -1597,6 +1599,24 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     }
 
     /// An edit puts the band on its line at once.
+    /// AppKit's NSTextView can return `{storage.length, 0}` instead of
+    /// `{NSNotFound, 0}` when there is no marked text. Input methods (such as
+    /// WeType) that pass `markedRange()` back as `replacementRange` then insert
+    /// the next composition at the very end of the document. Conform strictly
+    /// to `NSTextInputClient.markedRange()`.
+    override func markedRange() -> NSRange {
+        let range = super.markedRange()
+        return range.location != NSNotFound && range.length > 0
+            ? range
+            : NSRange(location: NSNotFound, length: 0)
+    }
+
+    override func unmarkText() {
+        let wasMarked = hasMarkedText()
+        super.unmarkText()
+        if wasMarked { onMarkedTextEnded?() }
+    }
+
     override func didChangeText() {
         super.didChangeText()
         endLineFlight()
@@ -2032,7 +2052,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         guard commandHoverTrackingArea == nil else { return }
         let area = NSTrackingArea(
             rect: .zero,
-            options: [.mouseEnteredAndExited, .mouseMoved,
+            options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate,
                       .activeInKeyWindow, .inVisibleRect],
             owner: self, userInfo: nil)
         addTrackingArea(area)
@@ -2100,18 +2120,43 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         caretLinkBar.close()
     }
 
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if isEditable {
+            addCursorRect(visibleRect, cursor: .iBeam)
+        }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        updatePointerCursor()
+    }
+
+    private func updatePointerCursor() {
+        if commandHoverRange != nil || hoveredLink != nil || hoveredColorSwatchIndex != nil {
+            NSCursor.pointingHand.set()
+        } else if isEditable {
+            NSCursor.iBeam.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+
     override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
         updateCommandHover(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updateColorSwatchHover(at: point)
         updateHoverLine(at: point)
+        updatePointerCursor()
     }
     override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
         updateCommandHover(with: event)
         updateLinkHover(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updateColorSwatchHover(at: point)
         updateHoverLine(at: point)
+        updatePointerCursor()
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -2499,6 +2544,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// the caret, and ⌥⌘] unfolds the pane.
     override func keyDown(with event: NSEvent) {
         onExplicitCaretInteraction?()
+        if !hasMarkedText(), onCodeCompletionKey?(event) == true { return }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if event.keyCode == 51, modifiers == [.shift] {
             deleteCurrentLine()
@@ -2604,7 +2650,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         return end
     }
 
-    /// Whether Return deepens the indent after a `{`, `[` or `(`.
+    /// Whether source brackets pair while typing and indent on Return.
     ///
     /// Off for prose — a Markdown paragraph ending in a bracket is not opening
     /// a block — and for files with no language at all.
@@ -2613,6 +2659,41 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// The characters that open a block, and what closes each of them.
     private static let brackets: [(open: Character, close: Character)] =
         [("{", "}"), ("[", "]"), ("(", ")")]
+
+    private struct AutomaticCloser {
+        let storage: ObjectIdentifier
+        let character: Character
+    }
+
+    private static let automaticCloserAttribute = NSAttributedString.Key("PuzzleAutomaticCloser")
+
+    // TextKit moves temporary attributes with the buffer. The marker belongs
+    // to this storage, including when the layout manager moves to another tab.
+    func markAutomaticCloser(_ character: Character, at location: Int) {
+        guard let storage = textStorage, location >= 0, location < storage.length else { return }
+        let marker = AutomaticCloser(storage: ObjectIdentifier(storage), character: character)
+        layoutManager?.addTemporaryAttribute(Self.automaticCloserAttribute, value: marker,
+                                             forCharacterRange: NSRange(location: location, length: 1))
+    }
+
+    /// Clear automatic-closer markers before switching or detaching storage on
+    /// the shared layout manager so edits in another tab cannot shift them.
+    func clearAutomaticClosers() {
+        guard let storage = textStorage, storage.length > 0 else { return }
+        layoutManager?.removeTemporaryAttribute(
+            Self.automaticCloserAttribute,
+            forCharacterRange: NSRange(location: 0, length: storage.length))
+    }
+
+    private func automaticCloser(at location: Int) -> Character? {
+        guard let storage = textStorage, location >= 0, location < storage.length,
+              let marker = layoutManager?.temporaryAttribute(Self.automaticCloserAttribute,
+                  atCharacterIndex: location, effectiveRange: nil) as? AutomaticCloser,
+              marker.storage == ObjectIdentifier(storage),
+              let scalar = UnicodeScalar(storage.mutableString.character(at: location)),
+              marker.character == Character(scalar) else { return nil }
+        return marker.character
+    }
 
     /// One level of indentation, in whatever the line is already written in: a
     /// tab where the indent is tabs, `tab_size` spaces otherwise.
@@ -2652,27 +2733,44 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         return false
     }
 
-    /// Typing a closing bracket on an otherwise empty line pulls that line back
-    /// one level, so a block closes where it opened.
-    ///
-    /// This is the other half of the rule Return applies — VS Code calls the
-    /// pair `increaseIndentPattern` / `decreaseIndentPattern`, and every editor
-    /// that auto-indents does both. One level less, rather than hunting for the
-    /// matching opener: the structure model is rebuilt on a debounce and would
-    /// be a keystroke behind, while the line in front of the caret is not.
-    ///
-    /// The whitespace and the bracket are replaced together, so the dedent is
-    /// part of typing the character and one ⌘Z takes both back.
+    /// Pair a typed opener at the caret. A manually typed closer still
+    /// dedents an otherwise empty line, as it did before pairing.
     override func insertText(_ string: Any, replacementRange: NSRange) {
-        guard usesBracketIndent, selectedRange().length == 0,
+        let selection = selectedRange()
+        guard usesBracketIndent, isEditable, !hasMarkedText(), selection.length == 0,
               let typed = (string as? String) ?? (string as? NSAttributedString)?.string,
               typed.count == 1, let character = typed.first,
-              Self.brackets.contains(where: { $0.close == character }) else {
+              let storage = textStorage else {
             super.insertText(string, replacementRange: replacementRange)
             return
         }
-        let source = self.string as NSString
-        let caret = min(selectedRange().location, source.length)
+        let caret = min(selection.location, storage.length)
+        let targetsCaret = replacementRange.location == NSNotFound || replacementRange == selection
+        if targetsCaret, let pair = Self.brackets.first(where: { $0.open == character }) {
+            let oldLength = storage.length
+            breakUndoCoalescing()
+            super.insertText(typed + String(pair.close), replacementRange: NSRange(location: caret, length: 0))
+            if textStorage === storage, storage.length == oldLength + 2 {
+                let marker = AutomaticCloser(storage: ObjectIdentifier(storage), character: pair.close)
+                let closer = NSRange(location: caret + 1, length: 1)
+                layoutManager?.addTemporaryAttribute(Self.automaticCloserAttribute, value: marker,
+                                                     forCharacterRange: closer)
+                setSelectedRange(NSRange(location: closer.location, length: 0))
+            }
+            breakUndoCoalescing()
+            return
+        }
+        guard Self.brackets.contains(where: { $0.close == character }) else {
+            super.insertText(string, replacementRange: replacementRange)
+            return
+        }
+        if targetsCaret, automaticCloser(at: caret) == character {
+            layoutManager?.removeTemporaryAttribute(Self.automaticCloserAttribute,
+                                                    forCharacterRange: NSRange(location: caret, length: 1))
+            setSelectedRange(NSRange(location: caret + 1, length: 0))
+            return
+        }
+        let source = storage.mutableString
         let line = source.lineRange(for: NSRange(location: caret, length: 0))
         let prefix = source.substring(with: NSRange(location: line.location,
                                                     length: caret - line.location))
@@ -2700,6 +2798,10 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     ///                                |
     ///                            }
     override func insertNewline(_ sender: Any?) {
+        if hasMarkedText() {
+            super.insertNewline(sender)
+            return
+        }
         let caret = min(selectedRange().location, (string as NSString).length)
         let indent = carriedIndent(at: caret)
         guard let opener = openerEndingLine(before: caret) else {
@@ -2958,6 +3060,18 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// the span held. At the start of a heading or a list item, what goes is
     /// the `##` or the `-`: the block becomes a paragraph, as the line shows.
     override func deleteBackward(_ sender: Any?) {
+        let selection = selectedRange()
+        let insertionPoint = selection.location
+        if usesBracketIndent, isEditable, !hasMarkedText(), selection.length == 0,
+           insertionPoint > 0, let closer = automaticCloser(at: insertionPoint),
+           let source = textStorage?.mutableString,
+           let scalar = UnicodeScalar(source.character(at: insertionPoint - 1)),
+           Self.brackets.contains(where: { $0.open == Character(scalar) && $0.close == closer }) {
+            breakUndoCoalescing()
+            super.insertText("", replacementRange: NSRange(location: insertionPoint - 1, length: 2))
+            breakUndoCoalescing()
+            return
+        }
         guard rendersMarkdown, let folding = foldingManager, isEditable,
               selectedRange().length == 0 else {
             super.deleteBackward(sender)

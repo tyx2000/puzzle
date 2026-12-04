@@ -1,8 +1,7 @@
 import AppKit
 
-/// Window content: sidebar | editor split. There is no status bar — the
-/// Search switch lives in the sidebar's title band, and the branch beside the
-/// project's name there opens Git.
+/// The sidebar and editor share a status bar across the bottom of the window.
+/// The branch beside the project name opens Git.
 ///
 /// The sidebar can be put away with the toggle beside the traffic lights (or
 /// ⌘B). Away, the pointer resting on the toggle brings it out over the editor
@@ -11,6 +10,7 @@ final class RootViewController: NSViewController {
     let split = PuzzleSplitViewController()
     let sidebar: SidebarViewController
     let editor: EditorViewController
+    let statusBar = WorkspaceStatusBar()
 
     /// Panel width is preserved across panel switches. The floor is what the
     /// Git panel's rows need before names start truncating.
@@ -150,15 +150,17 @@ final class RootViewController: NSViewController {
         dividerHandle.translatesAutoresizingMaskIntoConstraints = false
         dividerHandle.onDragBegan = { [weak self] in
             guard let self else { return }
-            self.dividerDragStartWidth = self.lastSidebarWidth
+            self.dividerDragStartWidth = self.sidebarHost.view.frame.width
         }
         dividerHandle.onDrag = { [weak self] deltaX in
             guard let self else { return }
             self.resizeSidebar(to: self.dividerDragStartWidth + deltaX)
+            self.view.layoutSubtreeIfNeeded()
         }
         dividerHandle.onReset = { [weak self] in
             guard let self else { return }
             self.resizeSidebar(to: Self.openingSidebarWidth(forWindowWidth: self.view.bounds.width))
+            self.view.layoutSubtreeIfNeeded()
         }
         dividerHandle.dividerThickness = split.splitView.dividerThickness
         root.addSubview(dividerHandle, positioned: .above, relativeTo: splitView)
@@ -169,6 +171,7 @@ final class RootViewController: NSViewController {
         floatView.isHidden = true
         floatView.onHoverChange = { [weak self] inside in self?.floatPointerChanged(inside) }
         root.addSubview(floatView, positioned: .above, relativeTo: dividerHandle)
+        root.addSubview(statusBar, positioned: .above, relativeTo: floatView)
         floatLeading = floatView.leadingAnchor.constraint(equalTo: root.leadingAnchor)
         floatWidth = floatView.widthAnchor.constraint(equalToConstant: lastSidebarWidth)
 
@@ -187,13 +190,16 @@ final class RootViewController: NSViewController {
             splitView.topAnchor.constraint(equalTo: root.topAnchor),
             splitView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             splitView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            splitView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            splitView.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
+            statusBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            statusBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            statusBar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             dividerHandle.centerXAnchor.constraint(equalTo: sidebarHost.view.trailingAnchor),
             dividerHandle.topAnchor.constraint(equalTo: root.topAnchor),
-            dividerHandle.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            dividerHandle.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
             dividerHandle.widthAnchor.constraint(equalToConstant: SplitDividerHandleView.hitWidth),
             floatView.topAnchor.constraint(equalTo: root.topAnchor),
-            floatView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            floatView.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
             floatLeading,
             floatWidth,
             toggleLeading,
@@ -235,6 +241,7 @@ final class RootViewController: NSViewController {
         dividerHandle.needsDisplay = true
         sidebarToggle.refreshAppearance()
         floatView.refreshAppearance()
+        statusBar.refreshAppearance()
     }
 
     /// Until the window is on screen its width is still being decided — the
