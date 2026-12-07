@@ -81,7 +81,9 @@ enum RegressionTests {
             try testActivePairIsOneFlowingLine()
             try testActivePairDrawsInOneStroke()
             try testCaretFindsEnclosingPairs()
-            print("Scope drawing regression tests passed (5)")
+            try testEditingKeepsEnclosingGuide()
+            try testScopeGuideSurvivesEditorTransitions()
+            print("Scope drawing regression tests passed (7)")
             return
         }
         if CommandLine.arguments.contains("--theme-regressions") {
@@ -287,6 +289,8 @@ enum RegressionTests {
         try testActivePairIsOneFlowingLine()
         try testActivePairDrawsInOneStroke()
         try testCaretFindsEnclosingPairs()
+        try testEditingKeepsEnclosingGuide()
+        try testScopeGuideSurvivesEditorTransitions()
         try testDiffPairIgnoresTheMarks()
         try testCommitImagePathsDoNotCollide()
         try testFullScreenStripTakesTheLightsPlace()
@@ -5231,7 +5235,7 @@ enum RegressionTests {
         let match = JSXTagMatch(
             kind: .paired,
             openingTagRange: NSRange(location: 0, length: openingEnd),
-            closingTagRange: closing,
+            closingHeadRange: NSRange(location: closing.location, length: closing.length - 1),
             openingAngleRange: NSRange(location: 0, length: 1),
             openingHeadRange: NSRange(location: 0, length: 6),
             openingTerminatorRange: NSRange(location: openingEnd - 1, length: 1),
@@ -5244,8 +5248,9 @@ enum RegressionTests {
         let title = ns.range(of: "title").location
         try expect(tagTints.count == 3, "the two tags are not tinted row by row: \(tagTints)")
         if tagTints.count == 3 {
-            try expect(abs(tagTints[1].minX - (glyph(title).minX - 2)) < 0.5,
-                       "the tag's second row is tinted from its indentation: \(tagTints[1])")
+            let caretCenter = glyph(title).minX.rounded() + 0.5
+            try expect(abs(tagTints[1].minX + BracketScopeGeometry.lineWidth / 2 - caretCenter) < 0.01,
+                       "the tag's second tinted row does not begin at its caret: \(tagTints[1])")
             try expect(tagTints[2].contains(NSPoint(x: glyph(closing.location).midX,
                                                     y: glyph(closing.location).midY)),
                        "the closing tag is not tinted")
@@ -5279,8 +5284,8 @@ enum RegressionTests {
     /// The active pair's line stands in for its block's indent guide: that
     /// column's guide is not drawn where the line runs, so the two never sit
     /// a hair apart, reading as one line drawn twice. Both ends are tinted the
-    /// whole height of their line and 2pt out from their characters on both
-    /// sides, and the line runs round each tint from within — down the left
+    /// whole height of their line, and the outline runs through the insertion
+    /// caret centers on either side — down the left
     /// edge of a closing bracket's that starts its line, along the bottom of
     /// one after its line's content.
     private static func testActivePairRunsDownTheGuide() throws {
@@ -5327,16 +5332,20 @@ enum RegressionTests {
                 $0.minX == x && $0.midY > drawn.ends[0].maxY && $0.midY < drawn.ends[1].minY
             }
         }
-        // A character's box as laid out, in the text view's coordinates.
-        func glyph(_ location: Int) -> NSRect {
-            text.layoutManager!.boundingRect(forGlyphRange: NSRange(location: location, length: 1),
-                                             in: text.textContainer!)
-                .offsetBy(dx: text.textContainerInset.width, dy: text.textContainerInset.height)
+        func caretCenter(_ location: Int) -> CGFloat {
+            let screen = text.firstRect(forCharacterRange: NSRange(location: location, length: 0),
+                                        actualRange: nil)
+            let insertion = text.convert(window.convertFromScreen(screen), from: nil)
+            // AppKit rounds the insertion coordinate and centers its 1pt
+            // rectangle there before Puzzle widens it.
+            let native = NSRect(x: insertion.minX.rounded() - 0.5, y: insertion.minY,
+                                width: 1, height: insertion.height)
+            return text.caretRect(from: native).midX
         }
-        // Framed as far out on the right as on the left, and that about 2pt.
-        func framed(_ end: NSRect, _ location: Int) -> Bool {
-            let left = glyph(location).minX - end.minX, right = end.maxX - glyph(location).maxX
-            return abs(left - right) < 0.05 && left >= 1.5 && left <= 2.5
+        func framed(_ outline: NSRect?, from start: Int, to end: Int) -> Bool {
+            guard let outline else { return false }
+            return abs(outline.minX - caretCenter(start)) < 0.01
+                && abs(outline.maxX - caretCenter(end)) < 0.01
         }
 
         let blockSource = "if (path) {\n  try {\n    fp = open(path)\n    if (fp) {\n      read(fp)\n    }\n  } catch (error) {\n  }\n}\n"
@@ -5355,8 +5364,9 @@ enum RegressionTests {
                     + "\(outer) \(block.line.guideX) \(inner)")
         let opening = blockText.range(of: "try {").location + 4
         let closing = blockText.range(of: "\n  }").location + 3
-        try expect(framed(block.ends[0], opening) && framed(block.ends[1], closing),
-                   "the brackets are not framed 2pt out on both sides: \(block.ends)")
+        try expect(framed(block.line.openingRing, from: opening, to: opening + 1)
+                    && framed(block.line.closingRing, from: closing, to: closing + 1),
+                   "the bracket outlines do not meet the caret centers: \(block.ends)")
         try expect(block.ends[1].minX == block.line.guideX - inside,
                    "the line is not the left side of a closing bracket that starts its line: "
                     + "\(block.line.guideX) \(block.ends[1])")
@@ -5389,6 +5399,15 @@ enum RegressionTests {
                    "the ternary's aligned braces do not share a vertical guide")
         try expect(guided(ternary, columns: 4) && !guided(ternary, columns: 6),
                    "the matched pair replaced the wrong indent guide: \(ternary.guides)")
+
+        text.string = "  call(value)\n"
+        let oneLine = text.string as NSString
+        let left = oneLine.range(of: "(").location
+        let right = NSMaxRange(oneLine.range(of: ")"))
+        text.setSelectedRange(NSRange(location: left + 1, length: 0))
+        text.refreshBracketMatches()
+        try expect(framed(text.bracketScopeGeometry()?.box, from: left, to: right),
+                   "the same-row box does not align with its outer caret positions")
     }
 
     /// Over several rows the active pair's line is one line: round the
@@ -5515,7 +5534,7 @@ enum RegressionTests {
                 kind: .paired,
                 openingTagRange: NSRange(location: opening.location,
                                          length: openingEnd - opening.location),
-                closingTagRange: closing,
+                closingHeadRange: NSRange(location: closing.location, length: closing.length - 1),
                 openingAngleRange: NSRange(location: opening.location, length: 1),
                 openingHeadRange: opening,
                 openingTerminatorRange: NSRange(location: openingEnd - 1, length: 1),
@@ -5607,6 +5626,163 @@ enum RegressionTests {
                    "the plain-text scan did not select the inner square brackets")
     }
 
+    private static func testEditingKeepsEnclosingGuide() throws {
+        let root = try temporaryDirectory("scope-while-typing")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("state.c")
+        let source = "typedef enum {\n  PARSE_WAIT_HEAD = 0,\n} ParseState;\n"
+        try Data(source.utf8).write(to: file)
+        let workspace = WorkspaceWindowController()
+        defer { workspace.window?.close() }
+        workspace.openProject(root)
+        workspace.editor.open(url: file)
+        guard let pane = workspace.editor.activePaneForTesting, let window = workspace.window else {
+            throw Failure(description: "the typing fixture has no editor")
+        }
+        window.orderFrontRegardless()
+        _ = pane.focusEditorForTesting()
+        let text = pane.textViewForTesting
+        text.scopeLineReduceMotionForTesting = false
+        pane.setCaretForTesting(NSMaxRange((source as NSString).range(of: "= 0")))
+        guard let animation = text.scopeLineDrawingAnimationForTesting,
+              let originalClose = text.bracketMatchRanges.last else {
+            throw Failure(description: "the enum scope did not start drawing")
+        }
+        let document = DocumentStore.shared.document(for: file)
+        func type(_ input: String, replacing range: NSRange = NSRange(location: NSNotFound, length: 0)) {
+            text.insertText(input, replacementRange: range)
+        }
+        func waitForParse() throws {
+            let deadline = Date().addingTimeInterval(2)
+            while !document.syntaxTreeIsCurrent && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            try expect(document.syntaxTreeIsCurrent, "the edited enum was not reparsed")
+        }
+
+        type("1")
+        try expect(text.scopeLineForTesting.visible
+                    && text.bracketMatchRanges.last?.location == originalClose.location + 1,
+                   "typing hid the guide or left the closing brace at its previous offset")
+        try expect(text.scopeLineDrawingAnimationForTesting?.beginTime == animation.beginTime,
+                   "typing restarted the in-progress guide")
+        try waitForParse()
+        try expect(text.scopeLineDrawingAnimationForTesting?.beginTime == animation.beginTime,
+                   "reparsing restarted the in-progress guide")
+        RunLoop.main.run(until: Date().addingTimeInterval(animation.duration + 0.05))
+
+        for input in ["2", "3"] {
+            type(input)
+            try expect(text.scopeLineForTesting.visible && text.scopeLineDrawingAnimationForTesting == nil,
+                       "typing in the enum hid or replayed the completed guide")
+            try waitForParse()
+            try expect(text.scopeLineForTesting.visible && text.scopeLineDrawingAnimationForTesting == nil,
+                       "reparsing the enum replayed the completed guide")
+        }
+        let digit = (text.string as NSString).range(of: "3")
+        type("4", replacing: digit)
+        try expect(text.scopeLineForTesting.visible && text.scopeLineDrawingAnimationForTesting == nil,
+                   "a same-length edit lost or replayed the guide")
+        try waitForParse()
+        guard let closing = text.bracketMatchRanges.last else {
+            throw Failure(description: "the enum lost its pair after a same-length replacement")
+        }
+        type("", replacing: closing)
+        try expect(!text.scopeLineForTesting.visible, "deleting the closing brace kept a stale guide")
+        try waitForParse()
+        try expect(!text.scopeLineForTesting.visible, "an unclosed enum received a fictitious guide")
+    }
+
+    private static func testScopeGuideSurvivesEditorTransitions() throws {
+        let root = try temporaryDirectory("scope-editor-transitions")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = WorkspaceWindowController()
+        defer { workspace.window?.close() }
+        workspace.openProject(root)
+        workspace.window?.orderFrontRegardless()
+
+        func open(_ name: String, _ source: String) throws -> Document {
+            let url = root.appendingPathComponent(name)
+            try Data(source.utf8).write(to: url)
+            workspace.editor.open(url: url)
+            return DocumentStore.shared.document(for: url)
+        }
+        func waitForParse(_ document: Document) throws {
+            let deadline = Date().addingTimeInterval(2)
+            while !document.syntaxTreeIsCurrent && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            try expect(document.syntaxTreeIsCurrent, "the edited document was not reparsed")
+        }
+
+        let other = try open("other.c", "int unrelated = 0;\n")
+        let source = "typedef enum /* HOLD */ {\n  ITEM = 0,\n} State;\n"
+        let doc = try open("batch.c", source)
+        guard let pane = workspace.editor.activePaneForTesting else {
+            throw Failure(description: "the scope fixture has no editor")
+        }
+        _ = pane.focusEditorForTesting()
+        let view = pane.textViewForTesting
+        view.scopeLineReduceMotionForTesting = false
+        func focus(after marker: String) {
+            let range = (view.string as NSString).range(of: marker)
+            pane.setCaretForTesting(NSMaxRange(range))
+        }
+        func clock() throws -> CFTimeInterval {
+            guard let animation = view.scopeLineDrawingAnimationForTesting else {
+                throw Failure(description: "the scope was not animating in the test window")
+            }
+            return animation.beginTime
+        }
+        func expectContinued(_ start: CFTimeInterval, _ operation: String) throws {
+            try expect(view.scopeLineForTesting.visible
+                        && view.scopeLineDrawingAnimationForTesting?.beginTime == start,
+                       "\(operation) hid or replayed the guide")
+        }
+        func type(_ text: String) {
+            view.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+
+        // The combined range covers the opening brace, while neither of the
+        // individual replacements touches an endpoint.
+        focus(after: "ITEM = 0")
+        let batchClock = try clock()
+        let originalBrackets = view.bracketMatchRanges.map(\.location)
+        try expect(originalBrackets.count == 2, "the enum has no bracket pair")
+        doc.replace([
+            Document.Edit(range: (source as NSString).range(of: "HOLD"), text: "BEFORE"),
+            Document.Edit(range: (source as NSString).range(of: "ITEM"), text: "VALUE"),
+        ])
+        try expect(view.bracketMatchRanges.map(\.location)
+                    == [originalBrackets[0] + 2, originalBrackets[1] + 3],
+                   "the bracket endpoints did not follow the individual edits")
+        try expectContinued(batchClock, "the batch replacement")
+        try waitForParse(doc)
+        try expectContinued(batchClock, "reparsing after the batch replacement")
+
+        focus(after: "VALUE = 0")
+        type("1")
+        try expect(!doc.syntaxTreeIsCurrent, "the tab fixture did not leave before parsing")
+        pane.open(url: other.url)
+        try waitForParse(doc)
+        pane.open(url: doc.url)
+        try expect(view.bracketMatchRanges.count == 2 && view.scopeLineForTesting.visible,
+                   "switching back to a parsed tab left the scope on hold")
+
+        for ext in ["tsx", "html", "xml"] {
+            let tagDoc = try open("scope.\(ext)", "<Panel>\n  hello\n</Panel>\n\n")
+            pane.setCaretForTesting((view.string as NSString).length)
+            focus(after: "</Panel")
+            let tagClock = try clock()
+            type(" ")
+            try expect(view.activeJSXTagMatch?.closingTagRange?.length == "</Panel >".utf16.count,
+                       ".\(ext) did not extend the closing tag")
+            try expectContinued(tagClock, "typing closing-tag whitespace in .\(ext)")
+            try waitForParse(tagDoc)
+            try expectContinued(tagClock, "reparsing closing-tag whitespace in .\(ext)")
+        }
+    }
+
     /// A newly active pair is traced once. Moving within it, repainting and
     /// scrolling keep that stroke's clock; a new pair replaces the old stroke.
     private static func testActivePairDrawsInOneStroke() throws {
@@ -5640,7 +5816,7 @@ enum RegressionTests {
             kind: .paired,
             openingTagRange: NSRange(location: opening.location,
                                      length: openingEnd - opening.location),
-            closingTagRange: closing,
+            closingHeadRange: NSRange(location: closing.location, length: closing.length - 1),
             openingAngleRange: NSRange(location: opening.location, length: 1),
             openingHeadRange: opening,
             openingTerminatorRange: NSRange(location: openingEnd - 1, length: 1),
@@ -5785,14 +5961,13 @@ enum RegressionTests {
         guard let line = text.bracketScopeGeometry(), let closing = line.closingRing else {
             throw Failure(description: "the diff's pair has no contour: \(text.bracketMatchRanges)")
         }
-        // Just before the code, as in any file — not round the marks, and not
-        // a column short of the code, where the marks' extra width left it.
+        // The laid-out insertion position includes the width of the diff mark.
         let layout = text.layoutManager!
         let brace = ns.range(of: "+  }").location + 3
         let glyph = layout.boundingRect(forGlyphRange: NSRange(location: brace, length: 1),
                                         in: text.textContainer!).minX + text.textContainerInset.width
-        try expect(glyph - line.guideX > 0.5 && glyph - line.guideX < 3,
-                   "the pair's line is not just before the code: \(line.guideX) against the brace at \(glyph)")
+        try expect(abs(glyph.rounded() + 0.5 - line.guideX) < 0.01,
+                   "the pair's line is not at the caret for the brace: \(line.guideX) against \(glyph)")
         try expect(abs(closing.minX - line.guideX) < 0.01,
                    "the closing bracket's frame does not start at the line: \(closing) \(line.guideX)")
     }

@@ -266,6 +266,12 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.tagMatchesAreCurrent = { [weak self] in
             self?.currentDocument?.syntaxTreeIsCurrent == true
         }
+        textView.scopeReplacementEdits = { [weak self] storage in
+            guard let url = self?.currentURL,
+                  let doc = DocumentStore.shared.cachedDocument(for: url),
+                  doc.storage === storage else { return nil }
+            return doc.replacementsInProgress
+        }
         NotificationCenter.default.addObserver(
             self, selector: #selector(documentSyntaxTreeChanged(_:)),
             name: Document.syntaxTreeDidChange, object: nil)
@@ -1277,9 +1283,15 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         let doc = DocumentStore.shared.document(for: url)
         if layoutManager.textStorage !== doc.storage {
             textView.clearAutomaticClosers()
-            layoutManager.textStorage?.removeLayoutManager(layoutManager)
-            doc.storage.addLayoutManager(layoutManager)
+            moveLayoutManager(to: doc.storage)
         }
+    }
+
+    private func moveLayoutManager(to storage: NSTextStorage) {
+        guard layoutManager.textStorage !== storage else { return }
+        layoutManager.textStorage?.removeLayoutManager(layoutManager)
+        storage.addLayoutManager(layoutManager)
+        textView.scopeStorageDidChange()
     }
 
     /// Source and diffs keep their hard line breaks. Only rendered Markdown
@@ -1368,8 +1380,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             // The typing run belongs to the outgoing file's undo history; the
             // next keystroke starts a new one in this file's.
             textView.breakUndoCoalescing()
-            layoutManager.textStorage?.removeLayoutManager(layoutManager)
-            doc.storage.addLayoutManager(layoutManager)
+            moveLayoutManager(to: doc.storage)
         }
 
         configureLineWrapping(for: doc)
@@ -1543,8 +1554,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             detachSettingsColorPicker()
             textView.clearAutomaticClosers()
             textView.showsSettingsColorSwatches = false
-            layoutManager.textStorage?.removeLayoutManager(layoutManager)
-            blankStorage.addLayoutManager(layoutManager)
+            moveLayoutManager(to: blankStorage)
             restoreFindState(for: nil)
             // No document: don't paint a current-line band in the empty area.
             textView.showsCurrentLineBand = false
@@ -1964,8 +1974,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         detachSettingsColorPicker()
         textView.clearAutomaticClosers()
         textView.showsSettingsColorSwatches = false
-        layoutManager.textStorage?.removeLayoutManager(layoutManager)
-        blankStorage.addLayoutManager(layoutManager)
+        moveLayoutManager(to: blankStorage)
     }
 
     deinit {
@@ -2319,7 +2328,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     @objc private func documentSyntaxTreeChanged(_ notification: Notification) {
         guard let document = notification.object as? Document,
               document.url == currentURL else { return }
-        textView.refreshBracketMatches()
+        textView.scopeSyntaxDidChange()
     }
 
     /// The tab on screen was a placeholder until now. Everything read from

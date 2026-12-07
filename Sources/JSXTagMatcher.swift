@@ -10,15 +10,31 @@ struct JSXTagMatch: Equatable {
 
     let kind: Kind
     let openingTagRange: NSRange
-    let closingTagRange: NSRange?
+    let closingHeadRange: NSRange?
     let openingAngleRange: NSRange
     /// `<Button`, `<UI.Button`, or the complete `<>` fragment opener.
     let openingHeadRange: NSRange
     let openingTerminatorRange: NSRange
     let closingTerminatorRange: NSRange
 
+    var closingTagRange: NSRange? {
+        closingHeadRange.map {
+            NSRange(location: $0.location, length: NSMaxRange(closingTerminatorRange) - $0.location)
+        }
+    }
     var extent: Range<Int> { openingTagRange.location..<NSMaxRange(closingTerminatorRange) }
 
+    func movingRanges(_ move: (NSRange) -> NSRange?) -> JSXTagMatch? {
+        guard let angle = move(openingAngleRange), let head = move(openingHeadRange),
+              let openEnd = move(openingTerminatorRange), let closeEnd = move(closingTerminatorRange)
+        else { return nil }
+        let close = closingHeadRange.flatMap(move)
+        guard closingHeadRange == nil || close != nil else { return nil }
+        let opening = NSRange(location: angle.location, length: NSMaxRange(openEnd) - angle.location)
+        return JSXTagMatch(kind: kind, openingTagRange: opening, closingHeadRange: close,
+                           openingAngleRange: angle, openingHeadRange: head,
+                           openingTerminatorRange: openEnd, closingTerminatorRange: closeEnd)
+    }
 }
 
 /// Extracts paired and self-closing tags from the syntax tree that was
@@ -87,11 +103,11 @@ enum JSXTagMatcher {
         guard !ts_node_has_error(opening), !ts_node_has_error(closing),
               namesMatch(openingName, closingName, ignoringCase: ignoringCase, bytes: bytes),
               let openingTag = range(of: opening, mapper: mapper),
-              let closingTag = range(of: closing, mapper: mapper),
               let openingStart = delimiterRange(atByte: Int(ts_node_start_byte(opening)),
                                                 expected: 0x3C,
                                                 bytes: bytes, mapper: mapper),
-              let openingHead = openingHeadRange(of: opening, name: openingName, mapper: mapper),
+              let openingHead = headRange(of: opening, name: openingName, mapper: mapper),
+              let closingHead = headRange(of: closing, name: closingName, mapper: mapper),
               let openingEnd = endingDelimiterRange(of: opening, bytes: bytes,
                                                      mapper: mapper),
               let closingEnd = endingDelimiterRange(of: closing, bytes: bytes,
@@ -99,7 +115,7 @@ enum JSXTagMatcher {
 
         return JSXTagMatch(kind: .paired,
                            openingTagRange: openingTag,
-                           closingTagRange: closingTag,
+                           closingHeadRange: closingHead,
                            openingAngleRange: openingStart,
                            openingHeadRange: openingHead,
                            openingTerminatorRange: openingEnd,
@@ -122,7 +138,7 @@ enum JSXTagMatcher {
 
         return JSXTagMatch(kind: .selfClosing,
                            openingTagRange: whole,
-                           closingTagRange: nil,
+                           closingHeadRange: nil,
                            openingAngleRange: opening,
                            openingHeadRange: opening,
                            openingTerminatorRange: closing,
@@ -169,15 +185,15 @@ enum JSXTagMatcher {
               toByte: Int(ts_node_end_byte(node)), mapper: mapper)
     }
 
-    private static func openingHeadRange(of opening: TSNode, name: TSNode?,
-                                         mapper: ByteMapper) -> NSRange? {
-        let start = Int(ts_node_start_byte(opening))
+    private static func headRange(of tag: TSNode, name: TSNode?,
+                                  mapper: ByteMapper) -> NSRange? {
+        let start = Int(ts_node_start_byte(tag))
         if let name {
             return range(fromByte: start, toByte: Int(ts_node_end_byte(name)),
                          mapper: mapper)
         }
-        // A fragment has no name, so its complete `<>` token is the head.
-        return range(of: opening, mapper: mapper)
+        // A fragment has no name, so its complete delimiter is the head.
+        return range(of: tag, mapper: mapper)
     }
 
     private static func range(fromByte start: Int, toByte end: Int,

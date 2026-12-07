@@ -608,6 +608,9 @@ final class Document {
         let text: String
     }
 
+    /// Exact edits available while TextKit processes the batched change.
+    private(set) var replacementsInProgress: [Edit]?
+
     /// Posted on either side of `replace(_:)`. A pane showing the buffer breaks
     /// its typing's undo run before, and catches up with the new text after.
     static let willReplaceText = Notification.Name("PuzzleDocumentWillReplaceText")
@@ -625,6 +628,7 @@ final class Document {
         NotificationCenter.default.post(name: Self.willReplaceText, object: self)
         var undo: [Edit] = []
         var shift = 0
+        replacementsInProgress = edits
         storage.beginEditing()
         for edit in edits {
             let range = NSRange(location: edit.range.location + shift, length: edit.range.length)
@@ -638,6 +642,7 @@ final class Document {
             shift += written.length - range.length
         }
         storage.endEditing()
+        replacementsInProgress = nil
         markLocalEdit()
         undoManager.registerUndo(withTarget: self) { document in
             document.replace(undo, actionName: actionName)

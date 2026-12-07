@@ -24,9 +24,6 @@ struct BracketScopeGeometry: Equatable {
     /// The line is laid half of this inside the ends' tints, so it borders
     /// them from within.
     static let lineWidth: CGFloat = 1.5
-    /// How far an end's frame stands out from its characters, give or take
-    /// the half point that keeps the guides it lines up with crisp.
-    static let endMargin: CGFloat = 2
     /// How far the line's corners round off, measured to its middle.
     static let cornerRadius: CGFloat = 4
     /// The ends' tints round their corners out to the line's outer edge, so
@@ -204,9 +201,11 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     var bracketPairFinder: ((Int) -> [NSRange]?)?
     var enclosingBracketFinder: ((Int) -> BracketPair?)?
     var tagMatchesAreCurrent: (() -> Bool)?
+    var scopeReplacementEdits: ((NSTextStorage) -> [Document.Edit]?)?
     private var jsxTagMatches: [JSXTagMatch] = []
     private var tagIndex = EnclosingRangeIndex<JSXTagMatch>([])
     private(set) var activeJSXTagMatch: JSXTagMatch?
+    private var scopeAwaitingParse: ObjectIdentifier?
 
     func updateJSXTagMatches(_ matches: [JSXTagMatch]) {
         guard matches != jsxTagMatches else { return }
@@ -220,20 +219,30 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         let refreshedTag: JSXTagMatch?
         if selectedRanges.count == 1, selectedRange().length == 0 {
             let caret = selectedRange().location
-            let adjacent = bracketPairFinder?(caret)
-                ?? BracketMatcher.ranges(in: string as NSString, caret: caret)
-            if !adjacent.isEmpty {
-                refreshed = adjacent
+            if let pending = scopeAwaitingParse, pending == textStorage.map(ObjectIdentifier.init) {
+                // The parser is debounced. Keep the surviving endpoints only
+                // while the caret is still in the scope they describe.
+                let start = bracketMatchRanges.first?.location ?? activeJSXTagMatch?.extent.lowerBound
+                let end = bracketMatchRanges.last.map(NSMaxRange) ?? activeJSXTagMatch?.extent.upperBound
+                if let start, let end, (start...end).contains(caret) { return }
+                refreshed = []
                 refreshedTag = nil
             } else {
-                let bracket = enclosingBracketFinder?(caret)
-                let tag = jsxTagMatch(at: caret)
-                if let bracket, tag.map({ bracket.extent.count <= $0.extent.count }) ?? true {
-                    refreshed = bracket.ranges
+                let adjacent = bracketPairFinder?(caret)
+                    ?? BracketMatcher.ranges(in: string as NSString, caret: caret)
+                if !adjacent.isEmpty {
+                    refreshed = adjacent
                     refreshedTag = nil
                 } else {
-                    refreshed = []
-                    refreshedTag = tag
+                    let bracket = enclosingBracketFinder?(caret)
+                    let tag = jsxTagMatch(at: caret)
+                    if let bracket, tag.map({ bracket.extent.count <= $0.extent.count }) ?? true {
+                        refreshed = bracket.ranges
+                        refreshedTag = nil
+                    } else {
+                        refreshed = []
+                        refreshedTag = tag
+                    }
                 }
             }
         } else {
@@ -247,6 +256,53 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         activeJSXTagMatch = refreshedTag
         needsDisplay = true
         syncScopeLine()
+    }
+
+    func scopeSyntaxDidChange() {
+        scopeAwaitingParse = nil
+        refreshBracketMatches()
+    }
+
+    func scopeStorageDidChange() {
+        scopeAwaitingParse = nil
+        bracketMatchRanges = []
+        activeJSXTagMatch = nil
+        needsDisplay = true
+        syncScopeLine()
+    }
+
+    /// Keep the displayed pair in the new coordinates before TextKit
+    /// relayouts. Replacing an endpoint invalidates that pair.
+    func scopeTextReplaced(in storage: NSTextStorage, range old: NSRange, delta: Int) {
+        let id = ObjectIdentifier(storage)
+        guard scopeLineStorage == id, let identity = scopeLineIdentity else { return }
+        let exactEdits = scopeReplacementEdits?(storage)
+        func moved(_ range: NSRange) -> NSRange? {
+            guard let exactEdits else {
+                return FoldingLayoutManager.moved(range, replacing: old, delta: delta)
+            }
+            var shift = 0
+            for edit in exactEdits {
+                if edit.range.location >= NSMaxRange(range) { break }
+                if NSMaxRange(edit.range) > range.location { return nil }
+                shift += edit.text.utf16.count - edit.range.length
+            }
+            return NSRange(location: range.location + shift, length: range.length)
+        }
+
+        let brackets = identity.brackets.compactMap(moved)
+        let tag = identity.tag.flatMap { $0.movingRanges(moved) }
+        bracketMatchRanges = brackets.count == 2 ? brackets : []
+        activeJSXTagMatch = tag
+        if bracketMatchRanges.isEmpty && tag == nil {
+            scopeLineIdentity = nil
+        } else {
+            scopeLineIdentity = ScopeLineIdentity(storage: id, brackets: bracketMatchRanges, tag: tag)
+            scopeLineTextLength = storage.length
+        }
+        scopeAwaitingParse = id
+        needsDisplay = true
+        scheduleScopeLineSync()
     }
 
     private func jsxTagMatch(at caret: Int) -> JSXTagMatch? {
@@ -792,7 +848,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
                                               actualCharacterRange: nil)
         guard glyphs.length > 0 else { return nil }
         return layoutManager.boundingRect(forGlyphRange: glyphs, in: container).minX
-            + textContainerInset.width
+            + textContainerOrigin.x
     }
 
     /// Whether the line starting at `location` is a line of a hunk in a diff
@@ -836,7 +892,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         } else {
             return nil
         }
-        var tints = ends.flatMap { $0 }
+        let tints = ends.flatMap { $0 }
         guard let first = tints.first, let last = tints.last else { return nil }
         let halfStroke = BracketScopeGeometry.lineWidth / 2
         let guideX: CGFloat
@@ -855,14 +911,12 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
                     .map(Self.guideX(beforeCharacterAt:)) ?? indentGuideX(columns: columns)
                 : indentGuideX(columns: columns)
         }
-        let lineX = guideX + 0.5
-        let frameLeft = lineX - halfStroke
-        // A frame in that column starts there to the hair, whatever the sums
-        // of character widths left over.
-        for (index, tint) in tints.enumerated() where abs(tint.minX - frameLeft) < 1 {
-            tints[index] = NSRect(x: frameLeft, y: tint.minY,
-                                  width: tint.maxX - frameLeft, height: tint.height)
-        }
+        let columnCenter = guideX + 0.5
+        let leftmostEdge = min(first.minX, last.minX) + halfStroke
+        // Snap the connector to an endpoint in its column. The endpoints
+        // themselves stay on the caret centers supplied by TextKit.
+        let lineX = abs(columnCenter - leftmostEdge) <= 1
+            ? leftmostEdge : min(columnCenter, leftmostEdge)
         let geometry = BracketScopeGeometry.make(opening: tints[0], closing: tints[tints.count - 1],
                                                  guideX: lineX, visibleRect: visibleRect)
         return (geometry, tints, geometry.box == nil ? guideX : nil)
@@ -1927,13 +1981,21 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
             .fill(using: .sourceOver)
     }
 
+    private static let caretWidth: CGFloat = 2
+
+    /// AppKit centers its 1pt insertion rect on the rounded layout position.
+    /// The editor widens that rect at the same origin.
+    private static func caretCenterX(at layoutX: CGFloat) -> CGFloat {
+        layoutX.rounded() + (caretWidth - 1) / 2
+    }
+
     /// The caret uses the complete configured code row, matching the active
     /// line background exactly — or, in rendered Markdown, the height of the
     /// line it is on: a heading's, or a line of prose, not the code row.
     func caretRect(from rect: NSRect) -> NSRect {
         var r = rect
         r.size.height = Theme.lineMetrics().target
-        r.size.width = 2
+        r.size.width = Self.caretWidth
         guard let foldingManager, let container = textContainer else { return r }
         let origin = textContainerOrigin
         let point = NSPoint(x: max(0, rect.minX - origin.x), y: rect.midY - origin.y)
@@ -3441,20 +3503,15 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
 
     /// Where the 1pt indent guide for that much indentation stands.
     ///
-    /// Guides, the active pair's line and the frames round its ends keep to
-    /// one grid: a column's guide runs where a frame round a character in
-    /// that column starts, 2pt to the left of it — as near as a guide on a
-    /// whole point comes, so it stays crisp. The line runs down that frame's
-    /// edge, so it is its column's guide exactly, an indent step from either
-    /// neighbour. Drawn at the characters, as the guides used to be, the line
-    /// sat 2pt nearer the guide on its left than the one on its right.
+    /// Ordinary guides and scope outlines use the caret center for their
+    /// indentation column. A scope replaces the guide in that column.
     func indentGuideX(columns: Int) -> CGFloat {
         Self.guideX(beforeCharacterAt: indentColumnX(columns: columns))
     }
 
-    /// The left edge of the 1pt guide before a character starting at `x`.
+    /// The left edge of the 1pt guide centered on the caret before `x`.
     static func guideX(beforeCharacterAt x: CGFloat) -> CGFloat {
-        (x - BracketScopeGeometry.endMargin + 0.25).rounded()
+        caretCenterX(at: x) - 0.5
     }
 
     /// Where a character that much indentation in starts.
@@ -3557,7 +3614,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     private func scopeEndRows(_ range: NSRange) -> [NSRect] {
         guard let layoutManager, let container = textContainer else { return [] }
         let text = string as NSString
-        let inset = textContainerInset
+        let origin = textContainerOrigin
         var rects: [NSRect] = []
         if range.length > 0, NSMaxRange(range) <= text.length,
            foldingManager?.isCharacterHidden(at: range.location) != true {
@@ -3580,14 +3637,11 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
                     forGlyphRange: layoutManager.glyphRange(forCharacterRange: part,
                                                             actualCharacterRange: nil),
                     in: container)
-                // Framed from the guide grid's line before the characters,
-                // and as far out again past their end.
-                let characters = raw.offsetBy(dx: inset.width, dy: 0)
-                let left = Self.guideX(beforeCharacterAt: characters.minX) + 0.5
-                    - BracketScopeGeometry.lineWidth / 2
-                let margin = characters.minX - left
-                rects.append(NSRect(x: left, y: fragment.minY + inset.height,
-                                    width: characters.width + 2 * margin, height: fragment.height))
+                let left = Self.caretCenterX(at: raw.minX + origin.x)
+                let right = Self.caretCenterX(at: raw.maxX + origin.x)
+                let stroke = BracketScopeGeometry.lineWidth
+                rects.append(NSRect(x: left - stroke / 2, y: fragment.minY + origin.y,
+                                    width: right - left + stroke, height: fragment.height))
             }
         }
         return rects

@@ -697,6 +697,8 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
             // What was replaced, in the text as it was.
             let old = NSRange(location: newCharRange.location,
                               length: max(0, newCharRange.length - delta))
+            (textContainers.first?.textView as? PuzzleTextView)?
+                .scopeTextReplaced(in: textStorage, range: old, delta: delta)
             markdownSyntaxRanges = Self.shifted(markdownSyntaxRanges, replacing: old, delta: delta)
             markdownLeadRanges = Self.shifted(markdownLeadRanges, replacing: old, delta: delta)
             markdownCollapsedLineRanges = Self.shifted(markdownCollapsedLineRanges,
