@@ -202,12 +202,16 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// The bracket pair beside a caret as the syntax tree has it, when there
     /// is a tree for the text as it stands; nil sends the text to be scanned.
     var bracketPairFinder: ((Int) -> [NSRange]?)?
+    var enclosingBracketFinder: ((Int) -> BracketPair?)?
+    var tagMatchesAreCurrent: (() -> Bool)?
     private var jsxTagMatches: [JSXTagMatch] = []
+    private var tagIndex = EnclosingRangeIndex<JSXTagMatch>([])
     private(set) var activeJSXTagMatch: JSXTagMatch?
 
     func updateJSXTagMatches(_ matches: [JSXTagMatch]) {
         guard matches != jsxTagMatches else { return }
         jsxTagMatches = matches
+        tagIndex = EnclosingRangeIndex(matches.map { ($0.extent, $0) })
         refreshBracketMatches()
     }
 
@@ -216,18 +220,29 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         let refreshedTag: JSXTagMatch?
         if selectedRanges.count == 1, selectedRange().length == 0 {
             let caret = selectedRange().location
-            refreshed = bracketPairFinder?(caret)
+            let adjacent = bracketPairFinder?(caret)
                 ?? BracketMatcher.ranges(in: string as NSString, caret: caret)
-            // A delimiter immediately beside the caret is more specific than
-            // the JSX tag containing it (for example an attribute's `{...}`).
-            refreshedTag = refreshed.isEmpty
-                ? jsxTagMatch(at: selectedRange().location) : nil
+            if !adjacent.isEmpty {
+                refreshed = adjacent
+                refreshedTag = nil
+            } else {
+                let bracket = enclosingBracketFinder?(caret)
+                let tag = jsxTagMatch(at: caret)
+                if let bracket, tag.map({ bracket.extent.count <= $0.extent.count }) ?? true {
+                    refreshed = bracket.ranges
+                    refreshedTag = nil
+                } else {
+                    refreshed = []
+                    refreshedTag = tag
+                }
+            }
         } else {
             refreshed = []
             refreshedTag = nil
         }
         guard refreshed != bracketMatchRanges
-                || refreshedTag != activeJSXTagMatch else { return }
+                || refreshedTag != activeJSXTagMatch
+                || scopeLineStorage != textStorage.map(ObjectIdentifier.init) else { return }
         bracketMatchRanges = refreshed
         activeJSXTagMatch = refreshedTag
         needsDisplay = true
@@ -235,15 +250,13 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     }
 
     private func jsxTagMatch(at caret: Int) -> JSXTagMatch? {
-        jsxTagMatches.compactMap { match -> (JSXTagMatch, Int)? in
-            let containing = match.activationRanges.filter {
-                caret >= $0.location && caret <= NSMaxRange($0)
-            }
-            guard let narrowest = containing.min(by: { $0.length < $1.length }) else {
-                return nil
-            }
-            return (match, narrowest.length)
-        }.min(by: { $0.1 < $1.1 })?.0
+        guard tagMatchesAreCurrent?() != false else { return nil }
+        let containing = tagIndex.innermost(at: caret)
+        if let previous = tagIndex.innermost(at: caret - 1), previous.extent.upperBound == caret,
+           containing.map({ previous.extent.count < $0.extent.count }) ?? true {
+            return previous
+        }
+        return containing
     }
 
     /// Bound AppKit's responsive-scrolling overdraw.
@@ -3622,6 +3635,13 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         let tag: JSXTagMatch?
     }
     private var scopeLineIdentity: ScopeLineIdentity?
+    private struct ScopeLineDrawing: Equatable {
+        let geometry: BracketScopeGeometry
+        let viewport: NSRect
+        let start: CGColor
+        let end: CGColor
+    }
+    private var scopeLineDrawing: ScopeLineDrawing?
     private var scopeLineStorage: ObjectIdentifier?
     private var scopeLineTextLength = 0
     var scopeLineReduceMotionForTesting: Bool? {
@@ -3669,10 +3689,27 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         }
         if overlay.frame != bounds { overlay.frame = bounds }
         overlay.isHidden = false
-        let path = geometry.path
+        let drawing = ScopeLineDrawing(geometry: geometry, viewport: visibleRect,
+                                       start: Theme.matchLineStart.cgColor, end: Theme.matchLineEnd.cgColor)
+        if drawing != scopeLineDrawing {
+            scopeLineDrawing = drawing
+            updateScopeLine(overlay, drawing: drawing)
+        }
+        let reduceMotion = scopeLineReduceMotionForTesting
+            ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if changed {
+            overlay.reveal(animated: window?.isVisible == true && !reduceMotion && !edited)
+        } else if reduceMotion || edited || window?.isVisible != true {
+            overlay.finishDrawing()
+        }
+    }
+
+    private func updateScopeLine(_ overlay: ScopeLineOverlay, drawing: ScopeLineDrawing) {
+        let path = drawing.geometry.path
         // Only what is near the screen is given to the layer: a scope can run
         // for thousands of lines, and a layer that tall is not one to make.
-        let near = visibleRect.insetBy(dx: -visibleRect.width, dy: -visibleRect.height)
+        let viewport = drawing.viewport
+        let near = viewport.insetBy(dx: -viewport.width, dy: -viewport.height)
         let clipped = path.boundingBoxOfPath.insetBy(dx: -2, dy: -2).intersection(near)
         let frame = clipped.isNull ? .zero : clipped
         CATransaction.begin()
@@ -3682,10 +3719,10 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         overlay.shape.frame = gradient.bounds
         var shift = CGAffineTransform(translationX: -frame.minX, y: -frame.minY)
         overlay.shape.path = path.copy(using: &shift)
-        gradient.colors = [Theme.matchLineStart.cgColor, Theme.matchLineEnd.cgColor]
+        gradient.colors = [drawing.start, drawing.end]
         // The colour runs over the whole line, not just the part near the
         // screen: the layer's own ends are not the line's.
-        let axis = geometry.colourAxis
+        let axis = drawing.geometry.colourAxis
         func unit(_ value: CGFloat, _ origin: CGFloat, _ length: CGFloat) -> CGFloat {
             length > 0 ? (value - origin) / length : 0
         }
@@ -3697,13 +3734,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
             gradient.endPoint = CGPoint(x: unit(axis.to, frame.minX, frame.width), y: 0.5)
         }
         CATransaction.commit()
-        let reduceMotion = scopeLineReduceMotionForTesting
-            ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if changed {
-            overlay.reveal(animated: window?.isVisible == true && !reduceMotion && !edited)
-        } else if reduceMotion || edited || window?.isVisible != true {
-            overlay.finishDrawing()
-        }
     }
 
     var scopeLineDrawingAnimationForTesting: CABasicAnimation? {

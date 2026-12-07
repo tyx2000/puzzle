@@ -239,6 +239,24 @@ final class Document {
     /// Stored on the document so split panes share syntax metadata while each
     /// pane independently decides which pair its caret activates.
     private(set) var jsxTagMatches: [JSXTagMatch] = []
+    private var bracketIndex = EnclosingRangeIndex<BracketPair>([])
+    private var bracketIndexRevision: Int?
+
+    @discardableResult
+    func cacheBracketPairs(_ pairs: () -> [BracketPair]) -> Bool {
+        guard bracketIndexRevision != textRevision else { return false }
+        bracketIndex = EnclosingRangeIndex(pairs().map { ($0.extent, $0) })
+        bracketIndexRevision = textRevision
+        return true
+    }
+
+    func enclosingBracket(at caret: Int) -> BracketPair? {
+        guard bracketIndexRevision == textRevision else { return nil }
+        if let previous = bracketIndex.innermost(at: caret - 1), previous.closing == caret - 1 {
+            return previous
+        }
+        return bracketIndex.innermost(at: caret)
+    }
     /// Markdown syntax characters retained in storage but collapsed by each
     /// pane's layout manager when their line is not being edited.
     private(set) var markdownSyntaxRanges: [NSRange] = []

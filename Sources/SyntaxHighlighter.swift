@@ -363,6 +363,42 @@ final class SyntaxHighlighter {
     ]
     private static let closer: [UInt8: UInt8] = [0x28: 0x29, 0x5B: 0x5D, 0x7B: 0x7D]
 
+    /// Extract pairs once for a document revision, while its parse tree is available.
+    func enclosingBracketPairs(in storage: NSTextStorage) -> [BracketPair] {
+        guard holdsTree(for: storage), let tree = previousTree, let mapper = previousMapper else {
+            return []
+        }
+        var cursor = ts_tree_cursor_new(ts_tree_root_node(tree))
+        defer { ts_tree_cursor_delete(&cursor) }
+        var depth = 0
+        var openings: [(depth: Int, character: UInt8, byte: Int)] = []
+        var pairs: [BracketPair] = []
+        while true {
+            let node = ts_tree_cursor_current_node(&cursor)
+            if ts_node_end_byte(node) - ts_node_start_byte(node) <= 3,
+               let bracket = Self.bracket(of: node) {
+                let byte = Int(ts_node_end_byte(node)) - 1
+                if bracket.opens {
+                    openings.append((depth, bracket.character, byte))
+                } else if let opening = openings.last, opening.depth == depth,
+                          Self.closer[opening.character] == bracket.character {
+                    openings.removeLast()
+                    pairs.append(BracketPair(opening: mapper.utf16(atOrBefore: opening.byte),
+                                             closing: mapper.utf16(atOrBefore: byte)))
+                }
+            }
+            if ts_tree_cursor_goto_first_child(&cursor) {
+                depth += 1
+                continue
+            }
+            while !ts_tree_cursor_goto_next_sibling(&cursor) {
+                while openings.last?.depth == depth { openings.removeLast() }
+                guard ts_tree_cursor_goto_parent(&cursor) else { return pairs }
+                depth -= 1
+            }
+        }
+    }
+
     /// The bracket a token is: one of its own, or the last character of a
     /// short one that opens like one — `${` in a template, `#{` in Ruby,
     /// `\(` in a Swift string.
@@ -504,9 +540,9 @@ final class SyntaxHighlighter {
                 let end = mapper.utf16(atOrAfter: range.upperBound)
                 return NSRange(location: start, length: max(0, end - start))
             }
-            let tagMatches = definition.name == "tsx"
+            let tagMatches = ["tsx", "html", "xml"].contains(definition.name)
                 ? JSXTagMatcher.matches(in: ts_tree_root_node(parsed.tree),
-                                        bytes: bytes, mapper: mapper)
+                                        language: definition.name, bytes: bytes, mapper: mapper)
                 : []
             return Parse(changed: changed, tagMatches: tagMatches)
         }

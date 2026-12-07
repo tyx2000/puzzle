@@ -78,6 +78,19 @@ enum BracketMatcher {
         }
         guard let lastCandidate = candidates.last else { return [] }
 
+        return scan(text, candidates: candidates, lastCandidate: lastCandidate) { _ in }
+    }
+
+    static func enclosingPairs(in text: NSString) -> [BracketPair] {
+        guard text.length <= maximumCharacters else { return [] }
+        var pairs: [BracketPair] = []
+        _ = scan(text, candidates: [], lastCandidate: nil) { pairs.append($0) }
+        return pairs
+    }
+
+    private static func scan(_ text: NSString, candidates: [Int], lastCandidate: Int?,
+                             onPair: (BracketPair) -> Void) -> [NSRange] {
+        let length = text.length
         var characters = Characters(text)
         var stack: [Opening] = []
         // Once pushed, a candidate stays on the stack until it is matched.
@@ -88,7 +101,7 @@ enum BracketMatcher {
         while index < length {
             // Past both candidates with neither of them open, nothing later
             // can pair with one.
-            if index > lastCandidate, !candidateOpened { return [] }
+            if let lastCandidate, index > lastCandidate, !candidateOpened { return [] }
             let character = characters[index]
 
             if character == 0x0A {
@@ -157,9 +170,10 @@ enum BracketMatcher {
             } else if let expected = opening(closedBy: character),
                       let opening = stack.last, opening.character == expected {
                 stack.removeLast()
+                let pair = BracketPair(opening: opening.location, closing: index)
+                onPair(pair)
                 if candidates.contains(opening.location) || candidates.contains(index) {
-                    return [NSRange(location: opening.location, length: 1),
-                            NSRange(location: index, length: 1)]
+                    return pair.ranges
                 }
             }
             index += 1

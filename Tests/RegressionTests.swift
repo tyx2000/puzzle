@@ -80,7 +80,8 @@ enum RegressionTests {
             try testActivePairRunsDownTheGuide()
             try testActivePairIsOneFlowingLine()
             try testActivePairDrawsInOneStroke()
-            print("Scope drawing regression tests passed (4)")
+            try testCaretFindsEnclosingPairs()
+            print("Scope drawing regression tests passed (5)")
             return
         }
         if CommandLine.arguments.contains("--theme-regressions") {
@@ -285,6 +286,7 @@ enum RegressionTests {
         try testActivePairRunsDownTheGuide()
         try testActivePairIsOneFlowingLine()
         try testActivePairDrawsInOneStroke()
+        try testCaretFindsEnclosingPairs()
         try testDiffPairIgnoresTheMarks()
         try testCommitImagePathsDoNotCollide()
         try testFullScreenStripTakesTheLightsPlace()
@@ -5536,6 +5538,75 @@ enum RegressionTests {
                    "a returned component's line does not end running down into the guide: \(returned.walk)")
     }
 
+    private static func testCaretFindsEnclosingPairs() throws {
+        let root = try temporaryDirectory("enclosing-pairs")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = WorkspaceWindowController()
+        defer { workspace.window?.close() }
+        workspace.openProject(root)
+        func open(_ ext: String, _ source: String) throws -> EditorPaneViewController {
+            let url = root.appendingPathComponent("scope.\(ext)")
+            try Data(source.utf8).write(to: url)
+            workspace.editor.open(url: url)
+            guard let pane = workspace.editor.activePaneForTesting else {
+                throw Failure(description: "missing editor for .\(ext)")
+            }
+            return pane
+        }
+        func move(_ pane: EditorPaneViewController, into word: String) {
+            let source = pane.textViewForTesting.string as NSString
+            pane.setCaretForTesting(source.range(of: word).location + 2)
+        }
+        func onTag(_ pane: EditorPaneViewController, _ name: String) -> Bool {
+            let text = pane.textViewForTesting
+            guard let tag = text.activeJSXTagMatch else { return false }
+            return (text.string as NSString).substring(with: tag.openingHeadRange) == "<" + name
+        }
+
+        let jsx = try open("tsx", """
+            const view = (
+              <Main>
+                title
+                <Child>
+                  words
+                  {calculate(value)}
+                </Child>
+              </Main>
+            );
+            const outside = 1;
+            """)
+        let text = jsx.textViewForTesting
+        let source = text.string as NSString
+        let call = NSMaxRange(source.range(of: "calculate(")) - 1
+        let brace = source.range(of: "{calculate").location
+        move(jsx, into: "title")
+        try expect(onTag(jsx, "Main"), "JSX text did not select its enclosing tag")
+        move(jsx, into: "words")
+        try expect(onTag(jsx, "Child"), "nested JSX did not select the nearest tag")
+        move(jsx, into: "calculate")
+        try expect(text.bracketMatchRanges.first?.location == brace,
+                   "the JSX expression did not take priority over the enclosing tag")
+        HighlightService.shared.discardParseTrees()
+        move(jsx, into: "value")
+        try expect(text.bracketMatchRanges.first?.location == call,
+                   "the nearest pair was lost when the parse tree was idle")
+        move(jsx, into: "title")
+        try expect(onTag(jsx, "Main"), "leaving the child did not return to its parent tag")
+        move(jsx, into: "outside")
+        try expect(text.activeScopeGeometryForTesting == nil, "a guide stayed outside every pair")
+
+        let html = try open("html", "<OUTER>\n  <span>words</span>\n</outer>\n")
+        move(html, into: "words")
+        try expect(onTag(html, "span"), "the HTML tag pair was not found")
+        let xml = try open("xml", "<root>\n  <child>words</child>\n</root>\n")
+        move(xml, into: "words")
+        try expect(onTag(xml, "child"), "the XML tag pair was not found")
+        let plain = try open("txt", "outer(\n  inner[\n    words\n  ]\n)\n")
+        move(plain, into: "words")
+        try expect(plain.textViewForTesting.bracketMatchRanges.first?.location == 14,
+                   "the plain-text scan did not select the inner square brackets")
+    }
+
     /// A newly active pair is traced once. Moving within it, repainting and
     /// scrolling keep that stroke's clock; a new pair replaces the old stroke.
     private static func testActivePairDrawsInOneStroke() throws {
@@ -5558,6 +5629,8 @@ enum RegressionTests {
             + String(repeating: "\n", count: 60)
         text.string = source
         let ns = source as NSString
+        let enclosing = EnclosingRangeIndex(BracketMatcher.enclosingPairs(in: ns).map { ($0.extent, $0) })
+        text.enclosingBracketFinder = { enclosing.innermost(at: $0) }
         let first = ns.range(of: "first(").location + "first(".count
         let second = ns.range(of: "second[").location + "second[".count
         let opening = ns.range(of: "<Panel")
@@ -5627,8 +5700,8 @@ enum RegressionTests {
         try currentPath("the bracket pair")
         try halfway(bracket, "the bracket pair")
         let progress = text.scopeLineDrawingProgressForTesting
-        // Both sides of the same opening bracket activate the same pair.
-        activate(first - 1)
+        // Moving from the opening bracket into the body retains the same pair.
+        activate(ns.range(of: "one").location + 1)
         for _ in 0..<3 {
             text.needsDisplay = true
             text.displayIfNeeded()
@@ -5668,7 +5741,7 @@ enum RegressionTests {
 
         activate(second)
         _ = try stroke("the bracket before leaving its scope")
-        activate(ns.range(of: "two").location + 1)
+        activate(ns.range(of: "second").location + 1)
         try expect(!text.scopeLineForTesting.visible
                     && text.scopeLineDrawingAnimationForTesting == nil,
                    "leaving a scope kept its line or drawing animation")

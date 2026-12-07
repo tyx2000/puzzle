@@ -260,6 +260,12 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.bracketPairFinder = { [weak self] caret in
             self?.currentDocument.flatMap { HighlightService.shared.bracketPair(beside: caret, in: $0) }
         }
+        textView.enclosingBracketFinder = { [weak self] caret in
+            self?.currentDocument?.enclosingBracket(at: caret)
+        }
+        textView.tagMatchesAreCurrent = { [weak self] in
+            self?.currentDocument?.syntaxTreeIsCurrent == true
+        }
         NotificationCenter.default.addObserver(
             self, selector: #selector(documentSyntaxTreeChanged(_:)),
             name: Document.syntaxTreeDidChange, object: nil)

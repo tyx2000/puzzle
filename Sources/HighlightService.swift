@@ -130,6 +130,7 @@ final class HighlightService {
         } else if !parsedBefore {
             doc.markUnhighlighted()
         }
+        doc.cacheBracketPairs { hl.enclosingBracketPairs(in: storage) }
         doc.updateJSXTagMatches(parsed.tagMatches)
         doc.updateMarkdownPresentation(MarkdownPresentation())
         doc.noteSyntaxTree(built: true, restored: bracketTreeRequests.remove(doc.url) != nil)
@@ -159,7 +160,11 @@ final class HighlightService {
         if let hl = cache[doc.languageSpec?.name ?? ""], hl.holdsTree(for: storage) {
             hl.discardParseTree()
         }
-        doc.noteSyntaxTree(built: false)
+        let indexed = doc.cacheBracketPairs {
+            guard storage.length <= SyntaxHighlighter.maximumBytes else { return [] }
+            return BracketMatcher.enclosingPairs(in: storage.mutableString)
+        }
+        doc.noteSyntaxTree(built: false, restored: indexed)
         doc.updateJSXTagMatches([])
         doc.updateMarkdownPresentation(MarkdownPresentation())
         // Should it become code that is coloured, all of it is to be.
@@ -206,7 +211,8 @@ final class HighlightService {
         doc.updateMarkdownPresentation(presentation, synchronize: true)
         doc.updateJSXTagMatches(tags)
         // Markdown's brackets are prose and code blocks alike: scanned.
-        doc.noteSyntaxTree(built: false)
+        let indexed = doc.cacheBracketPairs { BracketMatcher.enclosingPairs(in: storage.mutableString) }
+        doc.noteSyntaxTree(built: false, restored: indexed)
         doc.markHighlighted(full)
     }
 

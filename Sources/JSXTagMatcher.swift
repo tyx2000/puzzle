@@ -1,6 +1,6 @@
 import Foundation
 
-/// Cached UTF-16 ranges for one JSX element. Tree-sitter owns pairing and
+/// Cached UTF-16 ranges for one element. Tree-sitter owns pairing and
 /// nesting; views only use these immutable ranges to decide what to paint.
 struct JSXTagMatch: Equatable {
     enum Kind: Equatable {
@@ -17,20 +17,14 @@ struct JSXTagMatch: Equatable {
     let openingTerminatorRange: NSRange
     let closingTerminatorRange: NSRange
 
-    var activationRanges: [NSRange] {
-        switch kind {
-        case .paired:
-            return [openingTagRange] + (closingTagRange.map { [$0] } ?? [])
-        case .selfClosing:
-            return [openingTagRange]
-        }
-    }
+    var extent: Range<Int> { openingTagRange.location..<NSMaxRange(closingTerminatorRange) }
+
 }
 
-/// Extracts paired and self-closing JSX tags from the TSX syntax tree that was
+/// Extracts paired and self-closing tags from the syntax tree that was
 /// already produced for highlighting. No second parse is performed.
 enum JSXTagMatcher {
-    static func matches(in root: TSNode, bytes: UnsafeBufferPointer<UInt8>,
+    static func matches(in root: TSNode, language: String, bytes: UnsafeBufferPointer<UInt8>,
                         mapper: ByteMapper) -> [JSXTagMatch] {
         var result: [JSXTagMatch] = []
 
@@ -43,10 +37,30 @@ enum JSXTagMatcher {
         while let node = stack.popLast() {
             switch String(cString: ts_node_type(node)) {
             case "jsx_element":
-                if let match = pairedMatch(node, bytes: bytes, mapper: mapper) {
+                if let open = child(node, field: "open_tag"),
+                   let close = child(node, field: "close_tag"),
+                   let match = pairedMatch(open, close, openingName: child(open, field: "name"),
+                                           closingName: child(close, field: "name"),
+                                           bytes: bytes, mapper: mapper) {
                     result.append(match)
                 }
-            case "jsx_self_closing_element":
+            case "element", "script_element", "style_element":
+                let count = ts_node_named_child_count(node)
+                if count >= 2 {
+                    let open = ts_node_named_child(node, 0)
+                    let close = ts_node_named_child(node, count - 1)
+                    let (openingType, closingType) = language == "xml"
+                        ? ("STag", "ETag") : ("start_tag", "end_tag")
+                    if String(cString: ts_node_type(open)) == openingType,
+                       String(cString: ts_node_type(close)) == closingType,
+                       let name = firstNamedChild(of: open), let endName = firstNamedChild(of: close),
+                       let match = pairedMatch(open, close, openingName: name, closingName: endName,
+                                               ignoringCase: language == "html",
+                                               bytes: bytes, mapper: mapper) {
+                        result.append(match)
+                    }
+                }
+            case "jsx_self_closing_element", "self_closing_tag", "EmptyElemTag":
                 if let match = selfClosingMatch(node, bytes: bytes, mapper: mapper) {
                     result.append(match)
                 }
@@ -66,19 +80,18 @@ enum JSXTagMatcher {
         return result
     }
 
-    private static func pairedMatch(_ element: TSNode,
+    private static func pairedMatch(_ opening: TSNode, _ closing: TSNode,
+                                    openingName: TSNode?, closingName: TSNode?, ignoringCase: Bool = false,
                                     bytes: UnsafeBufferPointer<UInt8>,
                                     mapper: ByteMapper) -> JSXTagMatch? {
-        guard let opening = child(element, field: "open_tag"),
-              let closing = child(element, field: "close_tag"),
-              !ts_node_has_error(opening), !ts_node_has_error(closing),
-              namesMatch(opening: opening, closing: closing, bytes: bytes),
+        guard !ts_node_has_error(opening), !ts_node_has_error(closing),
+              namesMatch(openingName, closingName, ignoringCase: ignoringCase, bytes: bytes),
               let openingTag = range(of: opening, mapper: mapper),
               let closingTag = range(of: closing, mapper: mapper),
               let openingStart = delimiterRange(atByte: Int(ts_node_start_byte(opening)),
                                                 expected: 0x3C,
                                                 bytes: bytes, mapper: mapper),
-              let openingHead = openingHeadRange(of: opening, mapper: mapper),
+              let openingHead = openingHeadRange(of: opening, name: openingName, mapper: mapper),
               let openingEnd = endingDelimiterRange(of: opening, bytes: bytes,
                                                      mapper: mapper),
               let closingEnd = endingDelimiterRange(of: closing, bytes: bytes,
@@ -116,10 +129,8 @@ enum JSXTagMatcher {
                            closingTerminatorRange: closing)
     }
 
-    private static func namesMatch(opening: TSNode, closing: TSNode,
+    private static func namesMatch(_ openingName: TSNode?, _ closingName: TSNode?, ignoringCase: Bool,
                                    bytes: UnsafeBufferPointer<UInt8>) -> Bool {
-        let openingName = child(opening, field: "name")
-        let closingName = child(closing, field: "name")
         switch (openingName, closingName) {
         case (nil, nil):
             return true // React fragment: <>...</>
@@ -132,7 +143,10 @@ enum JSXTagMatcher {
                   lhsEnd <= bytes.count, rhsEnd <= bytes.count,
                   lhsStart <= lhsEnd, rhsStart <= rhsEnd,
                   lhsEnd - lhsStart == rhsEnd - rhsStart else { return false }
-            return bytes[lhsStart..<lhsEnd].elementsEqual(bytes[rhsStart..<rhsEnd])
+            let lhs = bytes[lhsStart..<lhsEnd], rhs = bytes[rhsStart..<rhsEnd]
+            if !ignoringCase { return lhs.elementsEqual(rhs) }
+            func lower(_ byte: UInt8) -> UInt8 { (65...90).contains(byte) ? byte + 32 : byte }
+            return lhs.elementsEqual(rhs, by: { lower($0) == lower($1) })
         default:
             return false
         }
@@ -145,15 +159,20 @@ enum JSXTagMatcher {
         return ts_node_is_null(found) ? nil : found
     }
 
+    private static func firstNamedChild(of node: TSNode) -> TSNode? {
+        let child = ts_node_named_child(node, 0)
+        return ts_node_is_null(child) ? nil : child
+    }
+
     private static func range(of node: TSNode, mapper: ByteMapper) -> NSRange? {
         range(fromByte: Int(ts_node_start_byte(node)),
               toByte: Int(ts_node_end_byte(node)), mapper: mapper)
     }
 
-    private static func openingHeadRange(of opening: TSNode,
+    private static func openingHeadRange(of opening: TSNode, name: TSNode?,
                                          mapper: ByteMapper) -> NSRange? {
         let start = Int(ts_node_start_byte(opening))
-        if let name = child(opening, field: "name") {
+        if let name {
             return range(fromByte: start, toByte: Int(ts_node_end_byte(name)),
                          mapper: mapper)
         }
