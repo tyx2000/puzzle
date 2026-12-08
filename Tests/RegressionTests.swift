@@ -77,13 +77,15 @@ enum RegressionTests {
         }
         if CommandLine.arguments.contains("--scope-drawing-regressions") {
             try testActivePairTintedAndLined()
+            try testBracketMatchSettings()
+            try testBracketMatchBackground()
             try testActivePairRunsDownTheGuide()
             try testActivePairIsOneFlowingLine()
             try testActivePairDrawsInOneStroke()
             try testCaretFindsEnclosingPairs()
             try testEditingKeepsEnclosingGuide()
             try testScopeGuideSurvivesEditorTransitions()
-            print("Scope drawing regression tests passed (7)")
+            print("Scope drawing regression tests passed (9)")
             return
         }
         if CommandLine.arguments.contains("--theme-regressions") {
@@ -104,6 +106,11 @@ enum RegressionTests {
         if CommandLine.arguments.contains("--format-on-save-regressions") {
             try testFormatOnSave()
             print("Format-on-save regression tests passed")
+            return
+        }
+        if CommandLine.arguments.contains("--line-editing-regressions") {
+            try testLineEditingShortcuts()
+            print("Line editing regression tests passed")
             return
         }
         if CommandLine.arguments.contains("--project-history-regressions") {
@@ -285,6 +292,8 @@ enum RegressionTests {
         try testInlineBlameStaysOnItsLine()
         try testReadingAids()
         try testActivePairTintedAndLined()
+        try testBracketMatchSettings()
+        try testBracketMatchBackground()
         try testActivePairRunsDownTheGuide()
         try testActivePairIsOneFlowingLine()
         try testActivePairDrawsInOneStroke()
@@ -596,8 +605,11 @@ enum RegressionTests {
         for _ in 0..<typeRow { try key(125, "\u{f701}") }
         try expect(typePopup.selectedRow == typeRow, "arrow keys did not select the candidate")
         try key(48, "\t")
-        try expect(editor.string.contains("/* 😀 */ uint16_t \n") && popup() == nil,
-                   "Tab did not replace the prefix and insert a space at its UTF-16 range")
+        try expect(editor.string.contains("/* 😀 */ uint16_t\n") && popup() == nil,
+                   "Tab did not replace the prefix without adding a space")
+        try expect(editor.selectedRange().location
+                    == NSMaxRange((editor.string as NSString).range(of: "uint16_t")),
+                   "the caret did not land directly after the completion")
         editor.undoManager?.undo()
         try expect(editor.string.contains("/* 😀 */ uint\n"), "one undo did not restore the prefix")
 
@@ -1204,6 +1216,52 @@ enum RegressionTests {
         )
         try expect(runFormat("let a = 1\n", launch: emptyLaunch) == nil,
                    "empty stdout for non-empty source must return nil")
+
+        let cFile = project.appendingPathComponent("sample.c")
+        let cLaunch = CodeFormatter.resolveLaunch(
+            for: cFile, languageName: "c", projectRoot: project,
+            environment: ProcessInfo.processInfo.environment, homeDirectory: fakeHome,
+            isExecutable: { $0 == "/usr/bin/xcrun" }
+        )
+        try expect(cLaunch?.repairsCSemicolons == true, "C save should check statement terminators")
+        let cSource = """
+        #define VALUE 2
+        int main(void) {
+          int a = 1
+          int b = VALUE // 😀
+          a++
+          b++
+          return a + b
+        }
+
+        """
+        let repairedC = """
+        #define VALUE 2
+        int main(void) {
+          int a = 1;
+          int b = VALUE; // 😀
+          a++;
+          b++;
+          return a + b;
+        }
+
+        """
+        // The formatter pipeline gets the repaired input. A stand-in keeps the
+        // test independent of the Xcode toolchain's clang-format version.
+        let cEcho = CodeFormatterLaunch(executable: URL(fileURLWithPath: "/bin/cat"),
+                                        arguments: [], environment: ProcessInfo.processInfo.environment,
+                                        repairsCSemicolons: cLaunch?.repairsCSemicolons == true)
+        try expect(runFormat(cSource, launch: cEcho) == repairedC,
+                   "formatting did not receive every missing C terminator")
+        try expect(runFormat("void f(void) {\r\n  f()\r\n  f()\r\n}\r\n", launch: cEcho)
+                    == "void f(void) {\r\n  f();\r\n  f();\r\n}\r\n",
+                   "consecutive calls were not repaired or CRLF was changed")
+        let continued = "int f(void) {\n  if (1)\n    return 1\n      + 2;\n  return 0\n}\n"
+        try expect(runFormat(continued, launch: cEcho)
+                    == continued.replacingOccurrences(of: "return 0\n", with: "return 0;\n"),
+                   "repair changed a continued expression or a control-flow header")
+        try expect(runFormat("void f(void) {\n  f(\n", launch: cEcho) == nil,
+                   "unresolved C syntax was passed to the formatter")
 
         let hangLaunch = CodeFormatterLaunch(
             executable: URL(fileURLWithPath: "/usr/bin/python3"),
@@ -5279,6 +5337,132 @@ enum RegressionTests {
         } else {
             throw Failure(description: "the rendering could not be read")
         }
+
+        let settings = Settings.shared
+        let style = settings.bracketMatchStyle
+        defer { settings.bracketMatchStyle = style }
+        settings.bracketMatchStyle = .background
+        text.needsDisplay = true
+        settle()
+        let tagCells = text.drawnScopeTintsForTesting
+        let closingGlyph = glyph(match.closingTerminatorRange.location)
+        try expect(!text.scopeLineForTesting.visible && tagCells.count == 2
+                    && tagCells[0].contains(NSPoint(x: glyph(0).midX, y: glyph(0).midY))
+                    && tagCells[1].contains(NSPoint(x: closingGlyph.midX, y: closingGlyph.midY)),
+                   "background mode did not mark just the tag's endpoint cells")
+    }
+
+    private static func testBracketMatchSettings() throws {
+        let old = """
+        {
+          "indent_markers": "guides",
+          "custom_option": true // preserve this comment
+        }
+        """.replacingOccurrences(of: "\n", with: "\r\n")
+        let migrated = Settings.addingBracketMatchSettings(to: old)
+        let settings = Settings()
+        let directory = try temporaryDirectory("bracket-match-settings")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("settings.json")
+        try migrated.write(to: url, atomically: true, encoding: .utf8)
+        settings.load(from: url)
+        try expect(settings.indentMarkers == .guides && settings.bracketMatchStyle == .guide
+                    && settings.bracketMatchBackground == 0x92C900,
+                   "migration did not load the default guide, colour and previous settings")
+        try expect(migrated.contains("\"custom_option\": true, // preserve this comment")
+                    && !migrated.replacingOccurrences(of: "\r\n", with: "").contains("\n")
+                    && Settings.addingBracketMatchSettings(to: migrated) == migrated,
+                   "migration lost an existing option, line ending or comment")
+        for text in [migrated, settings.documentedContentsForTesting] {
+            let key = text.range(of: "\"bracket_match_background\"")!.lowerBound
+            for hex in ["#92C900", "#BFE800", "#FFD000", "#FF9624", "#00D7FF", "#00E3A2", "#FF68BB", "#BC87FF"] {
+                try expect(text[..<key].contains(hex), "missing preset \(hex) above the background setting")
+            }
+        }
+        let partial = Settings.addingBracketMatchSettings(to: ##"{"bracket_match_background":"#123abc"}"##)
+        try partial.write(to: url, atomically: true, encoding: .utf8)
+        settings.load(from: url)
+        try expect(settings.bracketMatchStyle == .guide && settings.bracketMatchBackground == 0x123ABC,
+                   "adding a missing style replaced the configured colour")
+        settings.apply(["bracket_match_style": " background ", "bracket_match_background": "#00d7ff"])
+        try expect(settings.bracketMatchStyle == .background && settings.bracketMatchBackground == 0x00D7FF,
+                   "the chosen mode or colour was not loaded")
+        settings.apply(["bracket_match_style": "none", "bracket_match_background": "#xyz"])
+        try expect(settings.bracketMatchStyle == .none && settings.bracketMatchBackground == 0x00D7FF,
+                   "the off mode or the last valid colour was lost")
+    }
+
+    private static func testBracketMatchBackground() throws {
+        let settings = Settings.shared
+        let original = (settings.bracketMatchStyle, settings.bracketMatchBackground, settings.indentMarkers)
+        defer { (settings.bracketMatchStyle, settings.bracketMatchBackground, settings.indentMarkers) = original }
+        settings.bracketMatchStyle = .guide
+        settings.indentMarkers = .guides
+
+        let frame = NSRect(x: 0, y: 0, width: 370, height: 190)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        defer { window.close() }
+        let text = PuzzleTextView(frame: frame)
+        window.contentView = text
+        let font = NSFont(name: "Helvetica", size: 13)!
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.minimumLineHeight = 26
+        paragraph.maximumLineHeight = 26
+        let source = "call(value) {\n    work()\n}"
+        text.textStorage?.setAttributedString(NSAttributedString(string: source,
+            attributes: [.font: font, .paragraphStyle: paragraph]))
+        let layout = text.layoutManager!
+        let origin = text.textContainerOrigin
+
+        func draw() throws {
+            guard let bitmap = text.bitmapImageRepForCachingDisplay(in: text.bounds) else {
+                throw Failure(description: "could not draw a bracket match")
+            }
+            text.cacheDisplay(in: text.bounds, to: bitmap)
+        }
+        func pick(_ offset: Int) {
+            text.setSelectedRange(NSRange(location: offset, length: 0))
+            text.refreshBracketMatches()
+        }
+
+        let ns = source as NSString
+        let block = ns.range(of: "{").location
+        pick(block)
+        try expect(text.scopeLineForTesting.visible, "guide mode has no line")
+        let customColor: UInt32 = 0xFF9624
+        settings.bracketMatchStyle = .background
+        settings.bracketMatchBackground = customColor
+        for offset in [block, ns.range(of: "(").location] {
+            pick(offset)
+            try draw()
+            let tints = text.drawnScopeTintsForTesting
+            try expect(!text.scopeLineForTesting.visible && tints.count == 2,
+                       "background mode did not switch to exactly two cells")
+            let expectedColor = Theme.hex(customColor)
+            try expect(text.drawnScopeTintColoursForTesting == [expectedColor, expectedColor],
+                       "both endpoints should use the saved colour")
+            for (range, rect) in zip(text.bracketMatchRanges, tints) {
+                let glyph = layout.glyphIndexForCharacter(at: range.location)
+                let row = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                let position = layout.location(forGlyphAt: glyph)
+                let width = (ns.substring(with: range) as NSString).size(withAttributes: [.font: font]).width
+                try expect(abs(rect.width - width) < 0.01 && rect.height == 26
+                            && abs(rect.minX - (origin.x + row.minX + position.x)) < 0.01
+                            && rect.minY == row.minY + origin.y,
+                           "a background exceeded its character's layout cell: \(rect)")
+            }
+        }
+        pick(block)
+        try draw()
+        let guides = text.drawnReadingAidsForTesting.guides
+        try expect(!guides.isEmpty, "the background hid the ordinary indent guides")
+        settings.bracketMatchStyle = .none
+        try draw()
+        try expect(!text.scopeLineForTesting.visible && text.drawnScopeTintsForTesting.isEmpty
+                    && text.drawnReadingAidsForTesting.guides == guides,
+                   "none mode kept a match decoration or removed an indent guide")
+        settings.bracketMatchStyle = .guide
+        try expect(text.scopeLineForTesting.visible, "returning to guide mode did not restore the same pair")
     }
 
     /// The active pair's line stands in for its block's indent guide: that
@@ -17535,12 +17719,34 @@ enum RegressionTests {
         try expect(textView.duplicateCurrentLine() && textView.string == "a\nb\na\nb\nc",
                    "Command-D over a selection: \(textView.string.debugDescription)")
 
+        // Tab indents every selected logical line, excluding the next line
+        // when the selection ends at its start. Shift-Tab reverses the edit.
+        let unit = String(repeating: " ", count: Settings.shared.tabSize)
+        let block = "😀first\r\n\tsecond\r\nthird"
+        let selectedLength = ("😀first\r\n\tsecond\r\n" as NSString).length
+        let selection = NSRange(location: 0, length: selectedLength)
+        textView.string = block
+        textView.setSelectedRange(selection)
+        textView.keyDown(with: try key(48, [], "\t"))
+        try expect(textView.string == unit + "😀first\r\n\t\tsecond\r\nthird",
+                   "Tab produced \(textView.string.debugDescription)")
+        try expect(textView.selectedRange() == NSRange(location: 0, length: selectedLength + unit.count + 1),
+                   "Tab did not keep the same lines selected")
+        textView.keyDown(with: try key(48, [.shift], "\u{19}"))
+        try expect(textView.string == block && textView.selectedRange() == selection,
+                   "Shift-Tab did not restore the original selection and indentation")
+
+        textView.string = "  value"
+        textView.setSelectedRange(NSRange(location: 1, length: 0))
+        textView.insertBacktab(nil)
+        try expect(textView.string == "value" && textView.selectedRange().location == 0,
+                   "outdenting inside a partial indent did not move the caret to the start")
+
         // A line that opens a block indents its body one level further. Every
         // editor does this; copying the opener's own indent left the body
         // flush with the line that opened it.
         textView.usesBracketIndent = true
         // The level added is the file's own: `tab_size` from settings.json.
-        let unit = String(repeating: " ", count: Settings.shared.tabSize)
         textView.string = "func f() {"
         textView.setSelectedRange(NSRange(location: 10, length: 0))
         textView.insertNewline(nil)

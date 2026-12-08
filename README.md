@@ -40,8 +40,8 @@ syntax highlighting. **~3.9 MB app bundle, ~60 MB RAM.**
   file-tree rows. Saving re-applies live; `//` comments are allowed.
 - **Editor details** — active-line band and caret use the configured code-row
   height, with code, line numbers and inline blame vertically centered; no gutter separator, and clickable line-number
-  code folding that preserves source line numbers. Matching `()`, `[]` and `{}`
-  are marked with red wave underlines at the insertion point.
+  code folding that preserves source line numbers. Matching brackets and tags
+  can use an animated guide or a full-height character background.
 - **File tree** — lazy `NSOutlineView`, folders-first, git-dirty markers, and
   whatever Git ignores drawn dimmed.
 - **Dock menu** — right-click the running app icon to open one of the ten most
@@ -60,7 +60,7 @@ syntax highlighting. **~3.9 MB app bundle, ~60 MB RAM.**
 - **Find in file** — native incremental find bar (⌘F).
 - **C completion** — `.c` and `.h` files use `clangd` from the app's PATH, with
   the active Xcode toolchain as a fallback. Use ↑↓ to choose a result, Tab or Return
-  to insert it with a trailing space, and Esc to dismiss. The list stays open
+  to insert it, and Esc to dismiss. The list stays open
   while editing the same prefix. Set `show_completion` to `false` to turn it off.
 - **Find in folder** — project-wide search via ripgrep (built-in fallback).
 - **Git** — branch beside the project name, dirty files marked in the tree,
@@ -110,7 +110,8 @@ overwrites an unrelated command with the same name.
 ⇧⌘] next tab · ⇧⌘[ previous tab · ⌘W close tab · ⇧⌘W close window ·
 ⇧⌘T reopen closed tab ·
 ⌥⌘[ fold/unfold current block · ⌥⌘] unfold all · ⇧⌫ delete current line ·
-⌘/ toggle comment
+⌘/ toggle comment · ⌘D duplicate line(s) · ⇧Return insert line below ·
+Tab indent selected lines · ⇧Tab outdent · ⌘] indent · ⌘[ outdent
 
 In the Git lists (changes and history), ↑↓ move through the rows and ↩ does
 what a click does: opens a diff, or opens and closes a commit.
@@ -138,6 +139,9 @@ with every property documented inline. Keys and defaults:
 | `buffer_font_weight` | `400` | code weight; 600+ renders bold |
 | `code_line_height` | `27` | exact code-row height in points (8–200) |
 | `tab_size` | `4` | tab width in characters (1–16) |
+| `bracket_match_style` | `"guide"` | show matching brackets and tags with a guide, background, or none |
+| `bracket_match_background` | `"#92C900"` | custom `#RRGGBB` colour for background matching |
+| `format_on_save` | `true` | run the language formatter on explicit save (⌘S) |
 | `ui_font_family` | `"Monaco"` | font for tree / tabs / panels |
 | `ui_font_size` | `12` | base UI size; scales the whole panel hierarchy (8–32) |
 | `ui_font_weight` | `400` | UI weight; 600+ renders bold |

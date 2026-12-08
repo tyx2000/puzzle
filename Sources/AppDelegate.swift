@@ -538,6 +538,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // focused, a read-only file, or plain text, the item is unavailable.
         editMenu.addItem(withTitle: "Toggle Comment",
                          action: #selector(PuzzleTextView.toggleComment(_:)), keyEquivalent: "/")
+        editMenu.addItem(withTitle: "Indent Lines",
+                         action: #selector(PuzzleTextView.indentLines(_:)), keyEquivalent: "]")
+        editMenu.addItem(withTitle: "Outdent Lines",
+                         action: #selector(PuzzleTextView.outdentLines(_:)), keyEquivalent: "[")
         editMenu.addItem(.separator())
         // Markdown formatting. ⌘B is the sidebar's, as in Zed, so bold takes
         // ⇧⌘B; the others are what every editor uses.

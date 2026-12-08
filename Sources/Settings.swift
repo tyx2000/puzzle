@@ -32,6 +32,14 @@ final class Settings {
     /// What marks a code line's leading indentation, if anything.
     var indentMarkers = IndentMarkers.none
 
+    enum BracketMatchStyle: String {
+        case guide, background, none
+    }
+
+    private static let defaultBracketMatchBackground: UInt32 = 0x92C900
+    var bracketMatchStyle = BracketMatchStyle.guide
+    var bracketMatchBackground = defaultBracketMatchBackground
+
     enum IndentMarkers: String, CaseIterable {
         /// A thin line at each indent level, down through the block.
         case guides
@@ -146,6 +154,10 @@ final class Settings {
         \(markers)
           "indent_markers": "\(indentMarkers.rawValue)",
 
+        \(Self.bracketMatchStyleSetting(bracketMatchStyle)),
+
+        \(Self.bracketMatchBackgroundSetting(bracketMatchBackground)),
+
           // ── UI text: left panel (file tree, search, git), tabs ─────────────────
 
           // Font family for the left panel, tabs and panels.  Default: "Monaco"
@@ -162,6 +174,24 @@ final class Settings {
           // Exact height of one file-tree row in points. Range 8–200.  Default: 22
           "tree_line_height": \(num(treeLineHeight))
         }
+        """
+    }
+
+    private static func bracketMatchStyleSetting(_ style: BracketMatchStyle) -> String {
+        """
+          // 括号和标签的匹配样式：guide = 引导线，background = 字符底色，none = 关闭。
+          "bracket_match_style": "\(style.rawValue)"
+        """
+    }
+
+    private static func bracketMatchBackgroundSetting(_ rgb: UInt32) -> String {
+        """
+          // background 模式的底色，支持任意 #RRGGBB。宽度贴合字符，高度铺满一行。
+          // A 牛油果绿 #92C900    B 亮黄绿 #BFE800
+          // C 金黄     #FFD000    D 橘橙   #FF9624
+          // E 电光青   #00D7FF    F 薄荷绿 #00E3A2
+          // G 玫粉     #FF68BB    H 亮紫   #BC87FF
+          "bracket_match_background": "\(String(format: "#%06X", rgb))"
         """
     }
 
@@ -234,18 +264,34 @@ final class Settings {
     /// Append the colour examples before the object closes, preserving its
     /// existing values and comments, including a comment after the last key.
     static func addingThemeOverrideExamples(to text: String) -> String {
-        guard let json = decodedSettings(text), json["theme_overrides"] == nil,
-              let end = lastJSONCharacter(in: text[...]), text[end] == "}",
-              let previous = lastJSONCharacter(in: text[..<end]) else { return text }
-
+        guard let json = decodedSettings(text), json["theme_overrides"] == nil else { return text }
         let palette = (json["theme"] as? String).flatMap(ThemePalette.named) ?? .default
+        return appendingSettings(themeOverrideExamples(for: palette), to: text, isEmpty: json.isEmpty)
+    }
+
+    static func addingBracketMatchSettings(to text: String) -> String {
+        guard let json = decodedSettings(text) else { return text }
+        var missing: [String] = []
+        if json["bracket_match_style"] == nil {
+            missing.append(bracketMatchStyleSetting(.guide))
+        }
+        if json["bracket_match_background"] == nil {
+            missing.append(bracketMatchBackgroundSetting(defaultBracketMatchBackground))
+        }
+        guard !missing.isEmpty else { return text }
+        return appendingSettings(missing.joined(separator: ",\n\n"), to: text, isEmpty: json.isEmpty)
+    }
+
+    private static func appendingSettings(_ entries: String, to text: String, isEmpty: Bool) -> String {
+        guard let end = lastJSONCharacter(in: text[...]), text[end] == "}",
+              let previous = lastJSONCharacter(in: text[..<end]) else { return text }
         let newline = text.contains("\r\n") ? "\r\n" : "\n"
-        let examples = themeOverrideExamples(for: palette).replacingOccurrences(of: "\n", with: newline)
+        let settings = entries.replacingOccurrences(of: "\n", with: newline)
         let split = text.index(after: previous)
-        let comma = json.isEmpty || text[previous] == "," ? "" : ","
+        let comma = isEmpty || text[previous] == "," ? "" : ","
         let prefix = text[..<split] + comma + text[split..<end]
         let gap = prefix.last?.isNewline == true ? newline : newline + newline
-        let result = "\(prefix)\(gap)\(examples)\(newline)\(text[end...])"
+        let result = "\(prefix)\(gap)\(settings)\(newline)\(text[end...])"
         return decodedSettings(result) != nil ? result : text
     }
 
@@ -319,7 +365,8 @@ final class Settings {
         let missing = Self.knownKeys.filter { !text.contains("\"\($0)\"") }
         let retired = Self.retiredKeys.filter { text.contains("\"\($0)\"") }
         guard !missing.isEmpty || !retired.isEmpty || needsAbsoluteLineHeightMigration else {
-            let updated = Self.addingThemeOverrideExamples(to: Self.updatedThemeSettings(in: text))
+            let updated = Self.addingBracketMatchSettings(
+                to: Self.addingThemeOverrideExamples(to: Self.updatedThemeSettings(in: text)))
             if updated != text {
                 try? updated.write(to: Self.fileURL, atomically: true, encoding: .utf8)
             }
@@ -454,6 +501,22 @@ final class Settings {
                     "puzzle: indent_markers is guides, dots or none, not \"\(v)\"\n".utf8))
             }
         }
+        if let v = json["bracket_match_style"] as? String {
+            if let style = BracketMatchStyle(rawValue: v.lowercased().trimmingCharacters(in: .whitespaces)) {
+                bracketMatchStyle = style
+            } else {
+                FileHandle.standardError.write(Data(
+                    "puzzle: bracket_match_style is guide, background or none, not \"\(v)\"\n".utf8))
+            }
+        }
+        if let v = json["bracket_match_background"] {
+            if let color = Self.rgbColor(v) {
+                bracketMatchBackground = color
+            } else {
+                FileHandle.standardError.write(Data(
+                    "puzzle: bracket_match_background expects #RRGGBB\n".utf8))
+            }
+        }
 
         if let v = json["ui_font_family"] as? String, !v.isEmpty { uiFontFamily = v }
         if let v = number("ui_font_size"), v >= 8, v <= 32 { uiFontSize = v }
@@ -469,16 +532,21 @@ final class Settings {
         }
     }
 
+    private static func rgbColor(_ entry: Any) -> UInt32? {
+        guard let raw = entry as? String else { return nil }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digits = value.hasPrefix("#") ? value.dropFirst() : value[...]
+        guard digits.count == 6, digits.allSatisfy(\.isHexDigit) else { return nil }
+        return UInt32(digits, radix: 16)
+    }
+
     private static func colorOverrides(in raw: [String: Any]) -> [String: UInt32] {
         guard !raw.isEmpty else { return [:] }
         var colors: [String: UInt32] = [:]
         for group in ThemePalette.colorGroups {
             for field in group.fields {
                 guard let entry = raw[field.name] else { continue }
-                let value = (entry as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let digits = value.hasPrefix("#") ? value.dropFirst() : value[...]
-                guard digits.count == 6, digits.allSatisfy(\.isHexDigit),
-                      let color = UInt32(digits, radix: 16) else {
+                guard let color = rgbColor(entry) else {
                     FileHandle.standardError.write(Data(
                         "puzzle: theme_overrides.\(field.name) expects #RRGGBB\n".utf8))
                     continue

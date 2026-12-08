@@ -17,6 +17,7 @@ struct CodeFormatterLaunch {
     let executable: URL
     let arguments: [String]
     let environment: [String: String]
+    var repairsCSemicolons = false
 }
 
 /// Runs external CLI code formatters over stdin/stdout without blocking the
@@ -159,6 +160,7 @@ enum CodeFormatter {
             return nil
         }
         let canonicalFile = fileURL.resolvingSymlinksInPath()
+        let repairsCSemicolons = fileURL.pathExtension.lowercased() == "c"
         var directories = LanguageServerRegistry.searchDirectories(
             environment: environment, homeDirectory: homeDirectory)
         var launchEnv = environment
@@ -179,7 +181,8 @@ enum CodeFormatter {
                     return CodeFormatterLaunch(
                         executable: URL(fileURLWithPath: candidate),
                         arguments: command.arguments(canonicalFile),
-                        environment: launchEnv
+                        environment: launchEnv,
+                        repairsCSemicolons: repairsCSemicolons
                     )
                 }
             }
@@ -188,7 +191,8 @@ enum CodeFormatter {
             return CodeFormatterLaunch(
                 executable: URL(fileURLWithPath: "/usr/bin/xcrun"),
                 arguments: [fallback.executable] + fallback.arguments(canonicalFile),
-                environment: launchEnv
+                environment: launchEnv,
+                repairsCSemicolons: repairsCSemicolons
             )
         }
         return nil
@@ -204,10 +208,113 @@ enum CodeFormatter {
         completion: @escaping (String?) -> Void
     ) {
         runQueue.async {
-            let result = runSynchronously(source, using: launch,
-                                          workingDirectory: workingDirectory, timeout: timeout)
+            let input = launch.repairsCSemicolons ? sourceByRepairingCSemicolons(source) : source
+            let result = input.flatMap {
+                runSynchronously($0, using: launch, workingDirectory: workingDirectory, timeout: timeout)
+            }
             DispatchQueue.main.async { completion(result) }
         }
+    }
+
+    /// clang-format can join unfinished statements even when it exits successfully.
+    /// Only give it C source that parses after inserting statement terminators.
+    static func sourceByRepairingCSemicolons(_ source: String) -> String? {
+        guard !source.isEmpty else { return source }
+        guard let language = tree_sitter_c() else { return nil }
+        var bytes = Array(source.utf8)
+        // A missing terminator can hide another from the parser's recovery.
+        for pass in 0...4 {
+            guard let tree = SyntaxHighlighter.parseDetached(bytes, language: language) else { return nil }
+            defer { ts_tree_delete(tree) }
+            let root = ts_tree_root_node(tree)
+            if !ts_node_has_error(root) { return String(decoding: bytes, as: UTF8.self) }
+            guard pass < 4 else { return nil }
+            let ends = cSemicolonOffsets(in: bytes, root: root)
+            guard !ends.isEmpty else { return nil }
+            var repaired: [UInt8] = []
+            repaired.reserveCapacity(bytes.count + ends.count)
+            var start = 0
+            for end in ends.sorted() {
+                repaired.append(contentsOf: bytes[start..<end])
+                repaired.append(0x3B)
+                start = end
+            }
+            repaired.append(contentsOf: bytes[start...])
+            bytes = repaired
+        }
+        return nil
+    }
+
+    private static func cSemicolonOffsets(in bytes: [UInt8], root: TSNode) -> Set<Int> {
+        let fragments: Set<String> = [
+            "assignment_expression", "call_expression", "update_expression",
+            "init_declarator", "number_literal", "char_literal", "string_literal",
+            "continue", "break",
+        ]
+        var offsets: Set<Int> = []
+        var pending = [root]
+        while let node = pending.popLast() {
+            guard ts_node_has_error(node) else { continue }
+            let type = String(cString: ts_node_type(node))
+            var previous: TSNode?
+            for index in 0..<ts_node_child_count(node) {
+                let child = ts_node_child(node, index)
+                let childType = String(cString: ts_node_type(child))
+                if childType == "comment" { continue }
+                if childType == ";", ts_node_is_missing(child) {
+                    let end = Int(ts_node_end_byte(child))
+                    if endsCLine(bytes, at: end) { offsets.insert(end) }
+                } else if ts_node_has_error(child) {
+                    pending.append(child)
+                    // An ERROR can consume the start of the next statement
+                    // while leaving the previous expression as its sibling.
+                    if childType == "ERROR", let previous, !ts_node_has_error(previous),
+                       ts_node_start_point(child).row > ts_node_end_point(previous).row {
+                        let previousType = String(cString: ts_node_type(previous))
+                        let end = Int(ts_node_end_byte(previous))
+                        if (fragments.contains(previousType) || previousType == "identifier"),
+                           endsCLine(bytes, at: end) {
+                            offsets.insert(end)
+                        }
+                    }
+                } else if type == "ERROR" {
+                    // Consecutive unterminated expressions can each parse
+                    // inside a recovery node without any missing token.
+                    let end = Int(ts_node_end_byte(child))
+                    let start = Int(ts_node_start_byte(child))
+                    let keyword = childType == "identifier" && (5...8).contains(end - start)
+                        ? String(decoding: bytes[start..<end], as: UTF8.self) : ""
+                    if (fragments.contains(childType) || keyword == "break" || keyword == "continue"),
+                       endsCLine(bytes, at: end) {
+                        offsets.insert(end)
+                    }
+                }
+                previous = child
+            }
+        }
+        return offsets
+    }
+
+    private static func endsCLine(_ bytes: [UInt8], at offset: Int) -> Bool {
+        var index = offset
+        while index < bytes.count {
+            switch bytes[index] {
+            case 0x20, 0x09: index += 1
+            case 0x0D, 0x0A, 0x7D: return true
+            case 0x2F where index + 1 < bytes.count:
+                if bytes[index + 1] == 0x2F { return true }
+                guard bytes[index + 1] == 0x2A else { return false }
+                index += 2
+                while index + 1 < bytes.count && !(bytes[index] == 0x2A && bytes[index + 1] == 0x2F) {
+                    if bytes[index] == 0x0A { return true }
+                    index += 1
+                }
+                guard index + 1 < bytes.count else { return false }
+                index += 2
+            default: return false
+            }
+        }
+        return true
     }
 
     private static func runSynchronously(

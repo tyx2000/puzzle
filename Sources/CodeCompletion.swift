@@ -338,14 +338,6 @@ final class CodeCompletionController {
                 caretDelta = insertion.utf16.count - 1
                 markAutomaticParenCloser = true
             }
-        } else if insertion.last?.isWhitespace != true {
-            if end < source.length, source.character(at: end) == 0x20,
-               !edits.contains(where: { $0.range.location == end }) {
-                caretDelta = insertion.utf16.count + 1
-            } else {
-                insertion += " "
-                caretDelta = insertion.utf16.count
-            }
         }
         edits.append((replacement, insertion))
         let caret = replacement.location + offsetBeforeReplacement + caretDelta

@@ -2621,6 +2621,16 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         onExplicitCaretInteraction?()
         if !hasMarkedText(), onCodeCompletionKey?(event) == true { return }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 48, isEditable, !hasMarkedText() {
+            if modifiers == [.shift] {
+                outdentLines(nil)
+                return
+            }
+            if modifiers.isEmpty, hasTextSelection {
+                indentLines(nil)
+                return
+            }
+        }
         if event.keyCode == 51, modifiers == [.shift] {
             deleteCurrentLine()
             return
@@ -2693,6 +2703,88 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
 
 
     // MARK: - Line editing
+
+    private var hasTextSelection: Bool {
+        selectedRanges.contains { $0.rangeValue.length > 0 }
+    }
+
+    override func insertTab(_ sender: Any?) {
+        guard isEditable, !hasMarkedText(), hasTextSelection else {
+            super.insertTab(sender)
+            return
+        }
+        indentLines(sender)
+    }
+
+    override func insertBacktab(_ sender: Any?) {
+        guard isEditable, !hasMarkedText() else {
+            super.insertBacktab(sender)
+            return
+        }
+        outdentLines(sender)
+    }
+
+    @objc func indentLines(_ sender: Any?) { shiftLineIndent(right: true) }
+    @objc func outdentLines(_ sender: Any?) { shiftLineIndent(right: false) }
+
+    private func shiftLineIndent(right: Bool) {
+        guard isEditable, !hasMarkedText(), let storage = textStorage else { return }
+        let source = storage.mutableString
+        let selections = selectedRanges.map(\.rangeValue)
+        var starts = IndexSet()
+        for selection in selections {
+            var start = source.lineRange(for: NSRange(location: selection.location, length: 0)).location
+            // When a selection ends at the start of a line, that line was not selected.
+            let last = selection.location + max(0, selection.length - 1)
+            repeat {
+                starts.insert(start)
+                start = NSMaxRange(source.lineRange(for: NSRange(location: start, length: 0)))
+            } while start <= last && start < source.length
+        }
+
+        let edits: [(range: NSRange, replacement: String)] = starts.compactMap { start in
+            let indent = indentOfLine(at: start)
+            if right {
+                return (NSRange(location: start, length: 0), indentUnit(matching: indent))
+            }
+            let spaces = indent.prefix(max(1, Settings.shared.tabSize)).prefix(while: { $0 == " " }).count
+            let length = spaces + (indent.dropFirst(spaces).first == "\t"
+                                   && spaces < Settings.shared.tabSize ? 1 : 0)
+            guard length > 0 else { return nil }
+            return (NSRange(location: start, length: length), "")
+        }
+        guard !edits.isEmpty else { return }
+
+        func shifted(_ offset: Int, includeInsertion: Bool) -> Int {
+            var result = offset
+            for edit in edits {
+                let start = edit.range.location
+                if start > offset { break }
+                if start < offset || includeInsertion {
+                    result += edit.replacement.utf16.count - min(edit.range.length, offset - start)
+                }
+            }
+            return result
+        }
+
+        let newSelections = selections.map { selection in
+            let start = shifted(selection.location, includeInsertion: selection.length == 0)
+            let end = shifted(NSMaxRange(selection), includeInsertion: selection.length == 0)
+            return NSValue(range: NSRange(location: start, length: end - start))
+        }
+        breakUndoCoalescing()
+        guard shouldChangeText(inRanges: edits.map { NSValue(range: $0.range) },
+                               replacementStrings: edits.map(\.replacement)) else { return }
+        storage.beginEditing()
+        for edit in edits.reversed() {
+            storage.replaceCharacters(in: edit.range, with: edit.replacement)
+        }
+        storage.endEditing()
+        didChangeText()
+        setSelectedRanges(newSelections, affinity: .downstream, stillSelecting: false)
+        breakUndoCoalescing()
+        refreshBracketMatches()
+    }
 
     /// The whitespace a new line inherits from the line at `location`: its own
     /// leading run of spaces and tabs, cut at the caret when the caret is still
@@ -2997,6 +3089,8 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
             return isEditable && commentSyntax != nil
         }
         switch item.action {
+        case #selector(indentLines(_:)), #selector(outdentLines(_:)):
+            return isEditable && !hasMarkedText()
         case #selector(toggleMarkdownBold(_:)), #selector(toggleMarkdownItalic(_:)),
              #selector(toggleMarkdownCode(_:)), #selector(insertMarkdownLink(_:)):
             return isEditable && rendersMarkdown
@@ -3453,6 +3547,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         // The active pair's line takes the place of its column's guide along
         // the rows it runs down.
         let replaced: (x: CGFloat, top: CGFloat, bottom: CGFloat)? = markers == .guides
+            && settings.bracketMatchStyle == .guide
             ? activeScope().flatMap { scope in
                 guard let x = scope.replacedGuideX, let o = scope.geometry.openingRing,
                       let c = scope.geometry.closingRing else { return nil }
@@ -3650,11 +3745,45 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     private(set) var drawnScopeTintsForTesting: [NSRect] = []
     private(set) var drawnScopeTintColoursForTesting: [NSColor] = []
 
+    /// TextKit's enclosing rect supplies the character's advance and its full
+    /// layout row, including when the configured font is proportional.
+    private func scopeBackgroundRects() -> [NSRect] {
+        let endpoints = activeJSXTagMatch.map { [$0.openingAngleRange, $0.closingTerminatorRange] }
+            ?? bracketMatchRanges
+        guard !endpoints.isEmpty, let layoutManager, let container = textContainer,
+              let storage = textStorage else { return [] }
+        let origin = textContainerOrigin
+        var rects: [NSRect] = []
+        for range in endpoints where NSMaxRange(range) <= storage.length
+            && foldingManager?.isCharacterHidden(at: range.location) != true {
+            let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            layoutManager.enumerateEnclosingRects(
+                forGlyphRange: glyphs,
+                withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                in: container
+            ) { rect, _ in rects.append(rect.offsetBy(dx: origin.x, dy: origin.y)) }
+        }
+        return rects
+    }
+
     /// A light wash behind both ends, so the pair is found at a glance —
     /// under the text, over the active line's band. Each is the line's own
     /// colour where it stands.
     private func drawScopeEndTint() {
-        guard let scope = activeScope(), !scope.tints.isEmpty,
+        let settings = Settings.shared
+        if settings.bracketMatchStyle == .background {
+            let tints = scopeBackgroundRects()
+            drawnScopeTintsForTesting = tints
+            drawnScopeTintColoursForTesting = []
+            guard !tints.isEmpty else { return }
+            let color = Theme.hex(settings.bracketMatchBackground)
+            drawnScopeTintColoursForTesting = Array(repeating: color, count: tints.count)
+            color.setFill()
+            for rect in tints { rect.fill() }
+            return
+        }
+        guard settings.bracketMatchStyle == .guide,
+              let scope = activeScope(), !scope.tints.isEmpty,
               let start = Theme.matchLineStart.usingColorSpace(.sRGB),
               let end = Theme.matchLineEnd.usingColorSpace(.sRGB) else {
             drawnScopeTintsForTesting = []
@@ -3727,7 +3856,8 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         scopeLineIdentity = identity
         scopeLineStorage = storage
         scopeLineTextLength = length
-        guard window != nil, identity != nil, let geometry = activeScopeGeometry() else {
+        guard Settings.shared.bracketMatchStyle == .guide,
+              window != nil, identity != nil, let geometry = activeScopeGeometry() else {
             scopeLine?.finishDrawing()
             scopeLine?.isHidden = true
             return

@@ -114,7 +114,7 @@ enum Theme {
         view.subviews.forEach(repaint)
     }
 
-    private static func hex(_ v: UInt32, alpha: CGFloat = 1) -> NSColor {
+    static func hex(_ v: UInt32, alpha: CGFloat = 1) -> NSColor {
         NSColor(srgbRed: CGFloat((v >> 16) & 0xff) / 255.0,
                 green: CGFloat((v >> 8) & 0xff) / 255.0,
                 blue: CGFloat(v & 0xff) / 255.0, alpha: alpha)
