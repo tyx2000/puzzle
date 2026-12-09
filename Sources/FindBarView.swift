@@ -403,10 +403,6 @@ final class FindBarView: FlatView {
             // above stays exact, and Replace All enumerates for itself.
             if matches.count < Self.maxRetainedMatches { matches.append(range) }
         }
-        // A result inside a collapsed block is opened rather than marked in
-        // place: folded text has no glyphs to underline, and a result nobody
-        // can see is not a result.
-        tv.revealFolds(covering: matches)
         if !matches.isEmpty {
             // Start from the match nearest the caret.
             let caret = tv.selectedRange().location
@@ -444,6 +440,7 @@ final class FindBarView: FlatView {
 
     private func select(_ index: Int) {
         guard let tv = textView, matches.indices.contains(index) else { return }
+        tv.revealFolds(covering: [matches[index]])
         // While the bar is on screen the selection stays put. AppKit paints an
         // inactive selection in washed-out grey *over* the match highlight, so
         // seeding a query from ⌘F used to grey out the very match it found.
@@ -460,6 +457,7 @@ final class FindBarView: FlatView {
     /// from there once the bar is gone.
     func finish() {
         guard let textView, matches.indices.contains(current) else { return }
+        textView.revealFolds(covering: [matches[current]])
         textView.setSelectedRange(matches[current])
     }
 

@@ -31,6 +31,13 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     private var lineActivatedURLs: Set<URL> = []
     private var suppressSelectionSideEffects = false
     private var definitionNavigationGeneration = 0
+    private struct NavigationLocation: Equatable {
+        let url: URL
+        let line: Int
+        let column: Int
+    }
+    private var backLocations: [NavigationLocation] = []
+    private var forwardLocations: [NavigationLocation] = []
     private var formatOnSaveGeneration = 0
     private var definitionHoverGeneration = 0
     private var definitionHoverWork: DispatchWorkItem?
@@ -198,7 +205,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.onMarkedTextEnded = { [weak self] in
             guard let self, let doc = self.currentDocument else { return }
             HighlightService.shared.scheduleHighlight(doc)
-            self.scheduleIdleSave(for: doc)
         }
         NotificationCenter.default.addObserver(
             self, selector: #selector(editorWindowResignedKey(_:)),
@@ -208,9 +214,11 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         // pane has no window and nothing is written. That matters because
         // closing a tab may have just asked the user, who answered Don't Save.
         textView.onLostFocus = { [weak self] in
-            self?.codeCompletion?.dismiss()
-            DispatchQueue.main.async {
-                guard let self, self.view.window != nil else { return }
+            guard let self, let document = self.currentDocument else { return }
+            self.codeCompletion?.dismiss()
+            DispatchQueue.main.async { [weak self, weak document] in
+                guard let self, let document, self.view.window != nil,
+                      self.currentDocument === document else { return }
                 self.autosaveIfNeeded()
             }
         }
@@ -224,6 +232,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.onCommandClick = { [weak self] location in
             self?.navigateToDefinition(at: location) ?? false
         }
+        textView.onFoldingChanged = { [weak self] in self?.updateWrappedCodeWidth() }
         textView.onOpenLink = { [weak self] link in self?.openMarkdownLink(link) }
         textView.onEditLink = { [weak self] link in self?.showMarkdownSource(link.fullRange) }
         textView.onShowMarkdownSource = { [weak self] range in self?.showMarkdownSource(range) }
@@ -1294,34 +1303,70 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.scopeStorageDidChange()
     }
 
-    /// Source and diffs keep their hard line breaks. Only rendered Markdown
-    /// follows the reading column; a wide source tab must not leave that
-    /// column (or the next short file) with a stale document width.
+    private(set) var wrapsCode = false
+
+    var hasVisibleTextEditor: Bool { currentDocument != nil && !scrollView.isHidden }
+    var isEditingTextWithoutIME: Bool { hasVisibleTextEditor && !textView.hasMarkedText() }
+
+    var canWrapCode: Bool {
+        guard let document = currentDocument, !scrollView.isHidden else { return false }
+        return !document.isVirtual && !document.isPreviewOnly && !document.isPlaceholder
+            && document.languageSpec?.name != "markdown"
+    }
+
+    func toggleCodeWrapping() {
+        guard canWrapCode, let document = currentDocument else { return }
+        wrapsCode.toggle()
+        configureLineWrapping(for: document)
+        textView.scrollRangeToVisible(textView.selectedRange())
+    }
+
     private func configureLineWrapping(for document: Document) {
         guard let container = textView.textContainer else { return }
-        let wraps = document.languageSpec?.name == "markdown"
-        scrollView.rulersVisible = !wraps
+        let markdown = document.languageSpec?.name == "markdown"
+        let wraps = markdown || (wrapsCode && canWrapCode)
+        scrollView.rulersVisible = !markdown
         scrollView.hasHorizontalScroller = !wraps
         textView.isHorizontallyResizable = !wraps
-        container.widthTracksTextView = wraps
-        textView.readingColumn = wraps ? Theme.markdownColumn() : nil
+        container.widthTracksTextView = markdown
+        textView.readingColumn = markdown ? Theme.markdownColumn() : nil
         scrollView.tile()
         let clip = scrollView.contentView
         let width = max(0, clip.bounds.width - clip.contentInsets.left - clip.contentInsets.right)
         textView.minSize = NSSize(width: width, height: 0)
         textView.setFrameSize(NSSize(width: width, height: textView.frame.height))
         container.containerSize = NSSize(
-            width: wraps ? max(0, width - 2 * textView.textContainerInset.width)
+            width: wraps ? max(1, width - 2 * textView.textContainerInset.width)
                 : CGFloat.greatestFiniteMagnitude,
             height: CGFloat.greatestFiniteMagnitude)
+        updateWrappedCodeWidth()
         textView.sizeToFit()
         clip.scroll(to: NSPoint(x: -clip.contentInsets.left, y: clip.bounds.minY))
         scrollView.reflectScrolledClipView(clip)
     }
 
+    private func updateWrappedCodeWidth() {
+        guard wrapsCode, canWrapCode, let container = textView.textContainer else { return }
+        let clip = scrollView.contentView
+        let openedWidth = clip.bounds.width - clip.contentInsets.left - clip.contentInsets.right
+        let inset = 2 * textView.textContainerInset.width
+        let trailing: CGFloat
+        if !layoutManager.foldedBlockIdentities.isEmpty, let index = currentDocument?.lineIndex {
+            let digits = String(repeating: "8", count: String(index.lineCount).count)
+            trailing = PuzzleTextView.FoldRangeLabel(title: "\(digits)～\(digits)").reservedWidth
+        } else {
+            trailing = 0
+        }
+        let width = max(1, openedWidth - inset - trailing)
+        guard abs(container.containerSize.width - width) > 0.5 else { return }
+        container.containerSize = NSSize(width: width, height: container.containerSize.height)
+        textView.sizeToFit()
+    }
+
     override func viewDidLayout() {
         super.viewDidLayout()
         guard let scrollView, let textView else { return }
+        updateWrappedCodeWidth()
         let clip = scrollView.contentView
         let width = max(0, clip.bounds.width - clip.contentInsets.left - clip.contentInsets.right)
         // NSTextView otherwise shrinks a short source buffer to its last
@@ -1357,6 +1402,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         let url = openURLs[index]
         if url != previousURL {
             formatOnSaveGeneration += 1
+            definitionNavigationGeneration += 1
             markdownLinkSource = nil
             textView.topSlack = 0
             detachSettingsColorPicker()
@@ -1434,6 +1480,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.diffLineNumbers = doc.diffLineNumbers
         textView.updateCodeBlocks(doc.codeBlocks, resetFolds: false)
         layoutManager.restoreFoldedBlockIdentities(foldedBlocks[url] ?? [])
+        updateWrappedCodeWidth()
         presentMarkdown(of: doc)
 
         if !doc.isPDF {
@@ -1710,49 +1757,53 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         activate(index: kept)
     }
 
-    func save() {
+    func save() { formatCurrentDocument(saving: true) }
+
+    func formatDocument() { formatCurrentDocument(saving: false) }
+
+    private func formatCurrentDocument(saving: Bool) {
         guard let doc = currentDocument else { return }
+        if !saving && pendingFormatSaveGeneration == formatOnSaveGeneration { return }
         formatOnSaveGeneration += 1
         let generation = formatOnSaveGeneration
-        idleSaveWork?.cancel()
-        idleSaveWork = nil
         let source = doc.storage.string
-        guard Settings.shared.formatOnSave,
+        guard !saving || Settings.shared.formatOnSave,
               !doc.isVirtual, !doc.isReadOnly, doc.url.isFileURL,
               !isSettingsFile(doc.url),
               source.utf8.count <= CodeFormatter.maximumBytes,
               !textView.hasMarkedText(),
               let launch = CodeFormatter.resolveLaunch(
                   for: doc.url, languageName: doc.languageSpec?.name, projectRoot: repositoryRoot) else {
-            saveCoordinator.save(doc, because: .explicit)
+            if saving { saveCoordinator.save(doc, because: .explicit) }
+            else { NSSound.beep() }
             return
         }
+        pendingFormatSaveGeneration = saving ? generation : nil
         let startRevision = doc.textRevision
         CodeFormatter.format(source, using: launch,
                              workingDirectory: doc.url.deletingLastPathComponent()) { [weak self, weak doc] formatted in
             guard let self, let doc,
                   self.formatOnSaveGeneration == generation,
                   self.currentDocument === doc else { return }
+            self.pendingFormatSaveGeneration = nil
             if doc.textRevision == startRevision,
                !self.textView.hasMarkedText(),
                let formatted, formatted != source {
                 self.applyFormattedText(formatted, to: doc)
             }
-            self.idleSaveWork?.cancel()
-            self.idleSaveWork = nil
-            self.saveCoordinator.save(doc, because: .explicit)
+            if saving { self.saveCoordinator.save(doc, because: .explicit) }
+            else if formatted == nil { NSSound.beep() }
         }
     }
 
     private func applyFormattedText(_ formatted: String, to doc: Document) {
         let oldText = doc.storage.string
         guard let change = CodeFormatter.minimalReplacement(from: oldText, to: formatted) else { return }
-        let selected = textView.selectedRange()
-        let startLine = doc.lineIndex.line(at: selected.location)
-        let startColumn = selected.location - doc.lineIndex.start(ofLine: startLine)
-        let endLocation = NSMaxRange(selected)
-        let endLine = doc.lineIndex.line(at: endLocation)
-        let endColumn = endLocation - doc.lineIndex.start(ofLine: endLine)
+        func position(at offset: Int) -> (line: Int, column: Int) {
+            let line = doc.lineIndex.line(at: offset)
+            return (line, offset - doc.lineIndex.start(ofLine: line))
+        }
+        let positions = textView.editorSelections.map { (position(at: $0.location), position(at: NSMaxRange($0))) }
         let visibleOrigin = scrollView.documentVisibleRect.origin
 
         // Keep formatting in its own undo step so ⌘Z reverts only the format,
@@ -1763,13 +1814,13 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.didChangeText()
 
         let newNS = doc.storage.string as NSString
-        let newStart = CodeFormatter.offset(
-            forLine: startLine, column: startColumn, in: doc.lineIndex, text: newNS)
-        let newEnd = selected.length > 0
-            ? max(newStart, CodeFormatter.offset(
-                forLine: endLine, column: endColumn, in: doc.lineIndex, text: newNS))
-            : newStart
-        textView.setSelectedRange(NSRange(location: newStart, length: newEnd - newStart))
+        textView.setEditorSelections(positions.map { start, end in
+            let newStart = CodeFormatter.offset(
+                forLine: start.line, column: start.column, in: doc.lineIndex, text: newNS)
+            let newEnd = CodeFormatter.offset(
+                forLine: end.line, column: end.column, in: doc.lineIndex, text: newNS)
+            return NSRange(location: newStart, length: max(0, newEnd - newStart))
+        })
         let docHeight = scrollView.documentView?.bounds.height ?? 0
         let clipHeight = scrollView.contentView.bounds.height
         let maxY = max(0, docHeight - clipHeight)
@@ -1787,7 +1838,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// rather than throwing a modal at someone who has already looked away.
     /// Explicit Save writes the current buffer; closing can ask about a conflict.
     func autosaveIfNeeded() {
-        idleSaveWork?.cancel()
         // Virtual buffers are excluded here and only here: leaving a diff tab
         // is not a reason to replay it into a source file. Closing one is.
         guard let document = currentDocument, !document.isVirtual else { return }
@@ -1839,26 +1889,87 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         onCaretPositionChanged?(position)
     }
 
-    func jumpToLine(_ line: Int, column: Int? = nil) {
-        // Through the document's line index: enumerating by lines walked the
-        // whole file, which on a minified bundle — one line, megabytes long —
-        // stalled every jump for hundreds of milliseconds.
-        let length = textView.textStorage?.length ?? 0
-        guard let index = currentDocument?.lineIndex else { return }
-        let location = index.start(ofLine: line)
-        let nextLine = line + 1 <= index.lineCount ? index.start(ofLine: line + 1) : length
-        let lineLength = max(0, nextLine - location - (nextLine > location ? 1 : 0))
-        // A column past the end of the line lands at its end rather than
-        // spilling into the next one.
-        let offset = column.map { min(max(0, $0 - 1), lineLength) } ?? 0
-        let target = NSRange(location: min(location + offset, length), length: 0)
+    func jumpToLine(_ line: Int, column: Int? = nil, in url: URL? = nil) {
+        guard let url = url ?? currentURL else { return }
+        navigate(to: NavigationLocation(url: url, line: line, column: max(1, column ?? 1)))
+    }
+
+    private var navigationLocation: NavigationLocation? {
+        guard let document = currentDocument, !document.isPreviewOnly, !scrollView.isHidden else { return nil }
+        let index = document.lineIndex
+        let caret = textView.selectedRange().location
+        let line = index.line(at: caret)
+        return NavigationLocation(url: document.url, line: line, column: caret - index.start(ofLine: line) + 1)
+    }
+
+    var canGoBack: Bool { !backLocations.isEmpty }
+    var canGoForward: Bool { !forwardLocations.isEmpty }
+
+    func goBack() { stepNavigation(backward: true) }
+    func goForward() { stepNavigation(backward: false) }
+
+    private func stepNavigation(backward: Bool) {
+        let origin = navigationLocation
+        while let target = backward ? backLocations.popLast() : forwardLocations.popLast() {
+            guard target != origin, showNavigationLocation(target) else { continue }
+            if let origin {
+                if backward { forwardLocations.append(origin) }
+                else { backLocations.append(origin) }
+            }
+            return
+        }
+    }
+
+    private func navigate(to target: NavigationLocation) {
+        let origin = navigationLocation
+        guard showNavigationLocation(target), let origin, origin != navigationLocation else { return }
+        if backLocations.last != origin { backLocations.append(origin) }
+        if backLocations.count > 100 { backLocations.removeFirst() }
+        forwardLocations.removeAll()
+    }
+
+    private func showNavigationLocation(_ location: NavigationLocation) -> Bool {
+        if location.url != currentURL {
+            guard openURLs.contains(location.url) || FileManager.default.fileExists(atPath: location.url.path)
+            else { return false }
+            open(url: location.url)
+        }
+        guard let document = currentDocument, document.url == location.url,
+              !document.isPreviewOnly, !scrollView.isHidden else { return false }
+        let offset = CodeFormatter.offset(forLine: location.line, column: location.column - 1,
+                                         in: document.lineIndex, text: document.storage.mutableString)
+        let target = NSRange(location: offset, length: 0)
+        textView.revealFolds(covering: [target])
         textView.searchResultLineLocation = nil
-        if let url = currentURL { lineActivatedURLs.insert(url) }
-        textView.showsCurrentLineBand = currentDocument?.languageSpec?.name != "markdown"
+        lineActivatedURLs.insert(document.url)
+        textView.showsCurrentLineBand = document.languageSpec?.name != "markdown"
         textView.setSelectedRange(target)
         textView.scrollRangeToVisible(target)
         view.window?.makeFirstResponder(textView)
         scheduleInlineBlame()
+        return true
+    }
+
+    func goToDefinition() {
+        guard isEditingTextWithoutIME else { return }
+        if !navigateToDefinition(at: textView.selectedRange().location) { NSSound.beep() }
+    }
+
+    func goToMatchingBracket() {
+        guard isEditingTextWithoutIME, let doc = currentDocument,
+              let destination = textView.matchingBracketDestination() else {
+            NSSound.beep()
+            return
+        }
+        let index = doc.lineIndex
+        let line = index.line(at: destination)
+        jumpToLine(line, column: destination - index.start(ofLine: line) + 1)
+    }
+
+    func triggerCodeCompletion() {
+        guard isEditingTextWithoutIME else { return }
+        _ = view.window?.makeFirstResponder(textView)
+        if codeCompletion?.trigger() != true { NSSound.beep() }
     }
 
     @discardableResult
@@ -1877,30 +1988,23 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         }
         definitionNavigationGeneration += 1
         let generation = definitionNavigationGeneration
+        let revision = document.textRevision
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let destination = DefinitionNavigator.resolve(
                 text: source, sourceURL: sourceURL, projectRoot: root,
                 utf16Location: location)
             DispatchQueue.main.async {
-                guard let self, self.definitionNavigationGeneration == generation else { return }
+                guard let self, self.definitionNavigationGeneration == generation,
+                      self.currentDocument === document, document.textRevision == revision else { return }
                 guard let destination else {
                     NSSound.beep()
                     return
                 }
-                self.open(url: destination.url)
-                guard self.currentURL == destination.url else { return }
-                let length = self.textView.string.utf16.count
-                let target = NSRange(location: min(destination.utf16Location, length), length: 0)
-                self.selections[destination.url] = target
-                self.lineActivatedURLs.insert(destination.url)
-                self.textView.showsCurrentLineBand = self.currentDocument?.languageSpec?.name
-                    != "markdown"
-                self.suppressSelectionSideEffects = true
-                self.textView.setSelectedRange(target)
-                self.suppressSelectionSideEffects = false
-                self.textView.scrollRangeToVisible(target)
-                self.view.window?.makeFirstResponder(self.textView)
-                self.scheduleInlineBlame()
+                let target = DocumentStore.shared.document(for: destination.url)
+                let offset = min(destination.utf16Location, target.storage.length)
+                let index = target.lineIndex
+                let line = index.line(at: offset)
+                self.jumpToLine(line, column: offset - index.start(ofLine: line) + 1, in: destination.url)
             }
         }
         return true
@@ -2210,8 +2314,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         let composing = textView.hasMarkedText()
         if composing {
             HighlightService.shared.cancelPending(for: doc.url)
-            idleSaveWork?.cancel()
-            idleSaveWork = nil
         } else {
             HighlightService.shared.scheduleHighlight(doc)
         }
@@ -2225,37 +2327,9 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.refreshBracketMatches()
         textView.refreshSettingsColorSwatches()
         scheduleGitLineChanges()
-        if !composing {
-            scheduleIdleSave(for: doc)
-        }
         if doc.isSVG { scheduleSVGRender(for: doc) }
         codeCompletion?.textDidChange(doc)
         reportCaretPosition(in: doc)
-    }
-
-    /// Write the buffer once the typing stops.
-    ///
-    /// Focus changes and ⌘S still save; this covers the case neither of them
-    /// does — a long editing session in one window, where the file on disk
-    /// stays as it was when the tab was opened.
-    ///
-    /// The document is captured rather than looked up when the timer fires: by
-    /// then the pane may be showing a different tab, and the buffer that was
-    /// edited is the one that has to be written.
-    private func scheduleIdleSave(for document: Document) {
-        idleSaveWork?.cancel()
-        // Diff buffers are excluded here for the same reason `autosaveIfNeeded`
-        // excludes them: pausing is not a decision to replay a diff into a
-        // source file. Closing the tab, or ⌘S, is.
-        guard document.isModified, !document.isReadOnly, !document.isVirtual else { return }
-        let work = DispatchWorkItem { [weak self, weak document] in
-            guard let self, let document else { return }
-            // The same reason as the focus-change save: the user is still at
-            // the keyboard, so nothing interrupts them.
-            self.saveCoordinator.save(document, because: .leaving)
-        }
-        idleSaveWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleSaveDelay, execute: work)
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
@@ -2347,6 +2421,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         reloadTabs()
         guard document.url == currentURL else { return }
         gitChangePopover?.close()
+        textView.clearAdditionalSelections()
 
         let location = min(textView.selectedRange().location, document.storage.length)
         suppressSelectionSideEffects = true
@@ -2390,13 +2465,13 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         guard document.url == currentURL else { return }
         gitChangePopover?.close()
         // Every range the find bar holds was measured in the old text.
+        textView.clearAdditionalSelections()
         findBar.invalidateMatches()
         clearInlineBlameRequest()
         document.updateJSXTagMatches([])
         textView.refreshBracketMatches()
         textView.refreshSettingsColorSwatches()
         scheduleGitLineChanges()
-        scheduleIdleSave(for: document)
         if document.isSVG { scheduleSVGRender(for: document) }
         textView.needsDisplay = true
         scrollView.verticalRulerView?.needsDisplay = true
@@ -2740,6 +2815,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     @objc private func editorWindowResignedKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === textView.window else { return }
         codeCompletion?.dismiss()
+        autosaveIfNeeded()
     }
 
     // MARK: - Inline blame
@@ -2749,6 +2825,8 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         didSet {
             refreshGitLineChanges()
             if repositoryRoot != oldValue {
+                backLocations.removeAll()
+                forwardLocations.removeAll()
                 codeCompletion?.activate(currentDocument, projectRoot: repositoryRoot)
             }
         }
@@ -2777,7 +2855,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     private var gitBaseline: [String]?
     private var gitBaselineURL: URL?
     private var liveMarkWork: DispatchWorkItem?
-    private var idleSaveWork: DispatchWorkItem?
+    private var pendingFormatSaveGeneration: Int?
     /// The one place that decides when a buffer is written and what it asks.
     private lazy var saveCoordinator: DocumentSaveCoordinator = {
         let coordinator = DocumentSaveCoordinator()
@@ -2787,16 +2865,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// Long enough that a burst of typing is one diff, short enough that the
     /// ribbon appears while the line is still the one being written.
     static let liveMarkDelay: TimeInterval = 0.25
-    /// How long the typing has to stop before the buffer is written.
-    ///
-    /// One second, which is what VS Code writes on (`files.autoSaveDelay`) and
-    /// what Zed's `after_delay` is usually set to. Shorter turns a pause mid
-    /// sentence into a write; much longer and the file on disk lags behind what
-    /// the user is looking at, which is the thing autosave exists to prevent.
-    /// JetBrains' 15 seconds is the outlier, and it leans on save-on-focus-loss
-    /// the way this editor did before this.
-    static let idleSaveDelay: TimeInterval = 1
-
     private var blameWork: DispatchWorkItem?
     private var blameGeneration = 0
     private var requestedBlameKey: String?

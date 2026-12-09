@@ -14,8 +14,7 @@ protocol DocumentSaveHost: AnyObject {
 
 /// Where the decision to write a buffer lives.
 ///
-/// Six ways in — ⌘S, leaving the buffer, the typing stopping, closing a tab,
-/// closing a window, quitting the app — and they differ in exactly two ways:
+/// Saving explicitly, leaving the buffer, and closing it differ in two ways:
 /// whether anyone is looking, and whether the user has just chosen this buffer
 /// over the version on disk. Everything else about writing is the same, so it
 /// is written here once rather than at each door.
@@ -32,8 +31,8 @@ final class DocumentSaveCoordinator {
         /// ⌘S. The user picked this buffer and is watching, so a change on disk
         /// is a question to put to them and a failure is an alert.
         case explicit
-        /// Leaving the buffer — another tab, another window, another app — or
-        /// the typing stopping. Silent by design: a write that cannot go
+        /// Leaving the buffer — another tab, another window, or another app.
+        /// Silent by design: a write that cannot go
         /// through leaves the document dirty and says nothing, because the
         /// person it would ask has already looked away.
         case leaving

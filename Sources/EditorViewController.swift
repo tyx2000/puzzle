@@ -512,15 +512,25 @@ final class EditorViewController: NSViewController {
         onActiveDocumentChanged?(pane?.currentURL)
     }
     func save() { pane?.save() }
-    /// The open buffer, for the window going inactive.
-    func autosaveAll() { pane?.autosaveIfNeeded() }
-
+    func formatDocument() { pane?.formatDocument() }
+    func triggerCodeCompletion() { pane?.triggerCodeCompletion() }
+    func goToDefinition() { pane?.goToDefinition() }
+    func goToMatchingBracket() { pane?.goToMatchingBracket() }
+    func goBack() { pane?.goBack() }
+    func goForward() { pane?.goForward() }
+    var hasVisibleTextEditor: Bool { pane?.isEditingTextWithoutIME == true }
+    var isTerminalFocused: Bool { activeTerminal != nil && view.window?.firstResponder === activeTerminal }
+    var canGoBack: Bool { pane?.canGoBack == true }
+    var canGoForward: Bool { pane?.canGoForward == true }
+    var wrapsCode: Bool { pane?.wrapsCode == true }
+    var canWrapCode: Bool { pane?.canWrapCode == true }
+    func toggleCodeWrapping() { pane?.toggleCodeWrapping() }
     /// Show the in-file find bar, optionally pre-filled.
     func showFindBar(seed: String? = nil, replacing: Bool = false) {
         pane?.showFindBar(seed: seed, replacing: replacing)
     }
-    func jumpToLine(_ line: Int, column: Int? = nil) {
-        pane?.jumpToLine(line, column: column)
+    func jumpToLine(_ line: Int, column: Int? = nil, in url: URL? = nil) {
+        pane?.jumpToLine(line, column: column, in: url)
     }
 
     /// Whether there is a document to act on (⌘L has nothing to do without).

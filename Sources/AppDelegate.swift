@@ -455,6 +455,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Assembled separately from being installed so the arrangement can be
     /// checked without taking over the running application's menu bar.
     private func buildMainMenu() -> NSMenu {
+        @discardableResult
+        func command(_ title: String, _ action: Selector, _ key: String = "",
+                     _ modifiers: NSEvent.ModifierFlags = [.command], in menu: NSMenu) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = modifiers
+            menu.addItem(item)
+            return item
+        }
         let mainMenu = NSMenu()
 
         let appMenuItem = NSMenuItem()
@@ -542,6 +550,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                          action: #selector(PuzzleTextView.indentLines(_:)), keyEquivalent: "]")
         editMenu.addItem(withTitle: "Outdent Lines",
                          action: #selector(PuzzleTextView.outdentLines(_:)), keyEquivalent: "[")
+        command("Move Lines Up", #selector(PuzzleTextView.moveLinesUp(_:)), "\u{F700}", [.option], in: editMenu)
+        command("Move Lines Down", #selector(PuzzleTextView.moveLinesDown(_:)), "\u{F701}", [.option], in: editMenu)
+        command("Insert Line Above", #selector(PuzzleTextView.insertLineAbove(_:)), "\r", [.command, .shift], in: editMenu)
+        command("Select Next Occurrence", #selector(PuzzleTextView.selectNextOccurrence(_:)),
+                "d", [.command, .shift], in: editMenu)
+        command("Add Cursor Above", #selector(PuzzleTextView.addCursorAbove(_:)), "\u{F700}",
+                [.command, .option], in: editMenu)
+        command("Add Cursor Below", #selector(PuzzleTextView.addCursorBelow(_:)), "\u{F701}",
+                [.command, .option], in: editMenu)
+        command("Format Document", #selector(WorkspaceWindowController.formatDocument(_:)),
+                "f", [.option, .shift], in: editMenu)
+        command("Trigger Code Completion", #selector(WorkspaceWindowController.triggerCodeCompletion(_:)),
+                " ", [.control, .shift], in: editMenu)
         editMenu.addItem(.separator())
         // Markdown formatting. ⌘B is the sidebar's, as in Zed, so bold takes
         // ⇧⌘B; the others are what every editor uses.
@@ -570,6 +591,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         editMenu.addItem(withTitle: "Go to Line…",
                          action: #selector(WorkspaceWindowController.goToLine(_:)),
                          keyEquivalent: "l")
+        command("Go to Definition", #selector(WorkspaceWindowController.goToDefinition(_:)),
+                "\u{F70F}", [], in: editMenu)
+        command("Go to Matching Bracket", #selector(WorkspaceWindowController.goToMatchingBracket(_:)),
+                "\\", [.command, .shift], in: editMenu)
+        command("Go Back", #selector(WorkspaceWindowController.goBack(_:)),
+                "\u{F702}", [.command, .option], in: editMenu)
+        command("Go Forward", #selector(WorkspaceWindowController.goForward(_:)),
+                "\u{F703}", [.command, .option], in: editMenu)
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Find in Folder…",
                          action: #selector(WorkspaceWindowController.findInFolder(_:)), keyEquivalent: "F")
@@ -578,6 +607,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let viewMenuItem = NSMenuItem()
         mainMenu.addItem(viewMenuItem)
         let viewMenu = NSMenu(title: "View")
+        command("Soft Wrap Code", #selector(WorkspaceWindowController.toggleCodeWrapping(_:)),
+                "z", [.option], in: viewMenu)
+        let foldingItem = NSMenuItem(title: "Code Folding", action: nil, keyEquivalent: "")
+        let foldingMenu = NSMenu(title: "Code Folding")
+        command("Fold All", #selector(PuzzleTextView.foldAllCodeBlocks(_:)), "0",
+                [.command, .option], in: foldingMenu)
+        command("Unfold All", #selector(PuzzleTextView.unfoldAllCodeBlocks(_:)), "]",
+                [.command, .option], in: foldingMenu)
+        foldingMenu.addItem(.separator())
+        for level in 1...9 {
+            command("Fold Level \(level)", #selector(PuzzleTextView.foldCodeBlocksAtLevel(_:)),
+                    in: foldingMenu).tag = level
+        }
+        foldingItem.submenu = foldingMenu
+        viewMenu.addItem(foldingItem)
+        viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "Show Files",
                          action: #selector(WorkspaceWindowController.showFiles(_:)), keyEquivalent: "1")
         viewMenu.addItem(withTitle: "Show Search",

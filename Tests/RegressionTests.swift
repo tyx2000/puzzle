@@ -75,6 +75,12 @@ enum RegressionTests {
             print("Animated background regression tests passed (10)")
             return
         }
+        if CommandLine.arguments.contains("--fold-range-regressions") {
+            try testFoldRangeMarkers()
+            try testBracketMatchBackground()
+            print("Fold range and active indent guide regression tests passed")
+            return
+        }
         if CommandLine.arguments.contains("--scope-drawing-regressions") {
             try testActivePairTintedAndLined()
             try testBracketMatchSettings()
@@ -111,6 +117,15 @@ enum RegressionTests {
         if CommandLine.arguments.contains("--line-editing-regressions") {
             try testLineEditingShortcuts()
             print("Line editing regression tests passed")
+            return
+        }
+        if CommandLine.arguments.contains("--editor-workflow-regressions") {
+            try testAutosaveOnFocusChange()
+            try testLineEditingShortcuts()
+            try testEditorNavigationAndWrapping()
+            try testDefinitionNavigation()
+            try testFormatOnSave()
+            print("Editor workflow regression tests passed")
             return
         }
         if CommandLine.arguments.contains("--project-history-regressions") {
@@ -294,6 +309,7 @@ enum RegressionTests {
         try testActivePairTintedAndLined()
         try testBracketMatchSettings()
         try testBracketMatchBackground()
+        try testFoldRangeMarkers()
         try testActivePairRunsDownTheGuide()
         try testActivePairIsOneFlowingLine()
         try testActivePairDrawsInOneStroke()
@@ -477,6 +493,7 @@ enum RegressionTests {
         try testStatusMatchesPorcelainV1()
         try testAutosaveOnFocusChange()
         try testLineEditingShortcuts()
+        try testEditorNavigationAndWrapping()
         try testGitMarksFollowUnsavedEdits()
         try testGutterWidthFollowsLineCount()
         try testSideBySideDiff()
@@ -599,11 +616,17 @@ enum RegressionTests {
         }
         try expect(typeTitles[0].hasPrefix("uint"), "case-insensitive matches ranked before uint")
         try expect(window.firstResponder === editor, "the completion popup took editor focus")
+        try key(53, "\u{1B}")
+        try expect(popup() == nil, "Escape did not dismiss completion")
+        pane.triggerCodeCompletion()
+        let reopenedTypePopup = try awaitPopup(for: "manually triggered uint")
+        try expect(titles(in: reopenedTypePopup).contains(where: { $0.hasPrefix("uint16_t") }),
+                   "manual completion lost the current prefix")
         try key(125, "\u{f701}")
-        try expect(typePopup.selectedRow == 1, "down arrow did not move selection")
+        try expect(reopenedTypePopup.selectedRow == 1, "down arrow did not move selection")
         try key(126, "\u{f700}")
         for _ in 0..<typeRow { try key(125, "\u{f701}") }
-        try expect(typePopup.selectedRow == typeRow, "arrow keys did not select the candidate")
+        try expect(reopenedTypePopup.selectedRow == typeRow, "arrow keys did not select the candidate")
         try key(48, "\t")
         try expect(editor.string.contains("/* 😀 */ uint16_t\n") && popup() == nil,
                    "Tab did not replace the prefix without adding a space")
@@ -1342,6 +1365,14 @@ enum RegressionTests {
         let unformattedOnDisk = try String(contentsOf: tsPath, encoding: .utf8)
         try expect(unformattedOnDisk == messyTS,
                    "format_on_save=false should save without formatting")
+
+        pane.formatDocument()
+        try expect(waitFor({ doc.storage.string == formattedTS }) && pane.isModifiedForTesting,
+                   "Format Document did not format the buffer with format-on-save off")
+        let diskAfterManualFormat = try String(contentsOf: tsPath, encoding: .utf8)
+        try expect(diskAfterManualFormat == messyTS, "Format Document wrote the file")
+        doc.undoManager.undo()
+        try expect(doc.storage.string == messyTS, "manual format did not undo separately")
 
         // 4c. Editing while async formatting is in flight discards stale formatted text.
         Settings.shared.formatOnSave = true
@@ -2952,6 +2983,21 @@ enum RegressionTests {
         try expect(componentDestination?.url.resolvingSymlinksInPath()
                    == buttonURL.resolvingSymlinksInPath(),
                    "Command-click did not find a component declaration in the project: \(String(describing: componentDestination))")
+
+        let pane = EditorPaneViewController()
+        _ = pane.view
+        defer { pane.prepareForClose() }
+        pane.repositoryRoot = root
+        pane.open(url: appURL)
+        pane.setCaretForTesting(componentUsage + 2)
+        pane.goToDefinition()
+        try expect(waitFor({ pane.textForTesting == buttonText }),
+                   "keyboard definition navigation did not open the target file")
+        try expect(pane.caretLocationForTesting == (buttonText as NSString).range(of: "Button").location,
+                   "definition navigation did not select the symbol's position")
+        pane.goBack()
+        try expect(pane.textForTesting == appText && pane.caretLocationForTesting == componentUsage + 2,
+                   "navigation back did not restore the definition lookup origin")
     }
 
     private static func testRemoteConfigurationAndPushSelection() throws {
@@ -5441,6 +5487,14 @@ enum RegressionTests {
             let expectedColor = Theme.hex(customColor)
             try expect(text.drawnScopeTintColoursForTesting == [expectedColor, expectedColor],
                        "both endpoints should use the saved colour")
+            let accent = text.drawnActiveIndentGuidesForTesting
+            if offset == block {
+                try expect(accent.count == 1 && accent[0].width == 1
+                            && accent[0].minX == text.indentGuideX(columns: 0),
+                           "only the block body's existing 1pt guide should be shaded: \(accent)")
+            } else {
+                try expect(accent.isEmpty, "an inline pair shaded an indent guide")
+            }
             for (range, rect) in zip(text.bracketMatchRanges, tints) {
                 let glyph = layout.glyphIndexForCharacter(at: range.location)
                 let row = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
@@ -5459,10 +5513,108 @@ enum RegressionTests {
         settings.bracketMatchStyle = .none
         try draw()
         try expect(!text.scopeLineForTesting.visible && text.drawnScopeTintsForTesting.isEmpty
+                    && text.drawnActiveIndentGuidesForTesting.isEmpty
                     && text.drawnReadingAidsForTesting.guides == guides,
                    "none mode kept a match decoration or removed an indent guide")
         settings.bracketMatchStyle = .guide
         try expect(text.scopeLineForTesting.visible, "returning to guide mode did not restore the same pair")
+    }
+
+    private static func testFoldRangeMarkers() throws {
+        let settings = Settings.shared
+        let originalStyle = settings.bracketMatchStyle
+        defer { settings.bracketMatchStyle = originalStyle }
+        settings.bracketMatchStyle = .background
+
+        let directory = try temporaryDirectory("fold-range")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("Folded.swift")
+        let source = "func outer() {\r\n    if ready {\r\n        work()\r\n    }\r\n"
+            + (5...99).map { "    work(\($0))\r\n" }.joined()
+            + "}\r\nfunc following() {}\r\n"
+        try source.write(to: file, atomically: true, encoding: .utf8)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 260),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let pane = EditorPaneViewController()
+        window.contentViewController = pane
+        window.setContentSize(NSSize(width: 440, height: 260))
+        defer {
+            pane.prepareForClose()
+            window.close()
+        }
+        pane.open(url: file)
+        pane.jumpToLine(1)
+        let text = pane.textViewForTesting
+        let blocks = CodeBlockAnalyzer.analyze(source, language: "swift")
+        text.updateCodeBlocks(blocks, resetFolds: true)
+        let outer = blocks[0]
+        let inner = blocks[1]
+
+        func render() throws {
+            pane.view.layoutSubtreeIfNeeded()
+            if let container = text.textContainer { text.layoutManager?.ensureLayout(for: container) }
+            let area = pane.view.bounds
+            guard let rep = pane.view.bitmapImageRepForCachingDisplay(in: area) else {
+                throw Failure(description: "could not render the folded pane in \(area)")
+            }
+            pane.view.cacheDisplay(in: area, to: rep)
+        }
+        func click(_ marker: PuzzleTextView.FoldRangeMarker) throws {
+            let location = text.convert(NSPoint(x: marker.bounds.midX, y: marker.bounds.midY), to: nil)
+            guard let event = NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 1) else {
+                throw Failure(description: "could not create a fold marker click")
+            }
+            text.mouseDown(with: event)
+        }
+
+        text.toggleFold(inner)
+        pane.setCaretForTesting(outer.openerLocation)
+        text.refreshBracketMatches()
+        try render()
+        guard let unfoldedCell = text.drawnScopeTintsForTesting.first else {
+            throw Failure(description: "the unfolded brace has no background")
+        }
+        text.toggleFold(outer)
+        try render()
+        var markers = text.foldRangeMarkers(in: text.visibleRect)
+        try expect(markers.map(\.label.title) == ["2～100"],
+                   "the outer marker should show the actual hidden CRLF range")
+        let foldedCells = text.drawnScopeTintsForTesting
+        try expect(foldedCells.count == 1
+                    && abs(foldedCells[0].width - unfoldedCell.width) < 0.01
+                    && foldedCells[0].height == unfoldedCell.height
+                    && foldedCells[0].maxX < markers[0].bounds.minX,
+                   "the folded brace's background extended into the range marker: \(foldedCells)")
+        try click(markers[0])
+        try render()
+        markers = text.foldRangeMarkers(in: text.visibleRect)
+        try expect(!text.isFolded(outer) && text.isFolded(inner) && markers.map(\.label.title) == ["3～4"],
+                   "clicking the outer marker did not preserve the nested fold")
+        try expect(text.string == source && !pane.isModifiedForTesting,
+                   "unfolding modified the document")
+
+        let longFile = directory.appendingPathComponent("Long.swift")
+        let longSource = "func " + String(repeating: "x", count: 140) + "() {\n    work()\n}\n"
+        try longSource.write(to: longFile, atomically: true, encoding: .utf8)
+        pane.open(url: longFile)
+        let longBlocks = CodeBlockAnalyzer.analyze(longSource, language: "swift")
+        text.updateCodeBlocks(longBlocks, resetFolds: true)
+        text.toggleFold(longBlocks[0])
+        try render()
+        let scroll = pane.scrollViewForTesting
+        let clip = scroll.contentView
+        clip.scroll(to: NSPoint(x: text.bounds.maxX - clip.bounds.width, y: clip.bounds.minY))
+        scroll.reflectScrolledClipView(clip)
+        try render()
+        let atEnd = text.foldRangeMarkers(in: text.visibleRect)
+        try expect(atEnd.map(\.label.title) == ["2～3"]
+                    && atEnd.first.map { text.visibleRect.contains($0.bounds) } == true,
+                   "the longest folded header did not reserve space for its whole marker")
+        try click(atEnd[0])
+        try expect(!text.isFolded(longBlocks[0]), "the scrolled marker did not expand its own fold")
     }
 
     /// The active pair's line stands in for its block's indent guide: that
@@ -17604,34 +17756,21 @@ enum RegressionTests {
                    "losing focus did not save the file: \(onDisk.debugDescription)")
         field.removeFromSuperview()
 
-        // Typing and then stopping writes the buffer on its own: neither ⌘S nor
-        // a focus change is needed, which is the case a long session in one
-        // window used to miss entirely.
+        // A pause while the editor has focus keeps the edit in the buffer.
         pane.activate(index: 1)
+        try expect(pane.focusEditorForTesting(), "the editor could not regain focus")
         pane.setCaretForTesting(0)
         pane.insertTextForTesting("IDLE ")
+        RunLoop.main.run(until: Date().addingTimeInterval(1.4))
         onDisk = try String(contentsOf: second, encoding: .utf8)
-        try expect(onDisk == "AGAIN second\n",
-                   "the buffer was written before the typing stopped: "
-                     + "\(onDisk.debugDescription)")
-        RunLoop.main.run(until: Date().addingTimeInterval(
-            EditorPaneViewController.idleSaveDelay + 0.4))
-        onDisk = try String(contentsOf: second, encoding: .utf8)
-        try expect(onDisk == "IDLE AGAIN second\n",
-                   "the idle save did not write the file: \(onDisk.debugDescription)")
-        try expect(!pane.isModifiedForTesting,
-                   "the buffer is still dirty after the idle save")
-        try expect(EditorPaneViewController.idleSaveDelay <= 2,
-                   "the idle save waits \(EditorPaneViewController.idleSaveDelay)s, "
-                     + "long enough for the file on disk to lag behind the screen")
+        try expect(onDisk == "AGAIN second\n" && pane.isModifiedForTesting,
+                   "a pause while focused saved the file: \(onDisk.debugDescription)")
 
-        // Leaving the window writes every pane's buffer — what
-        // `windowDidResignKey` calls when the user clicks another window or
-        // switches apps.
+        // AppKit posts this when the user switches windows or apps.
         pane.activate(index: 1)
         pane.setCaretForTesting(0)
         pane.insertTextForTesting("LEFT ")
-        editor.autosaveAll()
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
         onDisk = try String(contentsOf: second, encoding: .utf8)
         try expect(onDisk == "LEFT IDLE AGAIN second\n",
                    "leaving the window did not save: \(onDisk.debugDescription)")
@@ -17651,6 +17790,124 @@ enum RegressionTests {
                    "autosave overwrote a file that changed on disk: \(onDisk.debugDescription)")
         try expect(pane.isModifiedForTesting,
                    "the buffer was marked saved even though nothing was written")
+    }
+
+    private static func testEditorNavigationAndWrapping() throws {
+        let root = try temporaryDirectory("editor-navigation")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = """
+        func first() {
+            if true {
+                print("needle")
+            }
+        }
+        func second() {
+            print("needle")
+        }
+        """ + "\n// " + String(repeating: "long code ", count: 120)
+        let first = root.appendingPathComponent("first.swift")
+        let second = root.appendingPathComponent("second.swift")
+        try Data(source.utf8).write(to: first)
+        try Data("let other = 1\n".utf8).write(to: second)
+        let pane = EditorPaneViewController()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentViewController = pane
+        defer { pane.prepareForClose(); window.close() }
+        pane.open(url: first)
+        window.layoutIfNeeded()
+
+        let editor = pane.textViewForTesting
+        let firstMatch = (source as NSString).range(of: "needle")
+        let secondMatch = (source as NSString).range(of: "needle", options: .backwards)
+        editor.foldCodeBlocks(atLevel: 2)
+        try expect(pane.isCharacterHiddenForTesting(firstMatch.location)
+                   && !pane.isCharacterHiddenForTesting(secondMatch.location),
+                   "folding level two did not isolate the nested block")
+        editor.foldAllCodeBlocks(nil)
+        try expect(pane.isCharacterHiddenForTesting(secondMatch.location),
+                   "Fold All left a top-level block open")
+        pane.jumpToLine(3)
+        try expect(!pane.isCharacterHiddenForTesting(firstMatch.location)
+                   && pane.isCharacterHiddenForTesting(secondMatch.location),
+                   "jumping to a hidden line did not open just its enclosing folds")
+        let previous = pane.caretLocationForTesting
+        pane.jumpToLine(1, column: 5, in: second)
+        try expect(pane.caretLocationForTesting == 4 && pane.textForTesting != source,
+                   "the cross-file jump did not reach its column")
+        pane.goBack()
+        try expect(pane.textForTesting == source && pane.caretLocationForTesting == previous,
+                   "navigation back did not restore the first file and caret")
+        pane.goForward()
+        try expect(pane.caretLocationForTesting == 4 && pane.textForTesting != source,
+                   "navigation forward did not restore the second file and caret")
+        pane.goBack()
+
+        editor.foldAllCodeBlocks(nil)
+        pane.setCaretForTesting(0)
+        pane.findBarForTesting.setQuery("needle")
+        try expect(!pane.isCharacterHiddenForTesting(firstMatch.location)
+                   && pane.isCharacterHiddenForTesting(secondMatch.location),
+                   "find opened a fold for an inactive match")
+        pane.findBarForTesting.goToNextMatch()
+        try expect(!pane.isCharacterHiddenForTesting(secondMatch.location),
+                   "advancing find did not open the new current match's fold")
+        editor.unfoldAllCodeBlocks()
+        let opener = (source as NSString).range(of: "{").location
+        pane.setCaretForTesting(opener)
+        pane.goToMatchingBracket()
+        try expect(pane.caretLocationForTesting > opener
+                   && (source as NSString).character(at: pane.caretLocationForTesting) == 0x7D,
+                   "matching-bracket navigation did not reach the closer")
+
+        guard let container = editor.textContainer, let layout = editor.layoutManager else {
+            throw Failure(description: "the wrapping fixture has no text layout")
+        }
+        let startOfLongLine = (source as NSString).range(of: "// long").location
+        let endOfLongLine = (source as NSString).length - 1
+        func longLineFragmentDistance() -> CGFloat {
+            layout.ensureLayout(for: container)
+            let start = layout.glyphIndexForCharacter(at: startOfLongLine)
+            let end = layout.glyphIndexForCharacter(at: endOfLongLine)
+            return layout.lineFragmentRect(forGlyphAt: end, effectiveRange: nil).minY
+                - layout.lineFragmentRect(forGlyphAt: start, effectiveRange: nil).minY
+        }
+        try expect(longLineFragmentDistance() == 0, "the long line wrapped before toggling soft wrap")
+        pane.toggleCodeWrapping()
+        try expect(longLineFragmentDistance() > 0 && pane.showsLineNumbersForTesting
+                   && !pane.scrollViewForTesting.hasHorizontalScroller,
+                   "soft wrap did not reflow the long line with the line number gutter visible")
+        pane.toggleCodeWrapping()
+        let unwrapped = longLineFragmentDistance()
+        let hasScroller = pane.scrollViewForTesting.hasHorizontalScroller
+        try expect(unwrapped == 0 && hasScroller,
+                   "disabling soft wrap left a \(unwrapped)pt fragment gap and scroller=\(hasScroller)")
+
+        // Bracket jump immediately after `{` (`{|`) must jump to `}`, not step back onto `{`.
+        let bracketTV = PuzzleTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 120))
+        bracketTV.string = "func f() {\n    let x = 1\n}\n"
+        let openBrace = (bracketTV.string as NSString).range(of: "{").location
+        let closeBrace = (bracketTV.string as NSString).range(of: "}").location
+        bracketTV.setSelectedRange(NSRange(location: openBrace + 1, length: 0))
+        try expect(bracketTV.matchingBracketDestination() == closeBrace,
+                   "caret immediately after opening brace should jump to closing brace")
+
+        // Active indent guide and fold range badge colors must adapt across theme changes.
+        let savedTheme = Settings.shared.theme
+        defer {
+            Settings.shared.apply(["theme": savedTheme, "theme_overrides": [:] as [String: Any]])
+            Theme.apply(Settings.shared.resolvedTheme)
+        }
+        Settings.shared.apply(["theme_overrides": [:] as [String: Any]])
+        Theme.apply(Settings.shared.resolvedTheme)
+        let lightGuide = Theme.activeIndentGuide.usingColorSpace(.sRGB)
+        let lightBadge = Theme.foldRangeBadgeFill.usingColorSpace(.sRGB)
+        Settings.shared.apply(["theme_overrides": ["editor_background": "#12161C", "dim_text": "#8B949E"]])
+        Theme.apply(Settings.shared.resolvedTheme)
+        let darkGuide = Theme.activeIndentGuide.usingColorSpace(.sRGB)
+        let darkBadge = Theme.foldRangeBadgeFill.usingColorSpace(.sRGB)
+        try expect(lightGuide != darkGuide && lightBadge != darkBadge,
+                   "activeIndentGuide and foldRangeBadgeFill must update across light/dark themes")
     }
 
     /// Return carries the indent, Shift-Return opens an indented line below
@@ -17718,6 +17975,40 @@ enum RegressionTests {
         textView.setSelectedRange(NSRange(location: 0, length: 3))
         try expect(textView.duplicateCurrentLine() && textView.string == "a\nb\na\nb\nc",
                    "Command-D over a selection: \(textView.string.debugDescription)")
+        try expect(textView.selectedRange() == NSRange(location: 4, length: 3),
+                   "Command-D did not select the copied text")
+
+        textView.string = "a\r\n  b\r\nc"
+        textView.setSelectedRange(NSRange(location: 5, length: 1))
+        textView.moveLinesDown(nil)
+        try expect(textView.string == "a\r\nc\r\n  b"
+                    && textView.selectedRange() == NSRange(location: 8, length: 1),
+                   "moving a line down past an unterminated line changed its selection or endings")
+        textView.moveLinesUp(nil)
+        try expect(textView.string == "a\r\n  b\r\nc", "moving the line back did not restore it")
+        textView.keyDown(with: try key(36, [.command, .shift], "\r"))
+        try expect(textView.string == "a\r\n  \r\n  b\r\nc" && textView.selectedRange().location == 5,
+                   "Command-Shift-Return did not insert a line above with its indent")
+        textView.setSelectedRange(NSRange(location: 4, length: 6))
+        textView.keyDown(with: try key(51, [.shift], "\u{8}"))
+        try expect(textView.string == "a\r\nc", "Shift-Backspace did not delete all selected lines")
+
+        textView.string = "cat catapult cat\ncat"
+        textView.setSelectedRange(NSRange(location: 1, length: 0))
+        textView.selectNextOccurrence(nil)
+        textView.selectNextOccurrence(nil)
+        try expect(textView.editorSelections.count == 2, "the next whole-word occurrence was not selected")
+        textView.insertText("dog", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try expect(textView.string == "dog catapult dog\ncat",
+                   "multi-selection edited the wrong occurrences: \(textView.string)")
+
+        textView.string = "ab\ncd\nef"
+        textView.setSelectedRange(NSRange(location: 1, length: 0))
+        textView.addCursorBelow(nil)
+        textView.addCursorBelow(nil)
+        textView.insertText("!", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try expect(textView.string == "a!b\nc!d\ne!f" && textView.editorSelections.count == 3,
+                   "typing did not reach each vertical cursor")
 
         // Tab indents every selected logical line, excluding the next line
         // when the selection ends at its start. Shift-Tab reverses the edit.

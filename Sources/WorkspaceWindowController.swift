@@ -154,8 +154,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
             self?.editor.pathDeleted(url)
         }
         sidebar.onSearchResult = { [weak self] url, line in
-            self?.editor.open(url: url)
-            self?.editor.jumpToLine(line)
+            self?.editor.jumpToLine(line, in: url)
         }
         sidebar.onSearchFile = { [weak self] url in self?.editor.open(url: url) }
         sidebar.onGitFile = { [weak self] url in self?.editor.open(url: url) }
@@ -304,12 +303,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
     @objc func applicationDidBecomeActive(_ notification: Notification? = nil) {
         summarySweepCountForTesting += 1
         refreshProjectSummaries(all: true)
-    }
-
-    /// Clicking another window, or switching apps, is a focus change: the
-    /// buffers are written before attention moves on.
-    func windowDidResignKey(_ notification: Notification) {
-        editor.autosaveAll()
     }
 
     func windowDidResize(_ notification: Notification) {
@@ -1883,6 +1876,13 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func saveDocument(_ sender: Any?) { editor.save() }
+    @objc func formatDocument(_ sender: Any?) { editor.formatDocument() }
+    @objc func triggerCodeCompletion(_ sender: Any?) { editor.triggerCodeCompletion() }
+    @objc func goToDefinition(_ sender: Any?) { editor.goToDefinition() }
+    @objc func goToMatchingBracket(_ sender: Any?) { editor.goToMatchingBracket() }
+    @objc func goBack(_ sender: Any?) { editor.goBack() }
+    @objc func goForward(_ sender: Any?) { editor.goForward() }
+    @objc func toggleCodeWrapping(_ sender: Any?) { editor.toggleCodeWrapping() }
     @objc func findInFile(_ sender: Any?) { editor.showFindBar() }
     @objc func findAndReplace(_ sender: Any?) { editor.showFindBar(replacing: true) }
     /// ⌘B: put the sidebar away, or bring it back.
@@ -1932,8 +1932,25 @@ extension WorkspaceWindowController: NSMenuItemValidation {
     /// The Terminal menu asks before it draws itself. With no project open
     /// there is no directory to open a shell in, so the item greys out instead
     /// of being clickable and doing nothing.
+    private var isNonEditorTextInputFocused: Bool {
+        if editor.isTerminalFocused { return true }
+        guard let responder = window?.firstResponder else { return false }
+        if responder is PuzzleTextView { return false }
+        return responder is NSTextView || responder is NSTextField
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
+        case #selector(toggleCodeWrapping(_:)):
+            menuItem.state = editor.wrapsCode ? .on : .off
+            return !isNonEditorTextInputFocused && editor.canWrapCode
+        case #selector(goBack(_:)):
+            return !editor.isTerminalFocused && editor.canGoBack
+        case #selector(goForward(_:)):
+            return !editor.isTerminalFocused && editor.canGoForward
+        case #selector(formatDocument(_:)), #selector(triggerCodeCompletion(_:)),
+             #selector(goToDefinition(_:)), #selector(goToMatchingBracket(_:)):
+            return !isNonEditorTextInputFocused && editor.hasVisibleTextEditor
         case #selector(openProjectInTerminal(_:)):
             return projectURL != nil
         // The start page has no sidebar to put away.

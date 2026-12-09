@@ -222,6 +222,21 @@ enum Theme {
         let ink = palette.indentGuideInk
         return hex(ink.rgb, alpha: ink.alpha)
     }
+    static let activeIndentGuide = token { palette in
+        hex(palette.dimText, alpha: palette.isDark ? 0.55 : 0.45)
+    }
+    static let foldRangeBadgeFill = token { palette in
+        hex(palette.editorBackground).blended(
+            withFraction: palette.isDark ? 0.16 : 0.10,
+            of: hex(palette.cursor)
+        ) ?? (palette.isDark ? hex(0x2B3849) : hex(0xE7EEF6))
+    }
+    static let foldRangeBadgeInk = token { palette in
+        hex(palette.dimText).blended(
+            withFraction: 0.35,
+            of: hex(palette.foreground)
+        ) ?? (palette.isDark ? hex(0xB8CDE3) : hex(0x354C67))
+    }
 
     // Syntax roles
     static let syntaxType = token(\.syntax.type)

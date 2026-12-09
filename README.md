@@ -40,16 +40,19 @@ syntax highlighting. **~3.9 MB app bundle, ~60 MB RAM.**
   file-tree rows. Saving re-applies live; `//` comments are allowed.
 - **Editor details** — active-line band and caret use the configured code-row
   height, with code, line numbers and inline blame vertically centered; no gutter separator, and clickable line-number
-  code folding that preserves source line numbers. Matching brackets and tags
-  can use an animated guide or a full-height character background.
+  code folding that shows a clickable range of hidden line numbers at the
+  folded line's end. Matching brackets and tags can use an animated guide or
+  a full-height character background. When indent guides are on, background
+  matching also shades the active block's guide.
 - **File tree** — lazy `NSOutlineView`, folders-first, git-dirty markers, and
   whatever Git ignores drawn dimmed.
 - **Dock menu** — right-click the running app icon to open one of the ten most
   recently used valid project folders in a new Puzzle window.
-- **Editor** — `NSTextView` (TextKit 1), multi-file tabs, undo, and ⌘S. Buffers
-  are written whenever they are left — another tab, another window, another app,
-  or closing them — so nothing asks about unsaved changes. A file that changed
-  on disk under an edit still asks, because only you can pick a side.
+- **Editor** — `NSTextView` (TextKit 1), multi-file tabs, undo, and ⌘S.
+  Autosave runs when the editor loses focus, including when you switch tabs,
+  panes, windows, or apps. Pausing while the editor stays focused keeps your
+  changes in the buffer. Closing a tab saves it and can prompt when the file
+  has also changed on disk.
 - **External changes** — project files are monitored with FSEvents. A buffer
   with no unsaved edits follows the file; one with edits keeps them and reports
   the conflict, which is the one case saving stops to ask about.
@@ -108,10 +111,21 @@ overwrites an unrelated command with the same name.
 ⌘F find in file · ⌥⌘F find and replace · ⇧⌘F find in folder · ⌘L go to line ·
 ⌘1 files · ⌘2 search · ⌘3 git · ⌘B show sidebar ·
 ⇧⌘] next tab · ⇧⌘[ previous tab · ⌘W close tab · ⇧⌘W close window ·
-⇧⌘T reopen closed tab ·
-⌥⌘[ fold/unfold current block · ⌥⌘] unfold all · ⇧⌫ delete current line ·
-⌘/ toggle comment · ⌘D duplicate line(s) · ⇧Return insert line below ·
-Tab indent selected lines · ⇧Tab outdent · ⌘] indent · ⌘[ outdent
+⇧⌘T reopen closed tab.
+
+- **Lines** — ⌥↑/↓ move selected lines, ⇧⌫ delete selected lines, ⌘D duplicate
+  lines, ⇧Return insert below, ⇧⌘Return insert above, ⌘/ toggle comment,
+  Tab or ⌘] indent, and ⇧Tab or ⌘[ outdent.
+- **Navigation** — F12 go to definition, ⌥⌘←/→ go back or forward, and
+  `⇧⌘\` go to the matching bracket.
+- **Folding and wrapping** — ⌥⌘[ toggle the current fold, ⌥⌘0 fold all,
+  ⌥⌘] unfold all, and ⌥Z toggle soft wrapping in the current pane. Fold by
+  nesting level from **View → Code Folding**.
+- **Multiple selections** — ⇧⌘D select the next occurrence, ⌥click add a
+  cursor, ⌥⌘↑/↓ add a cursor above or below, and Esc clear extra cursors.
+- **Formatting and completion** — ⇧⌥F format the current buffer and
+  ⌃⇧Space open code completion. Format Document updates the buffer for
+  review before saving.
 
 In the Git lists (changes and history), ↑↓ move through the rows and ↩ does
 what a click does: opens a diff, or opens and closes a commit.

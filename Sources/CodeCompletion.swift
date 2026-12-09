@@ -98,6 +98,17 @@ final class CodeCompletionController {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay), execute: work)
     }
 
+    @discardableResult
+    func trigger() -> Bool {
+        guard Settings.shared.showCompletion, let document, let route, let textView,
+              let next = Self.context(for: document, in: textView, triggers: route.spec.triggers,
+                                      continuingAt: nil, manual: true) else { return false }
+        dismiss()
+        context = next
+        request(next)
+        return true
+    }
+
     func selectionDidChange() {
         // TextKit can report the new caret before its text-change notification.
         // Let the text-change path advance the session to that revision.
@@ -160,11 +171,11 @@ final class CodeCompletionController {
 
     private static func context(for document: Document, in textView: PuzzleTextView,
                                 triggers: [LSPTrigger],
-                                continuingAt wordStart: Int?) -> Context? {
+                                continuingAt wordStart: Int?, manual: Bool = false) -> Context? {
         let selection = textView.selectedRange()
         let caret = selection.location
         guard textView.isEditable, !textView.hasMarkedText(), selection.length == 0,
-              textView.selectedRanges.count == 1, caret > 0, caret <= document.storage.length else {
+              textView.editorSelections.count == 1, (manual || caret > 0), caret <= document.storage.length else {
             return nil
         }
         let source = document.storage.mutableString
@@ -183,7 +194,7 @@ final class CodeCompletionController {
             return source.substring(with: NSRange(location: start - len, length: len)) == trigger.sequence
         }
         let continuesWord = start == wordStart && !prefix.isEmpty
-        guard prefix.count >= 2 || continuesWord || matchedTrigger != nil else { return nil }
+        guard manual || prefix.count >= 2 || continuesWord || matchedTrigger != nil else { return nil }
         let trigger = prefix.isEmpty ? matchedTrigger?.character : nil
 
         let afterCaret = NSRange(location: caret, length: NSMaxRange(line) - caret)
@@ -200,7 +211,7 @@ final class CodeCompletionController {
               let textView, !textView.hasMarkedText(), textView.isEditable,
               textView.window?.firstResponder === textView else { return false }
         return textView.selectedRange() == NSRange(location: context.caret, length: 0)
-            && textView.selectedRanges.count == 1
+            && textView.editorSelections.count == 1
     }
 
     private func request(_ context: Context) {

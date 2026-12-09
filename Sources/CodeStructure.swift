@@ -349,6 +349,28 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
 
     var foldedBlockIdentities: Set<Int> { foldedBlockStarts }
 
+    /// The fold whose opener finishes in this fragment. Its first hidden
+    /// character follows the opener's visible newline, even when TextKit
+    /// lays out some of the null glyphs in the same fragment.
+    func foldFollowing(glyphs: NSRange) -> NSRange? {
+        guard !appliedFoldedRanges.isEmpty, glyphs.length > 0 else { return nil }
+        let first = characterIndexForGlyph(at: glyphs.location)
+        let last = characterIndexForGlyph(at: NSMaxRange(glyphs) - 1)
+        var lower = 0
+        var upper = appliedFoldedRanges.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if appliedFoldedRanges[middle].location <= first {
+                lower = middle + 1
+            } else {
+                upper = middle
+            }
+        }
+        guard lower < appliedFoldedRanges.count,
+              appliedFoldedRanges[lower].location <= last + 1 else { return nil }
+        return appliedFoldedRanges[lower]
+    }
+
     override init() {
         super.init()
         delegate = self
@@ -921,6 +943,12 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
         let metrics = Theme.lineMetrics()
         lineFragmentRect.pointee.size.height = metrics.target
         lineFragmentUsedRect.pointee.size.height = metrics.target
+        // Give a folded header enough scrollable width for its badge, even
+        // when it is the longest row in the document.
+        if let fold = foldFollowing(glyphs: glyphRange),
+           let text = textContainer.textView as? PuzzleTextView, text.showsFoldRangeMarkers {
+            lineFragmentUsedRect.pointee.size.width += text.foldRangeLabel(for: fold).reservedWidth
+        }
 
         let font = Theme.editorFont()
         let glyphHeight = font.ascender - font.descender

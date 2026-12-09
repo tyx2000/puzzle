@@ -141,6 +141,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     var onExplicitCaretInteraction: (() -> Void)?
     var onCodeCompletionKey: ((NSEvent) -> Bool)?
     var onMarkedTextEnded: (() -> Void)?
+    var onFoldingChanged: (() -> Void)?
     /// Return true to consume a Command-click and resolve its file/symbol.
     var onCommandClick: ((Int) -> Bool)?
     /// `nil` means Command was released or the pointer left the text.
@@ -217,7 +218,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     func refreshBracketMatches() {
         let refreshed: [NSRange]
         let refreshedTag: JSXTagMatch?
-        if selectedRanges.count == 1, selectedRange().length == 0 {
+        if editorSelections.count == 1, selectedRange().length == 0 {
             let caret = selectedRange().location
             if let pending = scopeAwaitingParse, pending == textStorage.map(ObjectIdentifier.init) {
                 // The parser is debounced. Keep the surviving endpoints only
@@ -264,6 +265,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     }
 
     func scopeStorageDidChange() {
+        clearAdditionalSelections()
         scopeAwaitingParse = nil
         bracketMatchRanges = []
         activeJSXTagMatch = nil
@@ -617,7 +619,8 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         var opened = false
         for block in codeBlocks where foldingManager.isFolded(block) {
             guard ranges.contains(where: {
-                NSIntersectionRange($0, block.hiddenRange).length > 0
+                $0.length == 0 ? NSLocationInRange($0.location, block.hiddenRange)
+                    : NSIntersectionRange($0, block.hiddenRange).length > 0
             }) else { continue }
             foldingManager.toggle(block)
             opened = true
@@ -631,9 +634,115 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         refreshFoldingDisplay()
     }
 
+    @objc func foldAllCodeBlocks(_ sender: Any?) { foldCodeBlocks(atLevel: nil) }
+
+    @objc func unfoldAllCodeBlocks(_ sender: Any?) { unfoldAllCodeBlocks() }
+
+    @objc func foldCodeBlocksAtLevel(_ sender: NSMenuItem) { foldCodeBlocks(atLevel: sender.tag) }
+
+    func foldCodeBlocks(atLevel level: Int?) {
+        guard !rendersMarkdown, diffLineNumbers.isEmpty, let foldingManager else { return }
+        let targets = codeBlocks.filter { level == nil || $0.depth + 1 == level }
+        guard !targets.isEmpty else { return }
+        func overlaps(_ selection: NSRange, _ hidden: NSRange) -> Bool {
+            selection.length == 0
+                ? NSLocationInRange(selection.location, hidden)
+                : NSIntersectionRange(selection, hidden).length > 0
+        }
+        let currentSelections = editorSelections
+        let relocated = currentSelections.map { selection -> NSRange in
+            guard let covering = targets.first(where: { overlaps(selection, $0.hiddenRange) }) else {
+                return selection
+            }
+            return NSRange(location: covering.openerLocation, length: 0)
+        }
+        if relocated != currentSelections {
+            setEditorSelections(relocated)
+        }
+        foldingManager.restoreFoldedBlockIdentities(Set(targets.map(\.identity)))
+        refreshFoldingDisplay()
+    }
+
     private func refreshFoldingDisplay() {
         needsDisplay = true
         enclosingScrollView?.verticalRulerView?.needsDisplay = true
+        onFoldingChanged?()
+    }
+
+    struct FoldRangeLabel {
+        private static let normalFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+        static let gap: CGFloat = 7
+        let title: String
+        let font: NSFont
+        let textSize: NSSize
+        var width: CGFloat { ceil(textSize.width) + 12 }
+        var reservedWidth: CGFloat { Self.gap + width }
+
+        init(title: String) {
+            self.title = title
+            let size = min(11, Settings.shared.codeLineHeight - 2)
+            font = size == 11 ? Self.normalFont : NSFont.systemFont(ofSize: size, weight: .medium)
+            textSize = (title as NSString).size(withAttributes: [.font: font])
+        }
+    }
+
+    var showsFoldRangeMarkers: Bool { !rendersMarkdown && diffLineNumbers.isEmpty }
+
+    func foldRangeLabel(for hidden: NSRange) -> FoldRangeLabel {
+        let index = lineIndexProvider?() ?? LineIndex(string)
+        let first = index.line(at: hidden.location)
+        let last = index.line(at: NSMaxRange(hidden) - 1)
+        return FoldRangeLabel(title: first == last ? "\(first)" : "\(first)～\(last)")
+    }
+
+    struct FoldRangeMarker {
+        let hidden: NSRange
+        let label: FoldRangeLabel
+        let bounds: NSRect
+    }
+
+    func foldRangeMarkers(in rect: NSRect) -> [FoldRangeMarker] {
+        guard showsFoldRangeMarkers, let foldingManager, let container = textContainer,
+              !foldingManager.foldedBlockIdentities.isEmpty else { return [] }
+        let origin = textContainerOrigin
+        let rows = NSRect(x: bounds.minX, y: rect.minY, width: bounds.width, height: rect.height)
+        let glyphs = foldingManager.glyphRange(
+            forBoundingRect: rows.offsetBy(dx: -origin.x, dy: -origin.y), in: container)
+        guard glyphs.length > 0 else { return [] }
+        var markers: [FoldRangeMarker] = []
+        foldingManager.enumerateLineFragments(forGlyphRange: glyphs) { row, used, _, glyphs, _ in
+            guard let hidden = foldingManager.foldFollowing(glyphs: glyphs) else { return }
+            let label = self.foldRangeLabel(for: hidden)
+            let height = min(16, row.height)
+            let box = NSRect(x: origin.x + used.maxX - label.width,
+                             y: (origin.y + row.midY - height / 2).rounded(.down),
+                             width: label.width, height: height)
+            if box.intersects(rect) {
+                markers.append(FoldRangeMarker(hidden: hidden, label: label, bounds: box))
+            }
+        }
+        return markers
+    }
+
+    private func foldRangeMarker(at point: NSPoint) -> FoldRangeMarker? {
+        guard visibleRect.contains(point) else { return nil }
+        let probe = NSRect(x: point.x, y: point.y, width: 1, height: 1)
+        return foldRangeMarkers(in: probe).first { $0.bounds.contains(point) }
+    }
+
+    private func drawFoldRangeMarkers(in rect: NSRect) {
+        let markers = foldRangeMarkers(in: rect)
+        guard !markers.isEmpty else { return }
+        Theme.foldRangeBadgeFill.setFill()
+        let ink = Theme.foldRangeBadgeInk
+        for marker in markers {
+            let box = marker.bounds
+            Theme.rowHighlightPath(in: box).fill()
+            let size = marker.label.textSize
+            (marker.label.title as NSString).draw(
+                at: NSPoint(x: box.midX - size.width / 2, y: box.midY - size.height / 2),
+                withAttributes: [.font: marker.label.font, .foregroundColor: ink])
+        }
     }
 
     /// A blame annotation, and the line it was read for, by where that line
@@ -772,6 +881,8 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         // fold, a new font, a new theme — so the line follows it.
         scheduleScopeLineSync()
         drawInlineBlame()
+        drawFoldRangeMarkers(in: dirtyRect)
+        drawAdditionalCarets(in: dirtyRect)
     }
 
     func setCommandHoverRange(_ range: NSRange?) {
@@ -936,6 +1047,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         drawLineBands()
         drawGitChangeHighlight()
         drawScopeEndTint()
+        drawAdditionalSelections()
     }
 
     /// A code span's box: as tall as the code's own type rather than its line
@@ -1661,6 +1773,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity,
                                     stillSelecting: Bool) {
         let shown = displayedCurrentLineBandRect()
+        if !settingEditorSelections { clearAdditionalSelections() }
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
         flyBand(from: shown)
     }
@@ -2106,11 +2219,27 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
 
     override func mouseDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let point = convert(event.locationInWindow, from: nil)
+        if modifiers.isEmpty, let marker = foldRangeMarker(at: point) {
+            let foldedAtMarker = codeBlocks.filter { $0.hiddenRange == marker.hidden && isFolded($0) }
+            if !foldedAtMarker.isEmpty {
+                for block in foldedAtMarker { toggleFold(block) }
+                updatePointerCursor(at: point)
+                return
+            }
+        }
         if modifiers.isEmpty,
            isEditable,
            showsSettingsColorSwatches,
-           let index = settingsColorSwatchIndex(at: convert(event.locationInWindow, from: nil)) {
+           let index = settingsColorSwatchIndex(at: point) {
             onSettingsColorSwatchClick?(settingsColorSwatches[index])
+            return
+        }
+        if modifiers == [.option], isEditable, !rendersMarkdown, !hasMarkedText() {
+            onExplicitCaretInteraction?()
+            let offset = min(characterIndexForInsertion(at: point), textStorage?.length ?? 0)
+            setEditorSelections([NSRange(location: offset, length: 0)] + editorSelections)
+            window?.makeFirstResponder(self)
             return
         }
         if modifiers == [.command],
@@ -2203,11 +2332,12 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        updatePointerCursor()
+        updatePointerCursor(at: convert(event.locationInWindow, from: nil))
     }
 
-    private func updatePointerCursor() {
-        if commandHoverRange != nil || hoveredLink != nil || hoveredColorSwatchIndex != nil {
+    private func updatePointerCursor(at point: NSPoint) {
+        if commandHoverRange != nil || hoveredLink != nil || hoveredColorSwatchIndex != nil
+            || foldRangeMarker(at: point) != nil {
             NSCursor.pointingHand.set()
         } else if isEditable {
             NSCursor.iBeam.set()
@@ -2222,7 +2352,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         let point = convert(event.locationInWindow, from: nil)
         updateColorSwatchHover(at: point)
         updateHoverLine(at: point)
-        updatePointerCursor()
+        updatePointerCursor(at: point)
     }
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
@@ -2231,7 +2361,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         let point = convert(event.locationInWindow, from: nil)
         updateColorSwatchHover(at: point)
         updateHoverLine(at: point)
-        updatePointerCursor()
+        updatePointerCursor(at: point)
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -2378,7 +2508,10 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
 
     override func becomeFirstResponder() -> Bool {
         let became = super.becomeFirstResponder()
-        if became, caretLink != nil { placeCaretLinkBar() }
+        if became {
+            if caretLink != nil { placeCaretLinkBar() }
+            if !additionalSelections.isEmpty { needsDisplay = true }
+        }
         return became
     }
 
@@ -2610,6 +2743,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         let resigned = super.resignFirstResponder()
         if resigned {
             caretLinkBar.close()
+            if !additionalSelections.isEmpty { needsDisplay = true }
             onLostFocus?()
         }
         return resigned
@@ -2621,6 +2755,11 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         onExplicitCaretInteraction?()
         if !hasMarkedText(), onCodeCompletionKey?(event) == true { return }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if !hasMarkedText(), event.keyCode == 53, modifiers.isEmpty, !additionalSelections.isEmpty {
+            clearAdditionalSelections()
+            refreshBracketMatches()
+            return
+        }
         if event.keyCode == 48, isEditable, !hasMarkedText() {
             if modifiers == [.shift] {
                 outdentLines(nil)
@@ -2631,17 +2770,17 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
                 return
             }
         }
-        if event.keyCode == 51, modifiers == [.shift] {
+        if !hasMarkedText(), event.keyCode == 51, modifiers == [.shift] {
             deleteCurrentLine()
             return
         }
         // Return on the line, not in it: the caret can be anywhere and still
         // start a fresh line underneath.
-        if event.keyCode == 36, modifiers == [.shift] {
-            insertLineBelow()
+        if !hasMarkedText(), event.keyCode == 36, modifiers == [.shift] || modifiers == [.command, .shift] {
+            insertLines(above: modifiers.contains(.command))
             return
         }
-        if event.keyCode == 2, modifiers == [.command] {   // D
+        if !hasMarkedText(), event.keyCode == 2, modifiers == [.command] {   // D
             duplicateCurrentLine()
             return
         }
@@ -2659,56 +2798,248 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         super.keyDown(with: event)
     }
 
-    /// Shift+Backspace removes the complete logical line at the insertion
-    /// point. For a final line without its own terminator, consume the previous
-    /// newline too so no empty replacement line is left behind.
     @discardableResult
     func deleteCurrentLine() -> Bool {
-        let source = string as NSString
-        guard source.length > 0 else { return false }
-        let caret = min(selectedRange().location, source.length)
-        var range: NSRange
-
-        if caret == source.length,
-           source.character(at: source.length - 1) == 0x0A {
-            let length = source.length >= 2
-                && source.character(at: source.length - 2) == 0x0D ? 2 : 1
-            range = NSRange(location: source.length - length, length: length)
-        } else {
-            let probe = min(caret, source.length - 1)
-            range = source.lineRange(for: NSRange(location: probe, length: 0))
-            if NSMaxRange(range) == source.length, range.location > 0 {
-                let previous = source.character(at: range.location - 1)
-                if previous == 0x0A {
-                    let prefix = range.location >= 2
-                        && source.character(at: range.location - 2) == 0x0D ? 2 : 1
-                    range.location -= prefix
-                    range.length += prefix
-                } else if previous == 0x0D {
-                    range.location -= 1
-                    range.length += 1
-                }
-            }
-        }
-
-        guard range.length > 0,
-              shouldChangeText(in: range, replacementString: "") else { return false }
-        textStorage?.replaceCharacters(in: range, with: "")
-        didChangeText()
-        setSelectedRange(NSRange(location: min(range.location, (string as NSString).length),
-                                 length: 0))
-        refreshBracketMatches()
-        return true
+        editSelectedLines(.delete)
     }
 
 
     // MARK: - Line editing
 
+    private var additionalSelections: [NSRange] = []
+    private var settingEditorSelections = false
+    private var verticalCursorColumn: Int?
+
+    /// NSTextView accepts discontiguous text ranges, but keeps only one
+    /// zero-length insertion point. Keep the other editor selections here.
+    var editorSelections: [NSRange] {
+        selectedRanges.map(\.rangeValue) + additionalSelections
+    }
+
+    func clearAdditionalSelections() {
+        verticalCursorColumn = nil
+        guard !additionalSelections.isEmpty else { return }
+        additionalSelections.removeAll()
+        needsDisplay = true
+    }
+
+    func setEditorSelections(_ ranges: [NSRange]) {
+        verticalCursorColumn = nil
+        let length = textStorage?.length ?? 0
+        var valid: [NSRange] = []
+        for candidate in ranges where candidate.location <= length && NSMaxRange(candidate) <= length {
+            if !valid.contains(where: { overlapsSelection($0, candidate) }) { valid.append(candidate) }
+        }
+        guard let primary = valid.first else { return }
+        additionalSelections = Array(valid.dropFirst())
+        settingEditorSelections = true
+        setSelectedRange(primary)
+        settingEditorSelections = false
+        needsDisplay = true
+    }
+
+    private func overlapsSelection(_ lhs: NSRange, _ rhs: NSRange) -> Bool {
+        lhs.location == rhs.location || NSIntersectionRange(lhs, rhs).length > 0
+            || (lhs.length == 0 && NSLocationInRange(lhs.location, rhs))
+            || (rhs.length == 0 && NSLocationInRange(rhs.location, lhs))
+    }
+
+    private func drawAdditionalSelections() {
+        guard !additionalSelections.isEmpty, let layoutManager, let textContainer,
+              let length = textStorage?.length else { return }
+        let origin = textContainerOrigin
+        Theme.selection.setFill()
+        for range in additionalSelections where range.length > 0 && NSMaxRange(range) <= length {
+            let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            layoutManager.enumerateEnclosingRects(
+                forGlyphRange: glyphs, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                in: textContainer
+            ) { rect, _ in rect.offsetBy(dx: origin.x, dy: origin.y).fill() }
+        }
+    }
+
+    private func drawAdditionalCarets(in dirtyRect: NSRect) {
+        guard !additionalSelections.isEmpty, let window, window.firstResponder === self,
+              let layoutManager, let textContainer else { return }
+        let origin = textContainerOrigin
+        let visibleGlyphs = layoutManager.glyphRange(
+            forBoundingRect: dirtyRect.offsetBy(dx: -origin.x, dy: -origin.y), in: textContainer)
+        let visible = layoutManager.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
+        let storageLength = textStorage?.length ?? 0
+        insertionPointColor.setFill()
+        for range in additionalSelections where range.length == 0
+            && ((range.location >= visible.location && range.location <= NSMaxRange(visible))
+                || range.location == storageLength) {
+            let screenRect = firstRect(forCharacterRange: range, actualRange: nil)
+            let windowRect = window.convertFromScreen(screenRect)
+            let rect = convert(windowRect, from: nil)
+            let caret = caretRect(from: rect)
+            if caret.height > 0, caret.intersects(dirtyRect) {
+                caret.fill()
+            }
+        }
+    }
+
+    @discardableResult
+    private func applyEditorEdits(_ edits: [LineEditing.Edit], selecting ranges: [NSRange]) -> Bool {
+        guard isEditable, !hasMarkedText(), let storage = textStorage, !edits.isEmpty else { return false }
+        let attributes = typingAttributes
+        breakUndoCoalescing()
+        guard shouldChangeText(inRanges: edits.map { NSValue(range: $0.range) },
+                               replacementStrings: edits.map(\.text)) else { return false }
+        storage.beginEditing()
+        for edit in edits.reversed() {
+            storage.replaceCharacters(in: edit.range, with: NSAttributedString(string: edit.text, attributes: attributes))
+        }
+        storage.endEditing()
+        setEditorSelections(ranges)
+        didChangeText()
+        breakUndoCoalescing()
+        scrollRangeToVisible(selectedRange())
+        refreshBracketMatches()
+        return true
+    }
+
+    private func replaceEditorSelections(_ text: (NSRange) -> String) {
+        let original = editorSelections
+        var shift = 0
+        var carets: [NSRange: NSRange] = [:]
+        let edits = original.sorted { $0.location < $1.location }.map { range in
+            let edit = LineEditing.Edit(range: range, text: text(range))
+            carets[range] = NSRange(location: range.location + shift + edit.text.utf16.count, length: 0)
+            shift += edit.delta
+            return edit
+        }
+        applyEditorEdits(edits, selecting: original.compactMap { carets[$0] })
+    }
+
+    private func deleteAtEditorSelections(backward: Bool) {
+        let source = string as NSString
+        let original = editorSelections
+        let ranges = original.compactMap { range -> NSRange? in
+            if range.length > 0 { return range }
+            let index = range.location - (backward ? 1 : 0)
+            guard index >= 0, index < source.length else { return nil }
+            return source.rangeOfComposedCharacterSequence(at: index)
+        }.sorted { $0.location < $1.location }
+        var edits: [LineEditing.Edit] = []
+        for range in ranges {
+            if let previous = edits.last, NSMaxRange(previous.range) >= range.location {
+                edits[edits.count - 1] = LineEditing.Edit(range: NSUnionRange(previous.range, range), text: "")
+            } else {
+                edits.append(LineEditing.Edit(range: range, text: ""))
+            }
+        }
+        let carets = original.map { range in
+            let removed = edits.reduce(0) { count, edit in
+                count + min(edit.range.length, max(0, range.location - edit.range.location))
+            }
+            return NSRange(location: range.location - removed, length: 0)
+        }
+        applyEditorEdits(edits, selecting: carets)
+    }
+
+    override func paste(_ sender: Any?) {
+        guard editorSelections.count > 1, let plain = NSPasteboard.general.string(forType: .string) else {
+            super.paste(sender)
+            return
+        }
+        replaceEditorSelections { _ in plain }
+    }
+
+    override func copy(_ sender: Any?) {
+        let selections = editorSelections.filter { $0.length > 0 }
+        guard editorSelections.count > 1, !selections.isEmpty else { super.copy(sender); return }
+        let source = string as NSString
+        let clipboard = selections.sorted { $0.location < $1.location }.map(source.substring(with:))
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(clipboard.joined(separator: "\n"), forType: .string)
+    }
+
+    override func cut(_ sender: Any?) {
+        guard editorSelections.count > 1 else { super.cut(sender); return }
+        guard isEditable, hasTextSelection else { return }
+        copy(sender)
+        replaceEditorSelections { _ in "" }
+    }
+
+    @objc func addCursorAbove(_ sender: Any?) { addCursor(up: true) }
+    @objc func addCursorBelow(_ sender: Any?) { addCursor(up: false) }
+
+    private func addCursor(up: Bool) {
+        guard isEditable, !rendersMarkdown, !hasMarkedText() else { return }
+        let selections = editorSelections
+        let index = lineIndexProvider?() ?? LineIndex(string)
+        let primary = selectedRange().location
+        let column = verticalCursorColumn ?? (primary - index.start(ofLine: index.line(at: primary)))
+        let offsets = selections.map(\.location)
+        guard let outer = up ? offsets.min() : offsets.max() else { return }
+        let line = index.line(at: outer) + (up ? -1 : 1)
+        guard (1...index.lineCount).contains(line) else { return }
+        let offset = CodeFormatter.offset(forLine: line, column: column, in: index, text: string as NSString)
+        let caret = NSRange(location: offset, length: 0)
+        revealFolds(covering: [caret])
+        setEditorSelections([caret] + selections)
+        verticalCursorColumn = column
+        scrollRangeToVisible(caret)
+    }
+
+    @objc func selectNextOccurrence(_ sender: Any?) {
+        guard isEditable, !rendersMarkdown, !hasMarkedText() else { return }
+        let source = string as NSString
+        let primary = selectedRange()
+        let separators = CharacterSet.alphanumerics
+            .union(.nonBaseCharacters).union(CharacterSet(charactersIn: "_")).inverted
+        if primary.length == 0 {
+            let offset = primary.location
+            let before = source.rangeOfCharacter(from: separators, options: .backwards,
+                                                 range: NSRange(location: 0, length: offset))
+            let after = source.rangeOfCharacter(from: separators,
+                                                range: NSRange(location: offset, length: source.length - offset))
+            let start = before.location == NSNotFound ? 0 : NSMaxRange(before)
+            let end = after.location == NSNotFound ? source.length : after.location
+            if end > start {
+                setEditorSelections([NSRange(location: start, length: end - start)] + additionalSelections)
+            }
+            return
+        }
+        let needle = source.substring(with: primary)
+        let selections = editorSelections
+        let wholeWord = needle.rangeOfCharacter(from: separators) == nil
+        func isBoundary(at offset: Int) -> Bool {
+            offset < 0 || offset >= source.length
+                || source.rangeOfCharacter(from: separators,
+                     range: source.rangeOfComposedCharacterSequence(at: offset)).location != NSNotFound
+        }
+        let after = NSMaxRange(primary)
+        for segment in [after..<source.length, 0..<after] {
+            var start = segment.lowerBound
+            while start + primary.length <= segment.upperBound {
+                let candidate = source.range(of: needle, options: .literal,
+                    range: NSRange(location: start, length: segment.upperBound - start))
+                guard candidate.location != NSNotFound else { break }
+                let end = NSMaxRange(candidate)
+                if (!wholeWord || (isBoundary(at: candidate.location - 1) && isBoundary(at: end))),
+                   !selections.contains(where: { overlapsSelection($0, candidate) }) {
+                    revealFolds(covering: [candidate])
+                    setEditorSelections([candidate] + selections)
+                    scrollRangeToVisible(candidate)
+                    return
+                }
+                start = end
+            }
+        }
+    }
+
     private var hasTextSelection: Bool {
-        selectedRanges.contains { $0.rangeValue.length > 0 }
+        editorSelections.contains { $0.length > 0 }
     }
 
     override func insertTab(_ sender: Any?) {
+        if isEditable, !hasMarkedText(), editorSelections.count > 1, !hasTextSelection {
+            replaceEditorSelections { _ in "\t" }
+            return
+        }
         guard isEditable, !hasMarkedText(), hasTextSelection else {
             super.insertTab(sender)
             return
@@ -2730,7 +3061,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     private func shiftLineIndent(right: Bool) {
         guard isEditable, !hasMarkedText(), let storage = textStorage else { return }
         let source = storage.mutableString
-        let selections = selectedRanges.map(\.rangeValue)
+        let selections = editorSelections
         var starts = IndexSet()
         for selection in selections {
             var start = source.lineRange(for: NSRange(location: selection.location, length: 0)).location
@@ -2742,16 +3073,16 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
             } while start <= last && start < source.length
         }
 
-        let edits: [(range: NSRange, replacement: String)] = starts.compactMap { start in
+        let edits: [LineEditing.Edit] = starts.compactMap { start in
             let indent = indentOfLine(at: start)
             if right {
-                return (NSRange(location: start, length: 0), indentUnit(matching: indent))
+                return LineEditing.Edit(range: NSRange(location: start, length: 0), text: indentUnit(matching: indent))
             }
             let spaces = indent.prefix(max(1, Settings.shared.tabSize)).prefix(while: { $0 == " " }).count
             let length = spaces + (indent.dropFirst(spaces).first == "\t"
                                    && spaces < Settings.shared.tabSize ? 1 : 0)
             guard length > 0 else { return nil }
-            return (NSRange(location: start, length: length), "")
+            return LineEditing.Edit(range: NSRange(location: start, length: length), text: "")
         }
         guard !edits.isEmpty else { return }
 
@@ -2761,7 +3092,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
                 let start = edit.range.location
                 if start > offset { break }
                 if start < offset || includeInsertion {
-                    result += edit.replacement.utf16.count - min(edit.range.length, offset - start)
+                    result += edit.text.utf16.count - min(edit.range.length, offset - start)
                 }
             }
             return result
@@ -2770,20 +3101,9 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         let newSelections = selections.map { selection in
             let start = shifted(selection.location, includeInsertion: selection.length == 0)
             let end = shifted(NSMaxRange(selection), includeInsertion: selection.length == 0)
-            return NSValue(range: NSRange(location: start, length: end - start))
+            return NSRange(location: start, length: end - start)
         }
-        breakUndoCoalescing()
-        guard shouldChangeText(inRanges: edits.map { NSValue(range: $0.range) },
-                               replacementStrings: edits.map(\.replacement)) else { return }
-        storage.beginEditing()
-        for edit in edits.reversed() {
-            storage.replaceCharacters(in: edit.range, with: edit.replacement)
-        }
-        storage.endEditing()
-        didChangeText()
-        setSelectedRanges(newSelections, affinity: .downstream, stillSelecting: false)
-        breakUndoCoalescing()
-        refreshBracketMatches()
+        applyEditorEdits(edits, selecting: newSelections)
     }
 
     /// The whitespace a new line inherits from the line at `location`: its own
@@ -2904,6 +3224,12 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// dedents an otherwise empty line, as it did before pairing.
     override func insertText(_ string: Any, replacementRange: NSRange) {
         let selection = selectedRange()
+        if !hasMarkedText(), editorSelections.count > 1,
+           replacementRange.location == NSNotFound || replacementRange == selection,
+           let typed = (string as? String) ?? (string as? NSAttributedString)?.string {
+            replaceEditorSelections { _ in typed }
+            return
+        }
         guard usesBracketIndent, isEditable, !hasMarkedText(), selection.length == 0,
               let typed = (string as? String) ?? (string as? NSAttributedString)?.string,
               typed.count == 1, let character = typed.first,
@@ -2969,6 +3295,16 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
             super.insertNewline(sender)
             return
         }
+        if editorSelections.count > 1 {
+            let source = string as NSString
+            replaceEditorSelections { range in
+                let indent = carriedIndent(at: range.location)
+                let unit = openerEndingLine(before: range.location) == nil ? "" : indentUnit(matching: indent)
+                return LineEditing.newline(for: LineEditing.line(at: range.location, in: source), in: source)
+                    + indent + unit
+            }
+            return
+        }
         let caret = min(selectedRange().location, (string as NSString).length)
         let indent = carriedIndent(at: caret)
         guard let opener = openerEndingLine(before: caret) else {
@@ -2998,52 +3334,47 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// Shift-Return: open a line under the current one, indented like it, from
     /// anywhere on the line. No need to walk the caret to the end first.
     @discardableResult
-    func insertLineBelow() -> Bool {
+    func insertLineBelow() -> Bool { insertLines(above: false) }
+
+    @objc func insertLineAbove(_ sender: Any?) { insertLines(above: true) }
+
+    @discardableResult
+    private func insertLines(above: Bool) -> Bool {
         let source = string as NSString
-        let caret = min(selectedRange().location, source.length)
-        var indent = indentOfLine(at: caret)
-        let insertion = endOfLineContent(at: caret)
-        // Same rule as Return: a line that opened a block gets its body one
-        // level in. There is no pair to split here — the line below is opened
-        // from wherever the caret happens to be.
-        if openerEndingLine(before: insertion) != nil {
-            indent += indentUnit(matching: indent)
+        let locations = editorSelections.map { LineEditing.line(at: $0.location, in: source).location }
+        var edits: [LineEditing.Edit] = []
+        var carets: [Int: NSRange] = [:]
+        var shift = 0
+        for location in Set(locations).sorted() {
+            let line = LineEditing.line(at: location, in: source)
+            let newline = LineEditing.newline(for: line, in: source)
+            let end = LineEditing.contentEnd(of: line, in: source)
+            var indent = indentOfLine(at: location)
+            if !above, openerEndingLine(before: end) != nil { indent += indentUnit(matching: indent) }
+            let insertion = above ? location : end
+            let text = above ? indent + newline : newline + indent
+            let relativeCaret = (above ? indent : text).utf16.count
+            carets[location] = NSRange(location: insertion + relativeCaret + shift, length: 0)
+            let edit = LineEditing.Edit(range: NSRange(location: insertion, length: 0), text: text)
+            edits.append(edit)
+            shift += edit.delta
         }
-        let text = "\n" + indent
-        guard shouldChangeText(in: NSRange(location: insertion, length: 0),
-                               replacementString: text) else { return false }
-        textStorage?.replaceCharacters(in: NSRange(location: insertion, length: 0), with: text)
-        didChangeText()
-        setSelectedRange(NSRange(location: insertion + (text as NSString).length, length: 0))
-        scrollRangeToVisible(selectedRange())
-        refreshBracketMatches()
-        return true
+        return applyEditorEdits(edits, selecting: locations.compactMap { carets[$0] })
     }
 
     /// Command-D: copy the caret's line — or every line the selection touches —
     /// underneath itself, leaving the caret in the same spot of the copy.
     @discardableResult
     func duplicateCurrentLine() -> Bool {
-        let source = string as NSString
-        let selection = selectedRange()
-        let caret = min(selection.location, source.length)
-        let lines = source.lineRange(for: NSRange(location: caret,
-                                                  length: min(selection.length,
-                                                              source.length - caret)))
-        let end = endOfLineContent(at: max(lines.location, NSMaxRange(lines) - 1))
-        let block = NSRange(location: lines.location, length: end - lines.location)
-        guard block.length >= 0 else { return false }
-        let text = "\n" + source.substring(with: block)
-        guard shouldChangeText(in: NSRange(location: end, length: 0),
-                               replacementString: text) else { return false }
-        textStorage?.replaceCharacters(in: NSRange(location: end, length: 0), with: text)
-        didChangeText()
-        let shift = (text as NSString).length
-        setSelectedRange(NSRange(location: min(caret + shift, (string as NSString).length),
-                                 length: 0))
-        scrollRangeToVisible(selectedRange())
-        refreshBracketMatches()
-        return true
+        editSelectedLines(.duplicate)
+    }
+
+    @objc func moveLinesUp(_ sender: Any?) { _ = editSelectedLines(.move(up: true)) }
+    @objc func moveLinesDown(_ sender: Any?) { _ = editSelectedLines(.move(up: false)) }
+
+    private func editSelectedLines(_ action: LineEditing.Action) -> Bool {
+        let plan = LineEditing.plan(action, selections: editorSelections, source: string as NSString)
+        return applyEditorEdits(plan.edits, selecting: plan.selections)
     }
 
     /// ⌘/'s comment for the language on screen. Nil for plain text, and then
@@ -3089,8 +3420,15 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
             return isEditable && commentSyntax != nil
         }
         switch item.action {
-        case #selector(indentLines(_:)), #selector(outdentLines(_:)):
+        case #selector(indentLines(_:)), #selector(outdentLines(_:)),
+             #selector(moveLinesUp(_:)), #selector(moveLinesDown(_:)), #selector(insertLineAbove(_:)):
             return isEditable && !hasMarkedText()
+        case #selector(selectNextOccurrence(_:)), #selector(addCursorAbove(_:)), #selector(addCursorBelow(_:)):
+            return isEditable && !rendersMarkdown && !hasMarkedText()
+        case #selector(foldAllCodeBlocks(_:)), #selector(foldCodeBlocksAtLevel(_:)):
+            return !rendersMarkdown && diffLineNumbers.isEmpty && !codeBlocks.isEmpty
+        case #selector(unfoldAllCodeBlocks(_:)):
+            return foldingManager?.foldedBlockIdentities.isEmpty == false
         case #selector(toggleMarkdownBold(_:)), #selector(toggleMarkdownItalic(_:)),
              #selector(toggleMarkdownCode(_:)), #selector(insertMarkdownLink(_:)):
             return isEditable && rendersMarkdown
@@ -3229,6 +3567,10 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// the span held. At the start of a heading or a list item, what goes is
     /// the `##` or the `-`: the block becomes a paragraph, as the line shows.
     override func deleteBackward(_ sender: Any?) {
+        if !hasMarkedText(), editorSelections.count > 1 {
+            deleteAtEditorSelections(backward: true)
+            return
+        }
         let selection = selectedRange()
         let insertionPoint = selection.location
         if usesBracketIndent, isEditable, !hasMarkedText(), selection.length == 0,
@@ -3274,6 +3616,10 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     }
 
     override func deleteForward(_ sender: Any?) {
+        if !hasMarkedText(), editorSelections.count > 1 {
+            deleteAtEditorSelections(backward: false)
+            return
+        }
         guard rendersMarkdown, let folding = foldingManager, isEditable,
               selectedRange().length == 0 else {
             super.deleteForward(sender)
@@ -3489,6 +3835,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// What the last background draw put down, for the tests.
     private(set) var drawnReadingAidsForTesting = (stripes: [NSRect](), guides: [NSRect](),
                                                    dots: [NSRect]())
+    private(set) var drawnActiveIndentGuidesForTesting: [NSRect] = []
 
     /// The code rows a draw of `rect` covers, numbered from the document's
     /// index — or nil where the reading aids are not drawn: rendered
@@ -3534,6 +3881,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     private func drawIndentMarkers(in rect: NSRect) {
         drawnReadingAidsForTesting.guides = []
         drawnReadingAidsForTesting.dots = []
+        drawnActiveIndentGuidesForTesting = []
         let settings = Settings.shared
         let markers = settings.indentMarkers
         guard markers != .none, let container = textContainer,
@@ -3553,8 +3901,10 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
                       let c = scope.geometry.closingRing else { return nil }
                 return (x, o.maxY, c.maxY)
             } : nil
-        (markers == .guides ? Theme.indentGuide
-                            : Theme.gutter.withAlphaComponent(0.8)).setFill()
+        let activeGuide = markers == .guides && settings.bracketMatchStyle == .background
+            ? activeIndentGuide(in: index) : nil
+        let ordinaryInk = markers == .guides ? Theme.indentGuide : Theme.gutter.withAlphaComponent(0.8)
+        ordinaryInk.setFill()
         for (row, line, startsLine) in aid.rows where startsLine {
             let lead = Self.leadingColumns(of: text, line: line, index: index, tabSize: tabSize)
             switch markers {
@@ -3577,7 +3927,14 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
                     // Blended: a plain fill copies the translucent colour in,
                     // and the stripe or band under it showed through as the
                     // code area's colour instead.
-                    mark.fill(using: .sourceOver)
+                    if let activeGuide, level * unit == activeGuide.column, activeGuide.lines.contains(line) {
+                        Theme.activeIndentGuide.setFill()
+                        mark.fill(using: .sourceOver)
+                        ordinaryInk.setFill()
+                        drawnActiveIndentGuidesForTesting.append(mark)
+                    } else {
+                        mark.fill(using: .sourceOver)
+                    }
                     drawnReadingAidsForTesting.guides.append(mark)
                     level += 1
                 }
@@ -3594,6 +3951,18 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
                 break
             }
         }
+    }
+
+    private func activeIndentGuide(in index: LineIndex) -> (column: Int, lines: Range<Int>)? {
+        let endpoints = scopeEndpoints
+        guard endpoints.count == 2 else { return nil }
+        let start = endpoints[0].location
+        let end = endpoints[1].location
+        let firstBodyLine = index.line(at: start) + 1
+        let closingLine = index.line(at: end)
+        guard firstBodyLine < closingLine else { return nil }
+        let column = min(leadingColumns(ofLineAt: start), leadingColumns(ofLineAt: end))
+        return (column, firstBodyLine..<closingLine)
     }
 
     /// Where the 1pt indent guide for that much indentation stands.
@@ -3745,11 +4114,23 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     private(set) var drawnScopeTintsForTesting: [NSRect] = []
     private(set) var drawnScopeTintColoursForTesting: [NSColor] = []
 
-    /// TextKit's enclosing rect supplies the character's advance and its full
-    /// layout row, including when the configured font is proportional.
+    private var scopeEndpoints: [NSRange] {
+        activeJSXTagMatch.map { [$0.openingAngleRange, $0.closingTerminatorRange] } ?? bracketMatchRanges
+    }
+
+    func matchingBracketDestination() -> Int? {
+        refreshBracketMatches()
+        let endpoints = scopeEndpoints
+        guard endpoints.count == 2 else { return nil }
+        let first = endpoints[0]
+        let caret = selectedRange().location
+        return (caret == first.location || caret == NSMaxRange(first)) ? endpoints[1].location : first.location
+    }
+
+    /// Use the enclosing rect for row height and position. Its width can
+    /// include space reserved for a fold label after the last visible glyph.
     private func scopeBackgroundRects() -> [NSRect] {
-        let endpoints = activeJSXTagMatch.map { [$0.openingAngleRange, $0.closingTerminatorRange] }
-            ?? bracketMatchRanges
+        let endpoints = scopeEndpoints
         guard !endpoints.isEmpty, let layoutManager, let container = textContainer,
               let storage = textStorage else { return [] }
         let origin = textContainerOrigin
@@ -3757,11 +4138,21 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         for range in endpoints where NSMaxRange(range) <= storage.length
             && foldingManager?.isCharacterHidden(at: range.location) != true {
             let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            guard glyphs.length == 1 else { continue }
+            let glyph = layoutManager.cgGlyph(at: glyphs.location)
+            let glyphFont = storage.attribute(.font, at: range.location, effectiveRange: nil)
+                as? NSFont ?? font ?? Theme.editorFont()
+            let advance = glyphFont.advancement(forCGGlyph: glyph).width
+            guard advance > 0 else { continue }
             layoutManager.enumerateEnclosingRects(
                 forGlyphRange: glyphs,
                 withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
                 in: container
-            ) { rect, _ in rects.append(rect.offsetBy(dx: origin.x, dy: origin.y)) }
+            ) { rect, _ in
+                var cell = rect.offsetBy(dx: origin.x, dy: origin.y)
+                cell.size.width = min(rect.width, advance)
+                rects.append(cell)
+            }
         }
         return rects
     }
