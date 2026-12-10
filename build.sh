@@ -152,13 +152,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleDisplayName</key>     <string>Puzzle</string>
     <key>CFBundleExecutable</key>      <string>Puzzle</string>
     <key>CFBundleIdentifier</key>      <string>com.example.puzzle</string>
-    <key>CFBundleVersion</key>         <string>2.12</string>
-    <key>CFBundleShortVersionString</key> <string>2.12</string>
+    <key>CFBundleVersion</key>         <string>2.13</string>
+    <key>CFBundleShortVersionString</key> <string>2.13</string>
     <key>CFBundlePackageType</key>     <string>APPL</string>
     <key>CFBundleIconFile</key>        <string>Puzzle-AppIcon</string>
     <key>LSMinimumSystemVersion</key>  <string>13.0</string>
-    <key>NSAppleEventsUsageDescription</key>
-    <string>Puzzle asks iTerm to open a terminal window for the current project.</string>
     <key>NSHighResolutionCapable</key> <true/>
     <key>NSPrincipalClass</key>        <string>NSApplication</string>
 
@@ -280,16 +278,6 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
             <key>LSHandlerRank</key>       <string>Alternate</string>
             <key>LSItemContentTypes</key>
             <array><string>com.adobe.pdf</string></array>
-        </dict>
-        <!-- Books open in the reader pane, which cannot edit them either. -->
-        <dict>
-            <key>CFBundleTypeName</key>    <string>Book</string>
-            <key>CFBundleTypeRole</key>    <string>Viewer</string>
-            <key>LSHandlerRank</key>       <string>Alternate</string>
-            <key>LSItemContentTypes</key>
-            <array>
-                <string>org.idpf.epub-container</string>
-            </array>
         </dict>
         <!-- Files Launch Services cannot type at all — a Dockerfile, a
              .gitignore, an extensionless script — arrive as public.data. An

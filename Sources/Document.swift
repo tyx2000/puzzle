@@ -33,11 +33,164 @@ final class Document {
 
     let url: URL
     let storage: NSTextStorage
-    /// Cheap language *spec* — describes the language without loading its
-    /// grammar. The heavy `LanguageDefinition` is materialised only when the
-    /// document is actually highlighted.
-    let languageSpec: SyntaxHighlighter.LanguageSpec?
+    /// Detected language spec from URL; may be overridden manually by the user.
+    private let detectedLanguageSpec: SyntaxHighlighter.LanguageSpec?
+    var languageSpecOverride: SyntaxHighlighter.LanguageSpec?
+    var languageSpec: SyntaxHighlighter.LanguageSpec? {
+        languageSpecOverride ?? detectedLanguageSpec
+    }
     var isModified = false
+    /// User-toggled read-only lock to prevent accidental edits while viewing code.
+    var isUserReadOnly = false
+    var isUntitled: Bool { url.scheme == DocumentStore.untitledScheme }
+
+    enum LineEnding: String {
+        case lf = "LF"
+        case crlf = "CRLF"
+    }
+
+    private var cachedLineEnding: LineEnding?
+    private var cachedIndentation: (usesTabs: Bool, size: Int)?
+
+    var lineEnding: LineEnding {
+        if let cached = cachedLineEnding { return cached }
+        let sampleLen = min(storage.length, 65_536)
+        let prefix = storage.mutableString.substring(with: NSRange(location: 0, length: sampleLen))
+        let detected: LineEnding = prefix.contains("\r\n") ? .crlf : .lf
+        cachedLineEnding = detected
+        return detected
+    }
+
+    var encodingDisplayName: String {
+        switch textEncoding {
+        case .utf8: return "UTF-8"
+        case .utf16: return "UTF-16"
+        case .isoLatin1: return "ISO-8859-1"
+        default:
+            let cf = CFStringConvertNSStringEncodingToEncoding(textEncoding.rawValue)
+            if cf == CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue) { return "GB18030" }
+            return "Text"
+        }
+    }
+
+    func detectedIndentation() -> (usesTabs: Bool, size: Int) {
+        if let cached = cachedIndentation { return cached }
+        let sampleLen = min(storage.length, 65_536)
+        let prefix = storage.mutableString.substring(with: NSRange(location: 0, length: sampleLen))
+        let lines = prefix.split(separator: "\n", maxSplits: 120, omittingEmptySubsequences: true)
+        var tabLines = 0
+        var spaceLines = 0
+        var minSpaces = Int.max
+        for line in lines {
+            if line.hasPrefix("\t") {
+                tabLines += 1
+            } else if line.hasPrefix(" ") {
+                let count = line.prefix { $0 == " " }.count
+                if count >= 2 {
+                    spaceLines += 1
+                    minSpaces = min(minSpaces, count)
+                }
+            }
+        }
+        let result: (usesTabs: Bool, size: Int)
+        if tabLines > spaceLines {
+            result = (true, Settings.shared.tabSize)
+        } else {
+            let detected = (spaceLines > 0 && minSpaces <= 8) ? minSpaces : Settings.shared.tabSize
+            result = (false, detected)
+        }
+        cachedIndentation = result
+        return result
+    }
+
+    private func invalidateTextMetadataCache() {
+        cachedLineEnding = nil
+        cachedIndentation = nil
+    }
+
+    @discardableResult
+    func reloadWithEncoding(_ encoding: String.Encoding) -> Bool {
+        guard url.isFileURL, !isVirtual, !isPreviewOnly,
+              let data = try? Data(contentsOf: url),
+              let decoded = String(data: data, encoding: encoding) else { return false }
+        isApplyingExternalChange = true
+        defer { isApplyingExternalChange = false }
+        textEncoding = encoding
+        storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: decoded)
+        storage.setAttributes(Theme.textAttributes(color: Theme.foreground),
+                              range: NSRange(location: 0, length: storage.length))
+        invalidateLineIndex()
+        invalidateTextMetadataCache()
+        isModified = false
+        hasDiskConflict = false
+        lastLocalEditAt = nil
+        lastKnownDiskModificationDate = Self.modificationDate(for: url)
+        markUnhighlighted()
+        HighlightService.shared.highlight(self)
+        NotificationCenter.default.post(name: Self.didReloadFromDisk, object: self)
+        return true
+    }
+
+    func convertLineEnding(to target: LineEnding) {
+        guard !isReadOnly else { return }
+        let current = storage.string
+        let normalized = current.replacingOccurrences(of: "\r\n", with: "\n")
+        let updated = target == .crlf ? normalized.replacingOccurrences(of: "\n", with: "\r\n") : normalized
+        guard updated != current else { return }
+        storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: updated)
+        invalidateLineIndex()
+        cachedLineEnding = target
+        isModified = true
+        markUnhighlighted()
+        HighlightService.shared.highlight(self)
+    }
+
+    func saveAs(to destination: URL) throws {
+        let data: Data
+        let savedEncoding: String.Encoding
+        if let encoded = storage.string.data(using: textEncoding) {
+            data = encoded
+            savedEncoding = textEncoding
+        } else if let utf8 = storage.string.data(using: .utf8) {
+            data = utf8
+            savedEncoding = .utf8
+        } else {
+            throw SaveError.encodingFailure
+        }
+        try data.write(to: destination.resolvingSymlinksInPath(), options: .atomic)
+        textEncoding = savedEncoding
+        if isUntitled { isModified = false }
+    }
+
+    @discardableResult
+    func revertToSaved() -> Bool {
+        guard url.isFileURL, !isVirtual, !isPreviewOnly,
+              let data = try? Data(contentsOf: url) else { return false }
+        let decodedText: String
+        if let s = String(data: data, encoding: textEncoding) {
+            decodedText = s
+        } else if let pair = Self.decodeText(data) {
+            decodedText = pair.text
+            textEncoding = pair.encoding
+        } else {
+            return false
+        }
+        isApplyingExternalChange = true
+        defer { isApplyingExternalChange = false }
+        storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: decodedText)
+        storage.setAttributes(Theme.textAttributes(color: Theme.foreground),
+                              range: NSRange(location: 0, length: storage.length))
+        invalidateLineIndex()
+        invalidateTextMetadataCache()
+        isModified = false
+        hasDiskConflict = false
+        lastLocalEditAt = nil
+        lastKnownDiskModificationDate = Self.modificationDate(for: url)
+        markUnhighlighted()
+        HighlightService.shared.highlight(self)
+        NotificationCenter.default.post(name: Self.didReloadFromDisk, object: self)
+        return true
+    }
 
     /// True when the file isn't displayable text (binary: images, archives,
     /// object files…). Such documents show a placeholder and are read-only.
@@ -55,10 +208,6 @@ final class Document {
     /// Video gets the whole pane; audio gets a controls bar.
     private(set) var isVideoMedia = false
 
-    /// True when the file is a book the reader pane opens. Like media, none of
-    /// it is loaded here: the reader maps the archive and inflates one chapter
-    /// at a time.
-    private(set) var isEPUB = false
     /// PDFKit owns rendering; the text storage only holds the file caption.
     private(set) var isPDF = false
     /// SVG is source that is also a picture: the buffer is the file, and the
@@ -70,7 +219,16 @@ final class Document {
     /// True when a preview view owns the pane — the picture, the player — and
     /// the buffer holds a caption rather than the file. Everything that reads
     /// the buffer as source (definitions, blame, folding) has to skip these.
-    var isPreviewOnly: Bool { isImage || isMedia || isEPUB || isPDF }
+    /// Markdown files open in a dedicated, read-only preview pane.
+    var isMarkdownPreview: Bool {
+        !isVirtual && !isUnsupported && detectedLanguageSpec?.name == "markdown"
+    }
+
+    /// Large text files (> 16 MB) open in a read-only chunked viewer instead of loading into RAM.
+    private(set) var isLargeText = false
+    private(set) var largeFileByteSize: UInt64 = 0
+
+    var isPreviewOnly: Bool { isImage || isMedia || isPDF || isMarkdownPreview || isLargeText }
 
     /// Image formats AppKit can decode and we're happy to preview.
     ///
@@ -95,9 +253,6 @@ final class Document {
         "mp3", "m4a", "aac", "wav", "aif", "aiff", "caf", "flac",
     ]
     static let mediaExtensions: Set<String> = videoExtensions.union(audioExtensions)
-    /// EPUB is the one book format that is an open container of XHTML. Kindle's
-    /// .mobi/.azw3 are a different, proprietary format and stay unsupported.
-    static let bookExtensions: Set<String> = ["epub"]
     /// TextKit materialises several representations of a buffer. Refuse files
     /// large enough to turn one accidental click on a generated log into a
     /// hundreds-of-megabytes allocation spike.
@@ -116,7 +271,7 @@ final class Document {
 
     /// Images, generated diffs and unreadable/unsupported files must never be
     /// written back from their display-only placeholder.
-    var isReadOnly: Bool { isUnsupported || isVirtual || isPreviewOnly }
+    var isReadOnly: Bool { isUnsupported || isVirtual || isPreviewOnly || isUserReadOnly }
 
     /// Preserve the encoding that was decoded instead of silently converting a
     /// Latin-1 or GBK source file to UTF-8 on its first save.
@@ -259,21 +414,6 @@ final class Document {
     }
     /// Markdown syntax characters retained in storage but collapsed by each
     /// pane's layout manager when their line is not being edited.
-    private(set) var markdownSyntaxRanges: [NSRange] = []
-    /// What each block puts in front of its text; hidden even on the line
-    /// being edited, unless the caret is inside it.
-    private(set) var markdownLeadRanges: [NSRange] = []
-    private(set) var markdownCollapsedLineRanges: [NSRange] = []
-    private(set) var markdownCodeBlocks: [MarkdownCodeBlockDecoration] = []
-    private(set) var markdownTables: [MarkdownTableDecoration] = []
-    private(set) var markdownTasks: [MarkdownTaskDecoration] = []
-    private(set) var markdownLineMarkers: [MarkdownLineMarkerDecoration] = []
-    private(set) var markdownRules: [MarkdownRuleDecoration] = []
-    private(set) var markdownImages: [MarkdownImageDecoration] = []
-    private(set) var markdownGlyphReplacements: [MarkdownGlyphReplacement] = []
-    private(set) var markdownLinks: [MarkdownLinkDecoration] = []
-    private(set) var markdownSpans: [MarkdownSpanDecoration] = []
-
     /// Tab label override (diffs show "file.swift (diff)" / "… @ abc1234").
     private(set) var displayName: String?
 
@@ -285,7 +425,7 @@ final class Document {
     init(virtualURL: URL, text: String, displayName: String? = nil) {
         defer { observeStorageEdits() }
         self.url = virtualURL
-        self.languageSpec = nil
+        self.detectedLanguageSpec = nil
         self.isVirtual = true
         self.displayName = displayName
         storage = NSTextStorage(string: text)
@@ -293,10 +433,20 @@ final class Document {
                               range: NSRange(location: 0, length: storage.length))
     }
 
+    init(untitledURL: URL, displayName: String) {
+        defer { observeStorageEdits() }
+        self.url = untitledURL
+        self.detectedLanguageSpec = nil
+        self.displayName = displayName
+        storage = NSTextStorage(string: "")
+        storage.setAttributes(Theme.textAttributes(color: Theme.foreground),
+                              range: NSRange(location: 0, length: 0))
+    }
+
     init(url: URL) {
         defer { observeStorageEdits() }
         self.url = url
-        self.languageSpec = SyntaxHighlighter.spec(for: url)
+        self.detectedLanguageSpec = SyntaxHighlighter.spec(for: url)
         self.lastKnownDiskModificationDate = Self.modificationDate(for: url)
 
         let ext = url.pathExtension.lowercased()
@@ -322,11 +472,10 @@ final class Document {
         // Books take the media path for the same reason: the reader maps the
         // archive and inflates single chapters, so the whole-file limits below
         // would only stop a large book from opening at all.
-        if Self.bookExtensions.contains(ext) || ext == "pdf",
+        if ext == "pdf",
            let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
            let fileSize = values.fileSize {
-            isEPUB = Self.bookExtensions.contains(ext)
-            isPDF = ext == "pdf"
+            isPDF = true
             let bytes = ByteCountFormatter.string(
                 fromByteCount: Int64(fileSize), countStyle: .file)
             storage = NSTextStorage(string: "\(url.lastPathComponent)  ·  \(bytes)")
@@ -339,6 +488,20 @@ final class Document {
         let byteLimit = hasImageExtension ? Self.maxImageFileBytes : Self.maxTextFileBytes
         if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
            let fileSize = values.fileSize, fileSize > byteLimit {
+            if !hasImageExtension,
+               let handle = try? FileHandle(forReadingFrom: url),
+               let sample = try? handle.read(upToCount: 8192),
+               !Self.looksBinary(sample) {
+                try? handle.close()
+                isLargeText = true
+                largeFileByteSize = UInt64(fileSize)
+                let bytes = ByteCountFormatter.string(
+                    fromByteCount: Int64(fileSize), countStyle: .file)
+                storage = NSTextStorage(string: "\(url.lastPathComponent)  ·  \(bytes)")
+                storage.setAttributes(Theme.textAttributes(color: Theme.foreground),
+                                      range: NSRange(location: 0, length: storage.length))
+                return
+            }
             isUnsupported = true
             storage = NSTextStorage(string: Self.largeFileMessage(
                 for: url, byteCount: fileSize, limit: byteLimit))
@@ -399,7 +562,7 @@ final class Document {
             text = Self.unsupportedMessage(for: url, byteCount: data.count)
         }
         let presentation = Self.presentation(of: data, text: text, url: url,
-                                             spec: languageSpec,
+                                             spec: detectedLanguageSpec,
                                              isUnsupported: isUnsupported)
         isDisplayFormatted = presentation.isDisplayFormatted
         if presentation.isMinifiedPreview {
@@ -707,36 +870,6 @@ final class Document {
             name: Self.structureDidChange, object: self)
     }
 
-    func updateMarkdownPresentation(_ presentation: MarkdownPresentation,
-                                    synchronize: Bool = false) {
-        guard synchronize || presentation.hiddenSyntaxRanges != markdownSyntaxRanges
-                || presentation.leadRanges != markdownLeadRanges
-                || presentation.collapsedLineRanges != markdownCollapsedLineRanges
-                || presentation.codeBlocks != markdownCodeBlocks
-                || presentation.tables != markdownTables
-                || presentation.tasks != markdownTasks
-                || presentation.lineMarkers != markdownLineMarkers
-                || presentation.rules != markdownRules
-                || presentation.images != markdownImages
-                || presentation.glyphReplacements != markdownGlyphReplacements
-                || presentation.links != markdownLinks
-                || presentation.spans != markdownSpans else { return }
-        markdownSyntaxRanges = presentation.hiddenSyntaxRanges
-        markdownLeadRanges = presentation.leadRanges
-        markdownCollapsedLineRanges = presentation.collapsedLineRanges
-        markdownCodeBlocks = presentation.codeBlocks
-        markdownTables = presentation.tables
-        markdownTasks = presentation.tasks
-        markdownLineMarkers = presentation.lineMarkers
-        markdownRules = presentation.rules
-        markdownImages = presentation.images
-        markdownGlyphReplacements = presentation.glyphReplacements
-        markdownLinks = presentation.links
-        markdownSpans = presentation.spans
-        NotificationCenter.default.post(
-            name: Self.structureDidChange, object: self)
-    }
-
     /// Approximate retained bytes used by this document. Attributed text costs
     /// more than its UTF-16 characters because syntax runs retain attributes.
     var estimatedMemoryCost: Int {
@@ -817,7 +950,7 @@ final class Document {
     func reloadFromDiskIfLatest(observedAt: Date = Date()) -> Bool {
         // A bounded preview is read-only, but it still tracks its file: the
         // build that minified it may well un-minify it again.
-        guard url.isFileURL, !isReadOnly || isMinifiedPreview else { return false }
+        guard url.isFileURL, !isReadOnly || isMinifiedPreview || isMarkdownPreview else { return false }
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
               data.count <= Self.maxTextFileBytes,
               !Self.looksBinary(data),

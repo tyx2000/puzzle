@@ -10,10 +10,22 @@ final class Settings {
     /// The palette to paint, by `ThemePalette.id`. Saved while Puzzle runs,
     /// it is painted at once, like the fonts.
     var theme = ThemePalette.default.id
-    private var themeOverrides: [String: UInt32] = [:]
+    private(set) var themeOverrides: [String: UInt32] = [:]
 
     var resolvedTheme: ThemePalette {
         (ThemePalette.named(theme) ?? .default).overriding(themeOverrides)
+    }
+
+    func setThemeOverride(_ key: String, rgb: UInt32?) {
+        if let rgb {
+            themeOverrides[key] = rgb & 0xFFFFFF
+        } else {
+            themeOverrides.removeValue(forKey: key)
+        }
+    }
+
+    func resetThemeOverrides() {
+        themeOverrides.removeAll()
     }
 
     // Editor (buffer) font
@@ -24,8 +36,8 @@ final class Settings {
     var codeLineHeight: CGFloat = 27
     var tabSize = 4
     var showInlineBlame = true
-    var showCompletion = true
-    var formatOnSave = true
+    /// Auto-save modified files when leaving focus, switching tabs, or closing.
+    var autoSave = true
     /// Every other code line on a faint band, so the eye keeps its row on the
     /// way back from the end of a long line.
     var zebraStripes = true
@@ -36,7 +48,17 @@ final class Settings {
         case guide, background, none
     }
 
-    private static let defaultBracketMatchBackground: UInt32 = 0x92C900
+    static let defaultBracketMatchBackground: UInt32 = 0x92C900
+    static let recommendedBracketMatchColors: [(name: String, rgb: UInt32)] = [
+        ("牛油果绿", 0x92C900),
+        ("亮黄绿", 0xBFE800),
+        ("金黄", 0xFFD000),
+        ("橘橙", 0xFF9624),
+        ("电光青", 0x00D7FF),
+        ("薄荷绿", 0x00E3A2),
+        ("玫粉", 0xFF68BB),
+        ("亮紫", 0xBC87FF),
+    ]
     var bracketMatchStyle = BracketMatchStyle.guide
     var bracketMatchBackground = defaultBracketMatchBackground
 
@@ -63,26 +85,13 @@ final class Settings {
     /// Exact height of one file-tree row, in points.
     var treeLineHeight: CGFloat = 22
 
-    private var needsAbsoluteLineHeightMigration = false
-
     static var fileURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/puzzle/settings.json")
     }
 
-    /// Every configurable key, rendered with the values currently in effect.
-    /// Used both to create the file and to upgrade an older one in place.
-    /// The documented settings.json this build writes.
+    /// The JSON this build writes.
     var documentedContentsForTesting: String { contents() }
-
-    private static let themeOptions = {
-        let width = ThemePalette.all.map(\.id.count).max() ?? 0
-        return ThemePalette.all.map { palette in
-            let quoted = "\"\(palette.id)\""
-            let padding = String(repeating: " ", count: width + 2 - quoted.count + 2)
-            return "  //   \(quoted)\(padding)\(palette.summary)"
-        }
-    }()
 
     private func contents() -> String {
         func num(_ v: CGFloat) -> String {
@@ -94,295 +103,42 @@ final class Settings {
             guard v == v.rounded(), abs(v) < 1e15 else { return String(format: "%g", Double(v)) }
             return String(Int(v))
         }
-        let themes = Self.themeOptions.joined(separator: "\n")
-        let markerWidth = IndentMarkers.allCases.map(\.rawValue.count).max() ?? 0
-        let markers = IndentMarkers.allCases.map { marker in
-            let quoted = "\"\(marker.rawValue)\""
-            let padding = String(repeating: " ", count: markerWidth + 2 - quoted.count + 2)
-            return "  //   \(quoted)\(padding)\(marker.summary)"
-        }.joined(separator: "\n")
         return """
         {
-          // ───────────────────────────────────────────────────────────────────────
-          // Puzzle settings. Save this file (⌘S) to apply changes immediately.
-          // Every property below is listed with its current value.
-          // `//` comments are allowed.
-          // ───────────────────────────────────────────────────────────────────────
-
-          // ── Appearance ─────────────────────────────────────────────────────────
-
-          // Colour theme for the whole window and the code. Applies as soon as
-          // this file is saved. One of:
-        \(themes)
           "theme": "\(theme)",
-
-        \(Self.themeOverrideExamples(for: ThemePalette.named(theme) ?? .default,
-                                     overrides: themeOverrides)),
-
-          // ── Editor (buffer) text ───────────────────────────────────────────────
-
-          // Font family for code in the editor. Any installed font name,
-          // e.g. "Monaco", "Menlo", "SF Mono", "JetBrains Mono".  Default: "Monaco"
+        \(Self.themeOverridesJSON(overrides: themeOverrides)),
           "buffer_font_family": "\(fontFamily)",
-
-          // Code font size in points. Range 6–72.  Default: 12
           "buffer_font_size": \(num(fontSize)),
-
-          // Code font weight. 400 = regular, 600+ renders bold.  Default: 400
           "buffer_font_weight": \(num(fontWeight)),
-
-          // Exact height of one code row in points. Range 8–200.  Default: 27
           "code_line_height": \(num(codeLineHeight)),
-
-          // Width of a tab character, in characters. Range 1–16.  Default: 4
           "tab_size": \(tabSize),
-
-          // Suggest symbols while typing, using installed language servers (clangd, sourcekit-lsp, etc.).
-          "show_completion": \(showCompletion),
-
-          // Format the current code file on explicit Save (⌘S) using an installed CLI formatter.  Default: true
-          "format_on_save": \(formatOnSave),
-
-          // Show git blame (author, time, subject) after the cursor's line.  Default: true
+          "auto_save": \(autoSave),
           "show_inline_blame": \(showInlineBlame),
-
-          // Every other code line on a faint band, so a long line's row is easy
-          // to keep.  Default: true
           "zebra_stripes": \(zebraStripes),
-
-          // What marks each line's leading indentation. One of:
-        \(markers)
           "indent_markers": "\(indentMarkers.rawValue)",
-
-        \(Self.bracketMatchStyleSetting(bracketMatchStyle)),
-
-        \(Self.bracketMatchBackgroundSetting(bracketMatchBackground)),
-
-          // ── UI text: left panel (file tree, search, git), tabs ─────────────────
-
-          // Font family for the left panel, tabs and panels.  Default: "Monaco"
+          "bracket_match_style": "\(bracketMatchStyle.rawValue)",
+          "bracket_match_background": "\(String(format: "#%06X", bracketMatchBackground))",
           "ui_font_family": "\(uiFontFamily)",
-
-          // Base UI font size in points. Scales the whole panel/tab type
-          // hierarchy proportionally (smaller labels stay relatively
-          // smaller), and row heights grow to match. Range 8–32.  Default: 12
           "ui_font_size": \(num(uiFontSize)),
-
-          // UI font weight. 400 = regular, 600+ renders bold.  Default: 400
           "ui_font_weight": \(num(uiFontWeight)),
-
-          // Exact height of one file-tree row in points. Range 8–200.  Default: 22
           "tree_line_height": \(num(treeLineHeight))
         }
         """
     }
 
-    private static func bracketMatchStyleSetting(_ style: BracketMatchStyle) -> String {
-        """
-          // 括号和标签的匹配样式：guide = 引导线，background = 字符底色，none = 关闭。
-          "bracket_match_style": "\(style.rawValue)"
-        """
-    }
-
-    private static func bracketMatchBackgroundSetting(_ rgb: UInt32) -> String {
-        """
-          // background 模式的底色，支持任意 #RRGGBB。宽度贴合字符，高度铺满一行。
-          // A 牛油果绿 #92C900    B 亮黄绿 #BFE800
-          // C 金黄     #FFD000    D 橘橙   #FF9624
-          // E 电光青   #00D7FF    F 薄荷绿 #00E3A2
-          // G 玫粉     #FF68BB    H 亮紫   #BC87FF
-          "bracket_match_background": "\(String(format: "#%06X", rgb))"
-        """
-    }
-
-    /// Keys checked by the original settings migration. Theme overrides are
-    /// documented separately so adding them preserves existing comments.
-    private static let knownKeys = [
-        "theme",
-        "buffer_font_family", "buffer_font_size", "buffer_font_weight",
-        "code_line_height",
-        "tab_size", "show_inline_blame", "zebra_stripes", "indent_markers",
-        "ui_font_family", "ui_font_size", "ui_font_weight", "tree_line_height",
-    ]
-
-    /// Accepted by older settings files but no longer backed by UI behavior.
-    private static let retiredKeys = [
-        "show_wrap_guides", "wrap_column", "show_indent_guides",
-        "buffer_line_height", "ui_line_height",
-        "active_code_foreground", "active_code_background",
-        "active_file_foreground", "active_file_background",
-    ]
-
-    /// Refresh the generated choices and retire old theme names in place,
-    /// preserving custom settings and comments.
-    static func updatedThemeSettings(in text: String) -> String {
-        let ids = ThemePalette.all.map(\.id) + ThemePalette.retiredThemes.keys.sorted()
-        let choices = ids.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
-        let option = #"^  //   "(?:\#(choices))"[ \t]+[^\r\n]*\r?\n"#
-        let generatedList = #"(?m)(?:\#(option))+(?=^[ \t]*"theme"[ \t]*:)"#
-        let newline = text.contains("\r\n") ? "\r\n" : "\n"
-        let documented = text.replacingOccurrences(
-            of: generatedList, with: themeOptions.joined(separator: newline) + newline,
-            options: .regularExpression
-        )
-        guard let savedTheme = decodedSettings(documented)?["theme"] as? String,
-              let replacement = ThemePalette.replacement(for: savedTheme) else { return documented }
-
-        let escapedName = NSRegularExpression.escapedPattern(for: savedTheme)
-        let themeField = #"(?m)^[ \t]*"theme"[ \t]*:[ \t]*"(\#(escapedName))""#
-        guard let field = try? NSRegularExpression(pattern: themeField) else { return documented }
-        let matches = field.matches(in: documented,
-                                    range: NSRange(documented.startIndex..., in: documented))
-        guard matches.count == 1,
-              let valueRange = Range(matches[0].range(at: 1), in: documented) else { return documented }
-        var migrated = documented
-        migrated.replaceSubrange(valueRange, with: replacement.id)
-        return migrated
-    }
-
-    private static func themeOverrideExamples(for palette: ThemePalette,
-                                              overrides: [String: UInt32] = [:]) -> String {
-        let groups = ThemePalette.colorGroups.map { group in
-            let fields = group.fields.map { field in
-                let override = overrides[field.name]
-                let example = String(format: "#%06X", override ?? palette[keyPath: field.path])
-                let prefix = override == nil ? "// " : ""
-                return "    \(prefix)\"\(field.name)\": \"\(example)\", // \(field.description)"
-            }
-            return (["    // \(group.title)"] + fields).joined(separator: "\n")
-        }.joined(separator: "\n\n")
+    private static func themeOverridesJSON(overrides: [String: UInt32]) -> String {
+        guard !overrides.isEmpty else {
+            return "  \"theme_overrides\": {}"
+        }
+        let entries = overrides.keys.sorted().map { key in
+            "    \"\(key)\": \"\(String(format: "#%06X", overrides[key]! & 0xFFFFFF))\""
+        }.joined(separator: ",\n")
         return """
-          // 自定义当前 theme 的配色。示例取自生成时所选的主题。
-          // 去掉要调整的行开头的 //，写入 #RRGGBB。保存后立即生效。
-          // 注释掉的颜色沿用主题，多项末尾的逗号可以保留。
           "theme_overrides": {
-        \(groups)
+        \(entries)
           }
         """
     }
-
-    /// Append the colour examples before the object closes, preserving its
-    /// existing values and comments, including a comment after the last key.
-    static func addingThemeOverrideExamples(to text: String) -> String {
-        guard let json = decodedSettings(text), json["theme_overrides"] == nil else { return text }
-        let palette = (json["theme"] as? String).flatMap(ThemePalette.named) ?? .default
-        return appendingSettings(themeOverrideExamples(for: palette), to: text, isEmpty: json.isEmpty)
-    }
-
-    static func addingBracketMatchSettings(to text: String) -> String {
-        guard let json = decodedSettings(text) else { return text }
-        var missing: [String] = []
-        if json["bracket_match_style"] == nil {
-            missing.append(bracketMatchStyleSetting(.guide))
-        }
-        if json["bracket_match_background"] == nil {
-            missing.append(bracketMatchBackgroundSetting(defaultBracketMatchBackground))
-        }
-        guard !missing.isEmpty else { return text }
-        return appendingSettings(missing.joined(separator: ",\n\n"), to: text, isEmpty: json.isEmpty)
-    }
-
-    private static func appendingSettings(_ entries: String, to text: String, isEmpty: Bool) -> String {
-        guard let end = lastJSONCharacter(in: text[...]), text[end] == "}",
-              let previous = lastJSONCharacter(in: text[..<end]) else { return text }
-        let newline = text.contains("\r\n") ? "\r\n" : "\n"
-        let settings = entries.replacingOccurrences(of: "\n", with: newline)
-        let split = text.index(after: previous)
-        let comma = isEmpty || text[previous] == "," ? "" : ","
-        let prefix = text[..<split] + comma + text[split..<end]
-        let gap = prefix.last?.isNewline == true ? newline : newline + newline
-        let result = "\(prefix)\(gap)\(settings)\(newline)\(text[end...])"
-        return decodedSettings(result) != nil ? result : text
-    }
-
-    /// Last non-whitespace character outside JSON5 strings and comments
-    /// (`// ...`, `/* ... */`, `"..."`, `'...'`).
-    private static func lastJSONCharacter(in text: Substring) -> String.Index? {
-        var stringQuote: Character?
-        var escaped = false
-        var inLineComment = false
-        var inBlockComment = false
-        var lastNonWhitespace: String.Index?
-        var index = text.startIndex
-        while index < text.endIndex {
-            let character = text[index]
-            let next = text.index(after: index)
-            if inLineComment {
-                if character.isNewline { inLineComment = false }
-                index = next
-                continue
-            }
-            if inBlockComment {
-                if character == "*", next < text.endIndex, text[next] == "/" {
-                    inBlockComment = false
-                    index = text.index(after: next)
-                } else {
-                    index = next
-                }
-                continue
-            }
-            if let quote = stringQuote {
-                lastNonWhitespace = index
-                if escaped {
-                    escaped = false
-                } else if character == "\\" {
-                    escaped = true
-                } else if character == quote {
-                    stringQuote = nil
-                }
-                index = next
-                continue
-            }
-            if character == "/", next < text.endIndex {
-                if text[next] == "/" {
-                    inLineComment = true
-                    index = text.index(after: next)
-                    continue
-                }
-                if text[next] == "*" {
-                    inBlockComment = true
-                    index = text.index(after: next)
-                    continue
-                }
-            }
-            if character == "\"" || character == "'" {
-                stringQuote = character
-                lastNonWhitespace = index
-            } else if !character.isWhitespace {
-                lastNonWhitespace = index
-            }
-            index = next
-        }
-        return lastNonWhitespace
-    }
-
-    /// A file written by an earlier build won't contain options added since, so
-    /// those options are invisible and look "missing". Rewrite it with the full
-    /// documented set, preserving every value already loaded.
-    func upgradeFileIfNeeded() {
-        guard let text = try? String(contentsOf: Self.fileURL, encoding: .utf8),
-              Self.decodedSettings(text) != nil else { return }
-        let missing = Self.knownKeys.filter { !text.contains("\"\($0)\"") }
-        let retired = Self.retiredKeys.filter { text.contains("\"\($0)\"") }
-        guard !missing.isEmpty || !retired.isEmpty || needsAbsoluteLineHeightMigration else {
-            let updated = Self.addingBracketMatchSettings(
-                to: Self.addingThemeOverrideExamples(to: Self.updatedThemeSettings(in: text)))
-            if updated != text {
-                try? updated.write(to: Self.fileURL, atomically: true, encoding: .utf8)
-            }
-            return
-        }
-        try? contents().write(to: Self.fileURL, atomically: true, encoding: .utf8)
-        var changes: [String] = []
-        if !missing.isEmpty { changes.append("added \(missing.joined(separator: ", "))") }
-        if !retired.isEmpty { changes.append("removed \(retired.joined(separator: ", "))") }
-        if needsAbsoluteLineHeightMigration {
-            changes.append("converted line heights to absolute points")
-            needsAbsoluteLineHeightMigration = false
-        }
-        FileHandle.standardError.write(Data("puzzle: updated settings: \(changes.joined(separator: "; "))\n".utf8))
-    }
-
 
     /// Create the file with defaults if it doesn't exist, and return its URL.
     @discardableResult
@@ -397,52 +153,11 @@ final class Settings {
         return url
     }
 
-    /// Strip `//` comments (Zed's settings are JSONC) without touching slashes
-    /// inside string values. Scanning per character is what makes a line like
-    ///
-    ///     "ui_font_family": "Iosevka // Term",   // my font
-    ///
-    /// work: the first `//` sits inside the string, only the second ends the
-    /// line. Giving up on such a line left the trailing comment in place and
-    /// made the whole file unparseable, which silently reverted every setting.
-    static func strippingComments(_ raw: String) -> String {
-        raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-            .map { String(strippingComment(in: $0)) }
-            .joined(separator: "\n")
-    }
-
-    /// JSON strings never span lines, so the string state starts fresh on each.
-    private static func strippingComment(in line: Substring) -> Substring {
-        var inString = false
-        var escaped = false
-        var previousWasSlash = false
-        var index = line.startIndex
-        while index < line.endIndex {
-            let character = line[index]
-            if inString {
-                if escaped { escaped = false }
-                else if character == "\\" { escaped = true }
-                else if character == "\"" { inString = false }
-            } else if character == "\"" {
-                inString = true
-                previousWasSlash = false
-            } else if character == "/" {
-                if previousWasSlash { return line[line.startIndex..<line.index(before: index)] }
-                previousWasSlash = true
-            } else {
-                previousWasSlash = false
-            }
-            index = line.index(after: index)
-        }
-        return line
-    }
-
     private static func decodedSettings(_ text: String) -> [String: Any]? {
         try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .json5Allowed) as? [String: Any]
     }
 
     func load(from url: URL = Settings.fileURL) {
-        needsAbsoluteLineHeightMigration = false
         guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return }
         guard let json = Self.decodedSettings(raw) else {
             // Silently keeping the defaults hides a typo: the whole file is
@@ -485,12 +200,10 @@ final class Settings {
                 codeLineHeight = v
             } else if v >= 1, v <= 3 {
                 codeLineHeight = NSLayoutManager().defaultLineHeight(for: editorFont()) * v
-                needsAbsoluteLineHeightMigration = true
             }
         }
         if let v = number("tab_size"), v >= 1, v <= 16 { tabSize = Int(v) }
-        if let v = json["show_completion"] as? Bool { showCompletion = v }
-        if let v = json["format_on_save"] as? Bool { formatOnSave = v }
+        if let v = json["auto_save"] as? Bool { autoSave = v }
         if let v = json["show_inline_blame"] as? Bool { showInlineBlame = v }
         if let v = json["zebra_stripes"] as? Bool { zebraStripes = v }
         if let v = json["indent_markers"] as? String {
@@ -527,7 +240,6 @@ final class Settings {
             } else if v >= 1, v <= 3 {
                 let natural = ceil(uiFont(baseline: 12).boundingRectForFont.height)
                 treeLineHeight = natural * v
-                needsAbsoluteLineHeightMigration = true
             }
         }
     }
@@ -568,6 +280,17 @@ final class Settings {
             font = bold
         }
         return font
+    }
+
+    /// Persist current in-memory settings to disk and notify the UI immediately.
+    func saveAndNotify() {
+        let url = Self.fileURL
+        let fm = FileManager.default
+        try? fm.createDirectory(at: url.deletingLastPathComponent(),
+                                withIntermediateDirectories: true)
+        try? contents().write(to: url, atomically: true, encoding: .utf8)
+        Theme.invalidateCaches()
+        NotificationCenter.default.post(name: Self.didChange, object: nil)
     }
 
     /// Reload from disk and notify the UI.

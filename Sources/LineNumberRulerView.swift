@@ -23,9 +23,6 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
     static let changeLinkAlpha: CGFloat = 0.28
 
     func linkChange(_ change: GitLineChanges.Change?, to panel: NSWindow?) {
-        // From one change to another: the mark's end of the join slides from
-        // the old mark to the new one, in step with the panel moving — or,
-        // with Reduce Motion on, jumps there as the panel does.
         if let drawn = lastLink, let change, linkedChange != nil, linkedChange != change,
            !GitChangePanel.reducesMotion {
             linkTransition = (drawn.span, drawn.colour, CACurrentMediaTime(),
@@ -118,11 +115,17 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
     }
     private var numberRows: [NumberRow] = []
     private var hoveredNumber: NumberRow?
-    private var displayedHoverMark: NSRect?
-    private var hoverTimer: Timer?
-    private var hoverLastTick: CFTimeInterval?
+    private var hoverFadeRows: [NumberRow] = []
+    private lazy var hoverFadePool = HoverFadePool(
+        canAnimate: { [weak self] in
+            guard let self, self.window?.isVisible == true else { return false }
+            return !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        },
+        onInvalidate: { [weak self] _ in
+            self?.needsDisplay = true
+        }
+    )
     private var hoverNeedsRealignment = true
-    private static let hoverResponseTime: TimeInterval = 0.03
     private(set) var pointingHandForTesting = false
     private var cachedCodeBlocks: [CodeBlock] = []
     private var foldableByLine: [Int: CodeBlock] = [:]
@@ -162,13 +165,13 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
-        hoverTimer?.invalidate()
     }
 
     @objc private func redraw() {
         hoverNeedsRealignment = true
-        stopHoverMovement()
         hoveredNumber = nil
+        hoverFadeRows.removeAll()
+        hoverFadePool.clear()
         updateThickness()
         needsDisplay = true
     }
@@ -277,58 +280,15 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
     }
 
     private func setHoveredNumber(_ row: NumberRow?, animated: Bool) {
-        let canAnimate = animated && window?.isVisible == true
-            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        guard row != hoveredNumber else {
-            if !canAnimate { stopHoverMovement() }
-            return
-        }
-        let shown = displayedHoverPill
+        guard row != hoveredNumber else { return }
         hoveredNumber = row
-        guard canAnimate, let shown, let row, abs(shown.minY - row.pill.minY) > 0.25 else {
-            stopHoverMovement()
-            needsDisplay = true
-            return
+        if let row {
+            hoverFadeRows.removeAll { $0.pill == row.pill }
+            hoverFadeRows.append(row)
         }
-        displayedHoverMark = shown
-        if hoverTimer == nil {
-            hoverLastTick = CACurrentMediaTime()
-            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-                self?.advanceHoverMark()
-            }
-            hoverTimer = timer
-            RunLoop.main.add(timer, forMode: .common)
-        }
-    }
-
-    private func advanceHoverMark() {
-        guard let row = hoveredNumber, let shown = displayedHoverMark,
-              window?.isVisible == true,
-              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
-            stopHoverMovement()
-            needsDisplay = true
-            return
-        }
-        let time = CACurrentMediaTime()
-        let elapsed = max(0, time - (hoverLastTick ?? time))
-        hoverLastTick = time
-        let amount = CGFloat(-expm1(-elapsed / Self.hoverResponseTime))
-        displayedHoverMark = NSRect(
-            x: row.pill.minX, y: shown.minY + (row.pill.minY - shown.minY) * amount,
-            width: row.pill.width, height: shown.height + (row.pill.height - shown.height) * amount)
-        if let displayedHoverMark,
-           max(abs(displayedHoverMark.minY - row.pill.minY),
-               abs(displayedHoverMark.height - row.pill.height)) <= 0.25 { stopHoverMovement() }
-        needsDisplay = true
-    }
-
-    private func stopHoverMovement() {
-        let wasMoving = hoverTimer != nil || displayedHoverMark != nil
-        hoverTimer?.invalidate()
-        hoverTimer = nil
-        hoverLastTick = nil
-        displayedHoverMark = nil
-        if wasMoving { needsDisplay = true }
+        hoverFadePool.setTarget(row?.pill, animated: animated)
+        let activeRects = hoverFadePool.entries.map(\.rect)
+        hoverFadeRows.removeAll { r in !activeRects.contains(r.pill) }
     }
 
     private func foldNumber(at point: NSPoint) -> Bool {
@@ -337,7 +297,6 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
               let block = textView.codeBlocks.first(where: { $0.identity == identity }) else { return false }
         textView.toggleFold(block)
         hoverNeedsRealignment = true
-        stopHoverMovement()
         needsDisplay = true
         return true
     }
@@ -455,13 +414,6 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
                 }
                 return
             }
-            // Markdown fence and table-separator source lines are collapsed to
-            // layout control rows. Drawing their numbers into a 1pt fragment
-            // stacked labels on top of the adjacent real lines.
-            if let manager = layoutManager as? FoldingLayoutManager,
-               manager.isMarkdownControlLineCollapsed(at: fragChar.location) {
-                return
-            }
             // Derive the source line from this fragment's character location.
             // Folded glyphs may skip many hard lines, so incrementing a visual
             // counter would incorrectly renumber the source after a fold.
@@ -571,14 +523,23 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
                 drawnActiveMarkForTesting = pill
             }
         }
-        if let hoveredNumber, let pill = displayedHoverPill, pill.intersects(bounds) {
-            let value = "\(hoveredNumber.number)" as NSString
-            var box = hoveredNumber.labelBox
+        for entry in hoverFadePool.entries where entry.alpha > 0.005 {
+            guard entry.rect.intersects(bounds),
+                  let fadedRow = hoverFadeRows.first(where: { $0.pill == entry.rect }) else { continue }
+            let pill = entry.rect
+            let value = "\(fadedRow.number)" as NSString
+            var box = fadedRow.labelBox
             box.origin.y = pill.midY - box.height / 2
-            Theme.cursor.setFill()
+            Theme.cursor.withAlphaComponent(Theme.cursor.alphaComponent * entry.alpha).setFill()
             NSBezierPath(roundedRect: pill, xRadius: pill.height / 2, yRadius: pill.height / 2).fill()
-            value.draw(in: box, withAttributes: badge)
-            drawnHoverMarkForTesting = pill
+            var fadedBadge = badge
+            if let fg = badge[.foregroundColor] as? NSColor {
+                fadedBadge[.foregroundColor] = fg.withAlphaComponent(fg.alphaComponent * entry.alpha)
+            }
+            value.draw(in: box, withAttributes: fadedBadge)
+            if fadedRow == hoveredNumber {
+                drawnHoverMarkForTesting = pill
+            }
         }
     }
 
@@ -645,14 +606,9 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
     func numberHitRectForTesting(at line: Int) -> NSRect? {
         numberRows.first { $0.line == line }?.hitRect
     }
-    private var displayedHoverPill: NSRect? {
-        guard let row = hoveredNumber else { return nil }
-        guard hoverTimer != nil, let displayedHoverMark else { return row.pill }
-        return NSRect(x: row.pill.minX, y: displayedHoverMark.minY,
-                      width: row.pill.width, height: displayedHoverMark.height)
-    }
+    private var displayedHoverPill: NSRect? { hoveredNumber?.pill }
     var displayedHoverMarkForTesting: NSRect? { displayedHoverPill }
-    var isHoverMarkMovingForTesting: Bool { hoverTimer != nil }
+    var isHoverMarkMovingForTesting: Bool { false }
 
     func clickNumberForTesting(at line: Int) -> Bool {
         guard let row = numberRows.first(where: { $0.line == line }), row.blockIdentity != nil,

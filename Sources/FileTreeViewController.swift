@@ -151,8 +151,6 @@ private final class FileTreeOutlineView: NSOutlineView, PointerHoverRefreshing {
 final class FileTreeViewController: NSViewController {
     var onOpenFile: ((URL) -> Void)?
     var onGitHistory: ((URL) -> Void)?
-    /// Open a terminal at this folder (the window owns which terminal).
-    var onOpenInTerminal: ((URL) -> Void)?
     var onFileSystemChanged: (() -> Void)?
     var canMutatePath: ((URL) -> Bool)?
     var onPathRenamed: ((URL, URL) -> Void)?
@@ -681,12 +679,11 @@ final class FileTreeViewController: NSViewController {
             ("Reveal in Finder", #selector(revealInFinderAction(_:))),
             ("Copy Path", #selector(copyPathAction(_:))),
             ("Copy Relative Path", #selector(copyRelativePathAction(_:))),
-            ("Open in Terminal", #selector(openInTerminalAction(_:))),
             ("Git History", #selector(gitHistoryAction(_:))),
             ("Delete", #selector(deleteAction(_:))),
         ]
         for (index, action) in actions.enumerated() {
-            if index == 2 || index == 4 || index == 8 || index == 9 {
+            if index == 2 || index == 4 || index == 7 || index == 8 {
                 menu.addItem(.separator())
             }
             let item = NSMenuItem(title: action.0, action: action.1, keyEquivalent: "")
@@ -773,13 +770,6 @@ final class FileTreeViewController: NSViewController {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
-    }
-
-    /// A file opens a terminal in its folder — nobody wants to cd afterwards.
-    @objc private func openInTerminalAction(_ sender: Any?) {
-        guard let node = menuNode(sender) else { return }
-        let directory = node.isDirectory ? node.url : node.url.deletingLastPathComponent()
-        onOpenInTerminal?(directory)
     }
 
     /// `name copy.swift`, then `name copy 2.swift`, so repeating it never fails.

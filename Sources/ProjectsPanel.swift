@@ -21,10 +21,6 @@ final class ProjectRowView: NSView, PointerHoverRefreshing {
 
     var onSelect: (() -> Void)?
     var onClose: (() -> Void)?
-    /// A panel lends all its project headings one moving background. A row
-    /// drawn on its own still lights directly under the pointer.
-    var hoverBackground: (() -> NSRect?)?
-    var onHoverChanged: ((Bool, NSPoint?) -> Void)?
     /// The Git mark is a button of its own: it pulls this project.
     var onPull: (() -> Void)? {
         didSet { refreshAccessibilityActions() }
@@ -42,13 +38,7 @@ final class ProjectRowView: NSView, PointerHoverRefreshing {
     static let sweepPeriod: TimeInterval = 1.0
     private var sweepStarted: Date?
     private var sweepTimer: Timer?
-    /// Dragging this row: the panel decides whether the list may be reordered
-    /// at all, and tracks where the row is going.
-    var onDragBegan: (() -> Bool)?
-    /// How far the row has travelled *down* the list from where it was picked
-    /// up, in points.
-    var onDragMoved: ((CGFloat) -> Void)?
-    var onDragEnded: (() -> Void)?
+    private var pressedPoint: NSPoint?
 
     private var name = ""
     private var branch = ""
@@ -218,7 +208,7 @@ final class ProjectRowView: NSView, PointerHoverRefreshing {
         // A row taken out of the list stops its clock; one put back in picks
         // up where its project stands.
         syncingChanged()
-        if window == nil { clearHover(notifying: true) }
+        if window == nil { clearHover() }
     }
 
     deinit { sweepTimer?.invalidate() }
@@ -272,18 +262,12 @@ final class ProjectRowView: NSView, PointerHoverRefreshing {
     override func draw(_ dirtyRect: NSRect) {
         Theme.panelBackground.setFill()
         bounds.fill()
-        let hoveredShape: NSRect?
-        if let hoverBackground {
-            hoveredShape = hoverBackground()
-        } else {
-            hoveredShape = isHovered ? bounds : nil
+        if !isActive, isHovered {
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: bounds).addClip()
+            Theme.drawRowHighlights(in: [bounds])
+            NSGraphicsContext.restoreGraphicsState()
         }
-        // One fill for the complete shapes keeps hover over the active
-        // project at the same strength as either highlight on its own.
-        NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(rect: bounds).addClip()
-        Theme.drawRowHighlights(in: [isActive ? bounds : nil, hoveredShape].compactMap { $0 })
-        NSGraphicsContext.restoreGraphicsState()
         if showsDivider {
             Theme.divider.setFill()
             NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
@@ -291,13 +275,6 @@ final class ProjectRowView: NSView, PointerHoverRefreshing {
         if showsBottomLine {
             Theme.divider.setFill()
             NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
-        }
-        if isActive {
-            NSGraphicsContext.saveGraphicsState()
-            Theme.rowHighlightPath(in: bounds).addClip()
-            Theme.cursor.setFill()
-            NSRect(x: 0, y: 0, width: Self.markerWidth, height: bounds.height).fill()
-            NSGraphicsContext.restoreGraphicsState()
         }
         SidebarCellDrawing.icon(.material(Self.nameIcon), in: nameIconRect)
         SidebarCellDrawing.attributedText(nameLabel(), in: nameRect)
@@ -379,8 +356,7 @@ final class ProjectRowView: NSView, PointerHoverRefreshing {
 
     /// The count as the sidebar's round badge, sitting on the label's line.
     private func badgeRun() -> NSAttributedString? {
-        // The active project's count keeps its own quiet pill over the band.
-        let background = isActive ? Theme.panelBackground : Theme.activeRow
+        let background = Theme.activeRow
         guard changes > 0,
               let image = SidebarCellDrawing.Badge.image(
                 "\(changes)", labelFont: Self.nameFont(),
@@ -414,7 +390,6 @@ final class ProjectRowView: NSView, PointerHoverRefreshing {
     override func mouseEntered(with event: NSEvent) {
         guard !DividerGrip.isLit(in: window) else { return }
         isHovered = true
-        onHoverChanged?(true, event.locationInWindow)
         needsDisplay = true
     }
 
@@ -426,10 +401,9 @@ final class ProjectRowView: NSView, PointerHoverRefreshing {
         if !DividerGrip.isLit(in: window), bounds.contains(convert(pointer, from: nil)) {
             guard !isHovered else { return }
             isHovered = true
-            onHoverChanged?(true, pointer)
             needsDisplay = true
         } else {
-            clearHover(notifying: true)
+            clearHover()
         }
     }
     var isHoveredForTesting: Bool { isHovered }
@@ -441,94 +415,45 @@ final class ProjectRowView: NSView, PointerHoverRefreshing {
         let onPull = !onClose && pullRect.contains(point)
         guard !isHovered || onClose != closeIsHovered
                 || onPull != pullIsHovered else { return }
-        let entered = !isHovered
         isHovered = true
         closeIsHovered = onClose
         pullIsHovered = onPull
         // Back to the project's path once the pointer leaves the ✕. The Git
         // mark does not look like a button, so it says what it does.
-        toolTip = onClose ? "Close this project" : (onPull ? pullHint : path)
-        if entered { onHoverChanged?(true, event.locationInWindow) }
+        let closeHint = isActive ? "Collapse project to tab" : "Close this project"
+        toolTip = onClose ? closeHint : (onPull ? pullHint : path)
         needsDisplay = true
     }
 
     override func mouseExited(with event: NSEvent) {
         clearHover()
-        onHoverChanged?(false, event.locationInWindow)
     }
 
-    /// A reorder or a project switch changes which heading is under the
-    /// pointer before AppKit has sent another tracking event.
-    func clearHover(notifying: Bool = false) {
+    func clearHover() {
         guard isHovered || closeIsHovered || pullIsHovered else { return }
         isHovered = false
         closeIsHovered = false
         pullIsHovered = false
         toolTip = path
-        if notifying { onHoverChanged?(false, nil) }
         needsDisplay = true
     }
 
-    /// Far enough that a shaky click is not a drag.
-    private static let dragThreshold: CGFloat = 4
-
-    /// Selection waits for the release: a press that turns into a drag is
-    /// carrying the row to another place in the list, and selecting on the
-    /// press made every reorder also expand the project it started from.
-    ///
-    /// The drag runs in its own event loop — the panel moves this row between
-    /// its neighbours as it travels, and touching the view hierarchy mid-
-    /// gesture ends AppKit's own tracking.
     override func mouseDown(with event: NSEvent) {
         let start = convert(event.locationInWindow, from: nil)
         // The ✕ takes the click, so closing never also selects.
         if closeTarget.contains(start) {
+            pressedPoint = nil
             onClose?()
             return
         }
-        trackPress(from: start, inWindow: event.locationInWindow) { [weak self] in
-            self?.window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp])
-        }
+        pressedPoint = start
     }
 
-    /// The press, from the button going down to what it turns out to have
-    /// meant. `nextEvent` hands over the rest of the gesture — the window's
-    /// own queue in the app, a scripted sequence in a test.
-    ///
-    /// The travel is measured in the window's own space, not this row's: the
-    /// row changes places under the pointer as it goes, which would otherwise
-    /// move the mark the travel is measured from.
-    func trackPress(from start: NSPoint, inWindow startInWindow: NSPoint,
-                    nextEvent: () -> NSEvent?) {
-        var dragging = false
-        var tracking = true
-        var released: NSPoint?
-        while tracking, let next = nextEvent() {
-            switch next.type {
-            case .leftMouseDragged:
-                // A window's y grows upwards; the list runs down the screen.
-                let travelled = startInWindow.y - next.locationInWindow.y
-                if !dragging {
-                    guard abs(travelled) > Self.dragThreshold,
-                          onDragBegan?() == true else { continue }
-                    dragging = true
-                }
-                onDragMoved?(travelled)
-            default:
-                released = convert(next.locationInWindow, from: nil)
-                tracking = false
-            }
-        }
-        // A row that travelled was moved, not clicked; a row that stayed put
-        // was clicked.
-        guard !dragging else {
-            onDragEnded?()
-            return
-        }
-        // A press that could not become a drag — a list of one cannot be
-        // reordered — and was let go somewhere else was not a click either. Selecting then closed every tab of the project being
-        // left, for a press the reader had already abandoned.
-        guard let released, bounds.contains(released) else { return }
+    override func mouseUp(with event: NSEvent) {
+        guard let start = pressedPoint else { return }
+        pressedPoint = nil
+        let released = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(released) else { return }
         if pullRect.contains(start), onPull != nil {
             onPull?()
         } else {
@@ -556,10 +481,8 @@ final class ProjectRowView: NSView, PointerHoverRefreshing {
         }
         return found
     }
-    /// The band's rect when the row is the one being shown, else nil.
-    var markerRectForTesting: NSRect? {
-        isActive ? NSRect(x: 0, y: 0, width: Self.markerWidth, height: bounds.height) : nil
-    }
+    /// Active project headers no longer draw a leading accent marker bar.
+    var markerRectForTesting: NSRect? { nil }
     var isActiveForTesting: Bool { isActive }
     var closeRectForTesting: NSRect { closeRect }
     var closeTargetForTesting: NSRect { closeTarget }
@@ -588,25 +511,6 @@ final class ProjectRowView: NSView, PointerHoverRefreshing {
     }
     func clickCloseForTesting() { onClose?() }
     func clickForTesting() { onSelect?() }
-    /// A whole press, scripted: the button goes down at `point`, travels
-    /// through `path`, and is released. Points are the row's own, converted
-    /// back the way a real event arrives.
-    func pressForTesting(at point: NSPoint, draggingThrough path: [NSPoint] = [],
-                         between: (() -> Void)? = nil) {
-        var queue = path.map {
-            Self.mouseEventForTesting(.leftMouseDragged, at: convert($0, to: nil))
-        }
-        queue.append(Self.mouseEventForTesting(
-            .leftMouseUp, at: convert(path.last ?? point, to: nil)))
-        var index = 0
-        trackPress(from: point, inWindow: convert(point, to: nil)) {
-            // Before each event, so a test can watch the list rearrange while
-            // the row is still travelling.
-            between?()
-            defer { index += 1 }
-            return index < queue.count ? queue[index] : nil
-        }
-    }
 
     private static func mouseEventForTesting(_ type: NSEvent.EventType,
                                              at point: NSPoint) -> NSEvent {
@@ -616,47 +520,343 @@ final class ProjectRowView: NSView, PointerHoverRefreshing {
     }
 }
 
-/// A project row being carried: a picture of it, raised over the list on a
-/// soft shadow, with room round it for the shadow. It never takes the pointer.
-private final class LiftedRowView: NSView {
-    private static let margin: CGFloat = 12
-    private let image: CGImage
-    /// How dark the shadow is: full while carried, gone as it settles.
-    var shadowAlpha: CGFloat = 0.22 {
-        didSet { if shadowAlpha != oldValue { needsDisplay = true } }
+/// Wrapping horizontal bar of inactive project tabs, styled after `EditorTabBar`:
+/// flat pills with non-overlapping 1pt borders and an OpenFrame hover fade.
+/// Selecting a project removes it from this bar and expands it below; collapsing
+/// the active project returns it to this bar.
+final class ProjectTabBar: NSView {
+    struct TabItem: Equatable {
+        let projectIndex: Int
+        let name: String
+        let branch: String
+        let changes: Int
+        let path: String
     }
 
-    init(image: CGImage, row: NSRect) {
-        self.image = image
-        super.init(frame: row.insetBy(dx: -Self.margin, dy: -Self.margin))
-        // Moved by its frame, drawn once: the picture is not drawn again as
-        // it follows the pointer.
-        wantsLayer = true
-        layer?.actions = ["position": NSNull(), "bounds": NSNull(), "frame": NSNull()]
-        setAccessibilityElement(false)
+    var onSelect: ((Int) -> Void)?
+    var onClose: ((Int) -> Void)?
+
+    static let rowHeight: CGFloat = EditorTabBar.defaultRowHeight
+    static let pillHeight: CGFloat = EditorTabBar.defaultRowHeight
+    static let gap: CGFloat = EditorTabBar.gap
+    static let paddingX: CGFloat = EditorTabBar.paddingX
+    static let paddingY: CGFloat = EditorTabBar.paddingY
+    private var pills: [ProjectTabPillView] = []
+    private let bottomDivider = FlatView()
+    private var items: [TabItem] = []
+    private var contentHeight: CGFloat = 0
+
+    override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        bottomDivider.fillColor = Theme.divider
+        addSubview(bottomDivider)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    /// Where the row's picture is, in the superview.
-    var rowRect: NSRect {
-        get { frame.insetBy(dx: Self.margin, dy: Self.margin) }
-        set { frame = newValue.insetBy(dx: -Self.margin, dy: -Self.margin) }
+    func reload(items: [TabItem]) {
+        let identityChanged = items.map(\.path) != self.items.map(\.path)
+        self.items = items
+        while pills.count > items.count {
+            let removed = pills.removeLast()
+            removed.resetHover()
+            removed.removeFromSuperview()
+        }
+        while pills.count < items.count {
+            let pill = ProjectTabPillView()
+            addSubview(pill)
+            pills.append(pill)
+        }
+        for (i, item) in items.enumerated() {
+            let pill = pills[i]
+            if identityChanged { pill.resetHover() }
+            pill.configure(name: item.name, changes: item.changes, path: item.path)
+            let projectIndex = item.projectIndex
+            pill.onSelect = { [weak self] in self?.onSelect?(projectIndex) }
+            pill.onClose = { [weak self] in self?.onClose?(projectIndex) }
+        }
+        needsLayout = true
+        layoutPills()
+        needsDisplay = true
+    }
+
+    func resetHover() {
+        pills.forEach { $0.resetHover() }
+    }
+
+    func refreshAppearance() {
+        bottomDivider.fillColor = Theme.divider
+        for (i, item) in items.enumerated() where pills.indices.contains(i) {
+            pills[i].configure(name: item.name, changes: item.changes, path: item.path)
+        }
+        needsLayout = true
+        layoutPills()
+        needsDisplay = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        bottomDivider.fillColor = Theme.divider
+        needsDisplay = true
+        pills.forEach { $0.needsDisplay = true }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        layoutPills()
+    }
+
+    private func layoutPills() {
+        guard !pills.isEmpty else {
+            bottomDivider.isHidden = true
+            if contentHeight != 0 {
+                contentHeight = 0
+                invalidateIntrinsicContentSize()
+                superview?.needsLayout = true
+            }
+            return
+        }
+        // Before Auto Layout assigns a real width, reserve one row instead of
+        // artificially wrapping every pill at a tiny fallback width.
+        let singleRowHeight = Self.paddingY * 2 + Self.pillHeight + 1
+        guard bounds.width > 1 else {
+            if abs(contentHeight - singleRowHeight) > 0.5 {
+                contentHeight = singleRowHeight
+                invalidateIntrinsicContentSize()
+                superview?.needsLayout = true
+            }
+            return
+        }
+        let available = max(40, bounds.width - Self.paddingX)
+        let maxPillWidth = max(40, bounds.width - Self.paddingX * 2)
+        var x = Self.paddingX
+        var y = Self.paddingY
+        var rows = 1
+        for pill in pills {
+            let width = min(pill.preferredWidth, maxPillWidth)
+            if x + width > available, x > Self.paddingX {
+                x = Self.paddingX
+                y += Self.pillHeight + Self.gap
+                rows += 1
+            }
+            pill.frame = NSRect(x: x, y: y, width: width, height: Self.pillHeight)
+            x += width + Self.gap
+        }
+        let height = Self.paddingY * 2 + CGFloat(rows) * Self.pillHeight
+            + CGFloat(rows - 1) * Self.gap + 1
+        if abs(height - contentHeight) > 0.5 {
+            contentHeight = height
+            invalidateIntrinsicContentSize()
+            superview?.needsLayout = true
+        }
+        placeBottomDivider()
+    }
+
+    private func placeBottomDivider() {
+        bottomDivider.isHidden = pills.isEmpty
+        guard !pills.isEmpty else { return }
+        let dividerY = max(0, min(bounds.height, contentHeight) - 1)
+        bottomDivider.frame = NSRect(x: 0, y: dividerY, width: bounds.width, height: 1)
+        addSubview(bottomDivider, positioned: .above, relativeTo: nil)
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(shadowAlpha)
-        shadow.shadowBlurRadius = 8
-        shadow.shadowOffset = NSSize(width: 0, height: -2)
-        NSGraphicsContext.saveGraphicsState()
-        shadow.set()
-        NSGraphicsContext.current?.cgContext.draw(
-            image, in: bounds.insetBy(dx: Self.margin, dy: Self.margin))
-        NSGraphicsContext.restoreGraphicsState()
+        Theme.panelBackground.setFill()
+        bounds.fill()
     }
 
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: contentHeight)
+    }
+
+    // MARK: - Testing surface
+    var titlesForTesting: [String] { pills.map(\.titleForTesting) }
+    var projectIndicesForTesting: [Int] { items.map(\.projectIndex) }
+    var tabFramesForTesting: [NSRect] { pills.map(\.frame) }
+    var pillsForTesting: [ProjectTabPillView] { pills }
+}
+
+/// One rounded pill project tab matching `TabPillView`: subtle tinted capsule
+/// background, OpenFrame fade-in/out on hover, and a close button that removes
+/// the project from the window.
+final class ProjectTabPillView: NSView {
+    var onSelect: (() -> Void)?
+    var onClose: (() -> Void)?
+
+    private let label = NSTextField(labelWithString: "")
+    private let closeButton = NSButton()
+    private var tracking: NSTrackingArea?
+    private var isHovered = false
+    private var hoverAlpha: CGFloat = 0
+    private var fadeTimer: Timer?
+    private var fadeLastTick: CFTimeInterval?
+    private var path = ""
+
+    deinit { fadeTimer?.invalidate() }
+
+    override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        clipsToBounds = false
+        label.lineBreakMode = .byTruncatingTail
+        closeButton.isBordered = false
+        closeButton.bezelStyle = .regularSquare
+        closeButton.image = Theme.symbol("xmark", accessibilityDescription: "Close project",
+                                         pointSize: 8, weight: .semibold)
+        closeButton.imageScaling = .scaleProportionallyDown
+        closeButton.toolTip = "Close this project"
+        closeButton.target = self
+        closeButton.action = #selector(closeAction)
+        addSubview(label)
+        addSubview(closeButton)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    func configure(name: String, changes: Int, path: String) {
+        self.path = path
+        label.stringValue = changes > 0 ? "\(name) •\(changes)" : name
+        label.font = Theme.uiFont(11.5)
+        label.textColor = Theme.foreground
+        closeButton.contentTintColor = Theme.foreground
+        toolTip = path
+        setAccessibilityLabel(changes > 0 ? "\(name), \(changes) changed" : name)
+        needsDisplay = true
+        needsLayout = true
+    }
+
+    func resetHover() {
+        fadeTimer?.invalidate()
+        fadeTimer = nil
+        fadeLastTick = nil
+        if isHovered || hoverAlpha != 0 {
+            isHovered = false
+            hoverAlpha = 0
+            needsDisplay = true
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { resetHover() }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero,
+                                  options: [.inVisibleRect, .mouseEnteredAndExited, .activeInKeyWindow],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { setHovered(true) }
+    override func mouseExited(with event: NSEvent) { setHovered(false) }
+
+    private func setHovered(_ hovered: Bool) {
+        guard isHovered != hovered else { return }
+        isHovered = hovered
+        guard window?.isVisible == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            fadeTimer?.invalidate(); fadeTimer = nil
+            hoverAlpha = hovered ? 1 : 0
+            needsDisplay = true
+            return
+        }
+        fadeLastTick = CACurrentMediaTime()
+        if fadeTimer == nil {
+            let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                let now = CACurrentMediaTime()
+                let dt = max(1.0 / 120.0, min(0.05, now - (self.fadeLastTick ?? now)))
+                self.fadeLastTick = now
+                let goal: CGFloat = self.isHovered ? 1 : 0
+                let dur = goal > self.hoverAlpha ? HoverFadePool.fadeInDuration : HoverFadePool.fadeOutDuration
+                let step = CGFloat(dt / dur)
+                self.hoverAlpha = goal > self.hoverAlpha
+                    ? min(1, self.hoverAlpha + step) : max(0, self.hoverAlpha - step)
+                if abs(self.hoverAlpha - goal) <= 0.005 {
+                    self.hoverAlpha = goal
+                    self.fadeTimer?.invalidate(); self.fadeTimer = nil
+                }
+                self.needsDisplay = true
+            }
+            fadeTimer = t
+            RunLoop.main.add(t, forMode: .common)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        // Tabs share the bar's background cleanly; hover uses a subtle background tint.
+        if hoverAlpha > 0.005 {
+            let hoverStrength: CGFloat = Theme.palette.isDark ? 0.075 : 0.055
+            Theme.foreground.withAlphaComponent(hoverStrength * hoverAlpha).setFill()
+            bounds.fill()
+        }
+    }
+
+    var preferredWidth: CGFloat {
+        let textWidth = label.attributedStringValue.size().width
+        return 12 + ceil(textWidth) + 8 + 14 + 10
+    }
+
+    override func layout() {
+        super.layout()
+        let mid = (bounds.height - 14) / 2
+        closeButton.frame = NSRect(x: bounds.width - 22, y: mid, width: 14, height: 14)
+        let font = label.font ?? Theme.uiFont(11.5)
+        let labelWidth = max(0, bounds.width - 12 - 26)
+        let laidOut = SidebarCellDrawing.laidOutMetrics(
+            for: label.attributedStringValue, width: max(1, labelWidth - 4))
+        let labelHeight = max(16, ceil(max(label.intrinsicContentSize.height,
+                                           laidOut.lineHeight)))
+        let baseline = SidebarCellDrawing.centeredBaseline(for: font, in: bounds)
+        let labelY = ((baseline - laidOut.baselineOffset) * 2).rounded() / 2
+        label.frame = NSRect(x: 12, y: labelY, width: labelWidth, height: labelHeight)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onSelect?()
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let open = NSMenuItem(title: "Open Project", action: #selector(openAction), keyEquivalent: "")
+        let close = NSMenuItem(title: "Close Project", action: #selector(closeAction), keyEquivalent: "")
+        open.target = self
+        close.target = self
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.items = [open, close]
+        return menu
+    }
+
+    @objc private func openAction() { onSelect?() }
+    @objc private func closeAction() { onClose?() }
+
+    // MARK: - Testing surface
+    var titleForTesting: String { label.stringValue }
+    var isHoveredForTesting: Bool { isHovered || hoverAlpha > 0 }
+    func hoverForTesting(_ hovered: Bool) { setHovered(hovered) }
+    func clickForTesting() { onSelect?() }
+    func clickCloseForTesting() { onClose?() }
 }
 
 /// What an expanded project shows: its file tree and its changes, side by
@@ -985,6 +1185,13 @@ final class ProjectColumnsView: FlatView, ScrollerCursorRebuilding {
         addSubview(light)
     }
 
+    func refreshAppearance() {
+        line.fillColor = Theme.divider
+        needsDisplay = true
+    }
+
+    var dividerColorForTesting: NSColor { line.fillColor }
+
     /// The panes are added after the light, which has to stay over them.
     override func didAddSubview(_ subview: NSView) {
         super.didAddSubview(subview)
@@ -1056,11 +1263,9 @@ final class ProjectColumnsView: FlatView, ScrollerCursorRebuilding {
     }
 }
 
-/// The Projects panel: the window's projects listed down the side, with the
-/// selected one's file tree and changes expanded directly underneath its row.
-///
-/// The tree is the same controller the panel always used; only where it sits
-/// changes, so nothing about browsing a project moves.
+/// The Projects panel: inactive projects are laid out horizontally in a wrapping
+/// filetab bar at the top; the active project is removed from the tabs and
+/// expanded below with its heading row, file tree, and Git changes/history.
 final class ProjectsPanelViewController: NSViewController {
     let fileTree: FileTreeViewController
     /// The right-hand column, itself split: what the expanded project has
@@ -1069,19 +1274,23 @@ final class ProjectsPanelViewController: NSViewController {
     let history = ProjectHistoryViewController()
     var onSelect: ((Int) -> Void)?
     var onClose: ((Int) -> Void)?
-    /// The Git mark on a row was clicked: pull that project.
+    /// The Git mark on the active project row was clicked: pull that project.
     var onPull: ((Int) -> Void)?
     /// The projects, by path, with a fetch or a pull running.
     private var syncingPaths: Set<String> = []
 
     func setSyncing(_ paths: Set<String>) {
         syncingPaths = paths
-        for row in rows { row.isSyncing = paths.contains(row.projectPath) }
+        if let activeIndex, projects.indices.contains(activeIndex) {
+            activeRow.isSyncing = paths.contains(projects[activeIndex].path)
+        } else {
+            activeRow.isSyncing = false
+        }
     }
-    /// A row was dragged to another place in the list.
-    var onReorder: ((Int, Int) -> Void)?
 
     private let stack = NSStackView()
+    private let projectTabBar = ProjectTabBar()
+    private let activeRow = ProjectRowView()
     private let columns = ProjectColumnsView()
     /// The right column's own split, between the changes and the history.
     private let gitColumn = ProjectColumnsView()
@@ -1105,21 +1314,10 @@ final class ProjectsPanelViewController: NSViewController {
         guard let stored, stored > 0.05, stored < 0.95 else { return ProjectColumnsView.defaultFraction }
         return CGFloat(stored)
     }
-    /// The row being dragged and where it started, while a drag is running.
-    private var draggingRow: ProjectRowView?
-    private var dragStartIndex = 0
-    /// What a refresh asked the list to show while a row was being dragged.
-    private var pendingConfiguration: (projects: [(name: String, branch: String,
-                                                   user: String, changes: Int,
-                                                   path: String)],
-                                       active: Int?)?
-    private var rows: [ProjectRowView] = []
-    private var shown: [String] = []
+
+    private var projects: [(name: String, branch: String, user: String,
+                            changes: Int, path: String)] = []
     private var activeIndex: Int?
-    private weak var hoveredProjectRow: ProjectRowView?
-    private lazy var projectHover = RowHoverFollower(host: stack) { [weak self] _ in
-        self?.rows.forEach { $0.needsDisplay = true }
-    }
 
     init(fileTree: FileTreeViewController) {
         self.fileTree = fileTree
@@ -1127,52 +1325,19 @@ final class ProjectsPanelViewController: NSViewController {
     }
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    override func viewDidLayout() {
-        super.viewDidLayout()
-        guard let row = hoveredProjectRow else { return }
-        let rect = row.convert(row.bounds, to: stack)
-        if projectHover.targetRect != rect {
-            // Resizing the panel changes both columns' widths; a stationary
-            // pointer stays on its heading without chasing the old geometry.
-            projectHover.setTarget(rect, animated: false)
-        }
-    }
-
     override func viewDidDisappear() {
         super.viewDidDisappear()
-        clearProjectHover()
+        resetHover()
     }
 
-    private func setProjectHovered(_ row: ProjectRowView, hovering: Bool,
-                                   at pointInWindow: NSPoint? = nil) {
-        if hovering {
-            guard draggingRow == nil else { return }
-            hoveredProjectRow = row
-            projectHover.setTarget(row.convert(row.bounds, to: stack))
-        } else if hoveredProjectRow === row {
-            // An exit already carries the pointer's new place. Crossing to
-            // another heading retargets directly, before its enter arrives.
-            if let pointInWindow, let next = rows.first(where: {
-                $0 !== row && $0.bounds.contains($0.convert(pointInWindow, from: nil))
-            }) {
-                setProjectHovered(next, hovering: true)
-            } else {
-                clearProjectHover()
-            }
-        }
-    }
-
-    private func clearProjectHover() {
-        hoveredProjectRow = nil
-        projectHover.cancel()
-        rows.forEach { $0.clearHover() }
+    func resetHover() {
+        projectTabBar.resetHover()
+        activeRow.clearHover()
     }
 
     override func loadView() {
         let root = FlatView()
         root.fillColor = Theme.panelBackground
-        // Layer-backed for one reason: the rows slide to their new places when
-        // a project is picked, which needs implicit animation.
         root.wantsLayer = true
         addChild(fileTree)
         addChild(changes)
@@ -1205,6 +1370,12 @@ final class ProjectsPanelViewController: NSViewController {
         }
         columns.addSubview(fileTree.view)
         columns.addSubview(gitColumn)
+
+        projectTabBar.onSelect = { [weak self] index in self?.onSelect?(index) }
+        projectTabBar.onClose = { [weak self] index in self?.onClose?(index) }
+        activeRow.showsDivider = false
+        activeRow.showsBottomLine = false
+
         stack.orientation = .vertical
         stack.alignment = .width
         stack.spacing = 0
@@ -1217,127 +1388,86 @@ final class ProjectsPanelViewController: NSViewController {
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
         ])
-        // The columns take whatever the rows leave.
+        // The columns take whatever the tab bar and active row leave.
         columns.setContentHuggingPriority(.init(1), for: .vertical)
         columns.setContentCompressionResistancePriority(.init(1), for: .vertical)
         view = root
-        // Nothing open yet: the space below the rows is left as the panel's
-        // own ground.
         showRegions(forRepository: nil)
-        layOut(active: nil)
+        layOut(hasTabs: false, hasActive: false)
+    }
+
+    func refreshAppearance() {
+        (view as? FlatView)?.fillColor = Theme.panelBackground
+        projectTabBar.refreshAppearance()
+        activeRow.needsDisplay = true
+        columns.refreshAppearance()
+        gitColumn.refreshAppearance()
     }
 
     /// The Git column belongs to an open project that is a repository. The
     /// columns stay in the stack with none open, since they are what takes
-    /// up the height the rows leave, but show no second column.
-    ///
-    /// `forRepository` is nil for no open project, and otherwise whether the
-    /// open one is a repository — which is what decides the Git column.
+    /// up the height the tabs leave, but show no second column.
     private func showRegions(forRepository isRepository: Bool?) {
         columns.showsSecond = isRepository == true
     }
 
-    /// Rebuild the list. The tree is moved rather than remade, so switching
-    /// projects does not cost a fresh scroll view.
+    /// Rebuild the inactive project tabs and the active project header.
+    /// The tree is moved rather than remade, so switching projects does not
+    /// cost a fresh scroll view.
     func configure(projects: [(name: String, branch: String, user: String,
                                changes: Int, path: String)],
                    active: Int?) {
         _ = view
-        // A refresh can land in the middle of a row drag — the drag's own
-        // event loop still runs the main queue. Rearranging then put the row
-        // back where it started, or rebuilt the rows out from under it; the
-        // newest state waits until the row is put down.
-        guard draggingRow == nil else {
-            pendingConfiguration = (projects, active)
-            return
+        self.projects = projects
+        let validActive = active.flatMap { projects.indices.contains($0) ? $0 : nil }
+        self.activeIndex = validActive
+
+        var tabItems: [ProjectTabBar.TabItem] = []
+        for (index, project) in projects.enumerated() where index != validActive {
+            tabItems.append(ProjectTabBar.TabItem(
+                projectIndex: index,
+                name: project.name,
+                branch: project.branch,
+                changes: project.changes,
+                path: project.path))
         }
-        let identity = projects.map { "\($0.path)|\($0.branch)" }
-        if identity != shown || activeIndex != active { clearProjectHover() }
-        if identity != shown {
-            shown = identity
-            rows.forEach {
-                stack.removeArrangedSubview($0)
-                $0.removeFromSuperview()
+        projectTabBar.reload(items: tabItems)
+
+        if let validActive {
+            let project = projects[validActive]
+            if activeRow.projectPath != project.path {
+                activeRow.clearHover()
             }
-            rows = projects.enumerated().map { index, project in
-                let row = ProjectRowView()
-                row.onSelect = { [weak self] in self?.onSelect?(index) }
-                row.onClose = { [weak self] in self?.onClose?(index) }
-                row.onPull = { [weak self] in self?.onPull?(index) }
-                row.onHoverChanged = { [weak self, weak row] hovering, point in
-                    guard let self, let row else { return }
-                    self.setProjectHovered(row, hovering: hovering, at: point)
-                }
-                row.hoverBackground = { [weak self, weak row] in
-                    guard let self, let row, let rect = self.projectHover.displayedRect else {
-                        return nil
-                    }
-                    return row.convert(rect, from: self.stack)
-                }
-                row.onDragBegan = { [weak self, weak row] in
-                    guard let self, let row else { return false }
-                    return self.beginRowDrag(row)
-                }
-                row.onDragMoved = { [weak self, weak row] travel in
-                    guard let self, let row else { return }
-                    self.rowDragMoved(row, by: travel)
-                }
-                row.onDragEnded = { [weak self] in self?.endRowDrag() }
-                return row
-            }
+            activeRow.dividerFraction = dividerFraction
+            activeRow.configure(name: project.name, branch: project.branch,
+                                user: project.user, changes: project.changes,
+                                path: project.path, isActive: true)
+            activeRow.isSyncing = syncingPaths.contains(project.path)
+            // Clicking the active project row or its ✕ collapses it back to the top tab bar.
+            activeRow.onSelect = { [weak self] in self?.onSelect?(validActive) }
+            activeRow.onClose = { [weak self] in self?.onSelect?(validActive) }
+            activeRow.onPull = { [weak self] in self?.onPull?(validActive) }
+        } else {
+            activeRow.clearHover()
+            activeRow.isSyncing = false
+            activeRow.onSelect = nil
+            activeRow.onClose = nil
+            activeRow.onPull = nil
         }
-        for (index, project) in projects.enumerated() where rows.indices.contains(index) {
-            rows[index].dividerFraction = dividerFraction
-            rows[index].configure(name: project.name, branch: project.branch,
-                                  user: project.user, changes: project.changes,
-                                  path: project.path, isActive: index == active)
-            rows[index].isSyncing = syncingPaths.contains(project.path)
-        }
-        activeIndex = active
+
         // A project with no branch is not a repository: nothing to head the
         // right column with, and nothing to put in it.
-        showRegions(forRepository: active.flatMap {
-            projects.indices.contains($0) ? !projects[$0].branch.isEmpty : nil
-        })
-        layOut(active: active)
-        refreshRowLines()
+        showRegions(forRepository: validActive.map { !projects[$0].branch.isEmpty })
+        layOut(hasTabs: !tabItems.isEmpty, hasActive: validActive != nil)
     }
 
-    /// Lines between rows, in the order they are on screen — which a dragged
-    /// row changes as it goes. None over the first row, and none between a
-    /// project and the tree under it, where a line would cut the project off
-    /// from its own contents. With every project collapsed the list ends
-    /// above empty panel, so a line under the last row closes it; with one
-    /// open, its tree fills that space and the rows after it sit on the
-    /// panel's foot.
-    private func refreshRowLines() {
-        let order = stack.arrangedSubviews.compactMap { $0 as? ProjectRowView }
-        for (position, row) in order.enumerated() {
-            row.showsDivider = position > 0
-            row.showsBottomLine = openRow == nil && position == order.count - 1
-        }
-    }
-
-    /// Rows in order, with the expanded project's two columns inserted
-    /// straight after its row.
-    ///
-    /// Views are *moved* into place rather than torn down and rebuilt: taking
-    /// a list out of the hierarchy and putting it back leaves an outline view
-    /// that has to be reloaded before it draws anything, which showed up as an
-    /// empty panel after every project switch.
-    private func layOut(active: Int?) {
+    private func layOut(hasTabs: Bool, hasActive: Bool) {
         var desired: [NSView] = []
-        for (index, row) in rows.enumerated() {
-            desired.append(row)
-            if index == active { desired.append(columns) }
-        }
-        // No project: the tree still fills the panel, empty.
-        if active == nil || rows.isEmpty { desired.append(columns) }
+        if hasTabs { desired.append(projectTabBar) }
+        if hasActive { desired.append(activeRow) }
+        desired.append(columns)
+
         guard desired != stack.arrangedSubviews else { return }
-        clearProjectHover()
-        // Nothing to slide from when the panel is being filled for the first
-        // time: a window opening should find its project already there.
-        let hadRows = stack.arrangedSubviews.contains { $0 is ProjectRowView }
         for (position, item) in desired.enumerated() {
             guard stack.arrangedSubviews.indices.contains(position),
                   stack.arrangedSubviews[position] === item else {
@@ -1350,289 +1480,29 @@ final class ProjectsPanelViewController: NSViewController {
             stack.removeArrangedSubview(extra)
             extra.removeFromSuperview()
         }
-        // The rows below the chosen project have to travel the height of a
-        // whole file tree. Jumping there reads as the list being rebuilt;
-        // sliding reads as the one project opening.
-        guard hadRows else {
-            lastLayoutDurationForTesting = 0
-            return
-        }
-        lastLayoutDurationForTesting = Self.switchDuration
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = Self.switchDuration
-            context.allowsImplicitAnimation = true
-            // Only the project rows travel. The file tree and the two Git
-            // lists below them veto animation on their own geometry — see
-            // ProjectColumnsView — so they appear and disappear at once
-            // instead of being resized a frame at a time.
-            stack.layoutSubtreeIfNeeded()
-        }
+        stack.layoutSubtreeIfNeeded()
     }
 
-    /// Long enough to be followed, short enough not to be waited for.
-    static let switchDuration: TimeInterval = 0.3
-    private(set) var lastLayoutDurationForTesting: TimeInterval?
-
-    /// The line moved: the headings follow it, and it is where the next
+    /// The line moved: the active heading follows it, and it is where the next
     /// window will find it.
     private func applyDividerFraction(_ fraction: CGFloat) {
         dividerFraction = fraction
-        rows.forEach { $0.dividerFraction = fraction }
+        activeRow.dividerFraction = fraction
         dividerDefaults.set(Double(fraction), forKey: Self.dividerKey)
     }
 
-    // MARK: - Reordering
+    // MARK: - Testing surface
 
-    /// Any row can be carried while there is more than one. With a project
-    /// open, its tree and Git lists go with its row as one block that the
-    /// carried row moves past; the open project's own row is carried without
-    /// them, and they fold away until it is put down, to open again under it.
-    private var canReorder: Bool { rows.count > 1 }
-
-    private func beginRowDrag(_ row: ProjectRowView) -> Bool {
-        guard canReorder, let index = rows.firstIndex(of: row) else { return false }
-        clearProjectHover()
-        draggingRow = row
-        dragStartIndex = index
-        // Above its own tree, the open row does not move as the tree folds.
-        if let activeIndex, rows.indices.contains(activeIndex), rows[activeIndex] === row {
-            foldsOpenProject = true
-            layOut(active: nil)
-            refreshRowLines()
-        }
-        dragStartTop = top(of: row)
-        lift(row)
-        return true
+    var tabBarForTesting: ProjectTabBar { projectTabBar }
+    var activeRowForTesting: ProjectRowView? {
+        activeIndex != nil ? activeRow : nil
     }
-
-    /// How far down the list `row` starts: the heights of what is above it,
-    /// the open project's tree included — known from the arrangement before
-    /// the frames are.
-    private func top(of row: ProjectRowView) -> CGFloat {
-        var above: CGFloat = 0
-        for item in stack.arrangedSubviews {
-            if item === row { break }
-            if item is ProjectRowView {
-                above += ProjectRowView.height
-            } else if item === columns, openRow != nil {
-                above += columns.frame.height
-            }
-        }
-        return above
+    var isTabBarShownForTesting: Bool {
+        stack.arrangedSubviews.contains(projectTabBar)
     }
-    private var dragStartTop: CGFloat = 0
-
-    /// The project open on screen, unless it is folded away for a drag.
-    private var openRow: ProjectRowView? {
-        guard !foldsOpenProject, let activeIndex, rows.indices.contains(activeIndex) else {
-            return nil
-        }
-        return rows[activeIndex]
-    }
-    /// The open project's tree, folded away while its own row is carried.
-    private var foldsOpenProject = false
-
-    /// The row is carried as a picture of itself, raised over the list and
-    /// kept under the pointer, while its own place stays open among the rows.
-    private func lift(_ row: ProjectRowView) {
-        // The picture is of the row alone, without the lines its place draws.
-        row.showsDivider = false
-        row.showsBottomLine = false
-        let rep = row.bitmapImageRepForCachingDisplay(in: row.bounds)
-        if let rep { row.cacheDisplay(in: row.bounds, to: rep) }
-        refreshRowLines()
-        guard let image = rep?.cgImage else { return }
-        let start = row.convert(row.bounds, to: view)
-        let lifted = LiftedRowView(image: image, row: start)
-        view.addSubview(lifted, positioned: .above, relativeTo: nil)
-        liftedRow = lifted
-        liftedStart = start
-        row.alphaValue = 0
-    }
-
-    /// The picture follows the pointer the whole way, kept within the run of
-    /// places; the row itself *changes places* once the picture's top passes
-    /// the middle of what is next to it — a row, or the open project with its
-    /// tree — and what it passes slides out of its way. What is on screen
-    /// while dragging is exactly what will be committed.
-    ///
-    /// Measured from the top of the list, as if the carried row had been
-    /// taken out of it, so the gap it leaves does not move the line it has to
-    /// cross; and by the heights of what is there, which a switch still
-    /// sliding into place has already settled even where its frames have not.
-    private func rowDragMoved(_ row: ProjectRowView, by travel: CGFloat) {
-        guard draggingRow === row else { return }
-        let height = ProjectRowView.height
-        // Everything but the carried row, top down: each row, and the open
-        // project's tree with its row.
-        var others: [(row: ProjectRowView, top: CGFloat, height: CGFloat)] = []
-        var below: CGFloat = 0
-        for item in stack.arrangedSubviews {
-            if let other = item as? ProjectRowView, other !== row {
-                others.append((other, below, height))
-                below += height
-            } else if item === columns, let open = openRow, others.last?.row === open {
-                others[others.count - 1].height += columns.frame.height
-                below += columns.frame.height
-            }
-        }
-        // The picture, under the pointer, kept to the list.
-        let top = min(max(dragStartTop + travel, 0), below)
-        let carried = top - dragStartTop
-        liftedRow?.rowRect.origin.y = liftedStart.minY + (view.isFlipped ? carried : -carried)
-        let slot = others.filter { $0.top + $0.height / 2 <= top }.count
-        var desired: [NSView] = others.map(\.row)
-        desired.insert(row, at: slot)
-        if let open = openRow, let place = desired.firstIndex(of: open) {
-            desired.insert(columns, at: place + 1)
-        } else {
-            desired.append(columns)
-        }
-        guard desired != stack.arrangedSubviews else { return }
-        for (position, item) in desired.enumerated()
-        where stack.arrangedSubviews[position] !== item {
-            stack.insertArrangedSubview(item, at: position)
-        }
-        refreshRowLines()
-        let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            ? 0 : Self.slideDuration
-        lastSlideDurationForTesting = duration
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = duration
-            context.allowsImplicitAnimation = duration > 0
-            stack.layoutSubtreeIfNeeded()
-        }
-    }
-
-    private func endRowDrag() {
-        clearProjectHover()
-        let row = draggingRow
-        draggingRow = nil
-        let pending = pendingConfiguration
-        pendingConfiguration = nil
-        let order = stack.arrangedSubviews.compactMap { $0 as? ProjectRowView }
-        let landed = row.flatMap { order.firstIndex(of: $0) }
-        let folded = foldsOpenProject
-        foldsOpenProject = false
-        if let landed, landed != dragStartIndex {
-            // The reorder redraws the list from the model, which already holds
-            // anything the deferred refresh would have said.
-            onReorder?(dragStartIndex, landed)
-        } else if let pending {
-            configure(projects: pending.projects, active: pending.active)
-        }
-        // The open project's tree opens again under its row, wherever that is.
-        if folded, let open = openRow, stack.arrangedSubviews.contains(open) {
-            var desired: [NSView] = stack.arrangedSubviews.compactMap { $0 as? ProjectRowView }
-            if let place = desired.firstIndex(of: open) { desired.insert(columns, at: place + 1) }
-            if desired != stack.arrangedSubviews {
-                for (position, item) in desired.enumerated()
-                where stack.arrangedSubviews[position] !== item {
-                    stack.insertArrangedSubview(item, at: position)
-                }
-                refreshRowLines()
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-                        ? 0 : Self.switchDuration
-                    context.allowsImplicitAnimation = context.duration > 0
-                    stack.layoutSubtreeIfNeeded()
-                }
-            }
-        }
-        land(on: landed)
-    }
-
-    /// The picture settles into the place the row was put down in, and goes.
-    /// The row there may be a new one, if the drop rebuilt the list.
-    private func land(on index: Int?) {
-        guard let lifted = liftedRow else { return }
-        liftedRow = nil
-        stack.layoutSubtreeIfNeeded()
-        let target = index.flatMap { index -> NSRect? in
-            let placed = stack.arrangedSubviews.compactMap { $0 as? ProjectRowView }
-            return placed.indices.contains(index)
-                ? placed[index].convert(placed[index].bounds, to: view) : nil
-        }
-        landings += 1
-        let finish = { [weak self] in
-            lifted.removeFromSuperview()
-            guard let self else { return }
-            self.landings -= 1
-            for row in self.rows where row !== self.draggingRow { row.alphaValue = 1 }
-        }
-        guard let target, view.window != nil, lifted.rowRect != target,
-              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
-            finish()
-            return
-        }
-        let from = lifted.rowRect
-        let started = CACurrentMediaTime()
-        let shadow = lifted.shadowAlpha
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { timer in
-            let progress = min(1, (CACurrentMediaTime() - started) / Self.slideDuration)
-            let eased = CGFloat(1 - pow(1 - progress, 3))
-            lifted.rowRect.origin.y = from.minY + (target.minY - from.minY) * eased
-            lifted.shadowAlpha = shadow * (1 - eased)
-            guard progress >= 1 else { return }
-            timer.invalidate()
-            finish()
-        }
-        RunLoop.main.add(timer, forMode: .common)
-    }
-
-    /// How long the rows take to make way, and the carried one to settle.
-    static let slideDuration: TimeInterval = 0.18
-    private(set) var lastSlideDurationForTesting: TimeInterval?
-    private var liftedRow: LiftedRowView?
-    private var liftedStart: NSRect = .zero
-    private var landings = 0
-    var liftedFrameForTesting: NSRect? { liftedRow?.rowRect }
-    var isLiftedOnTopForTesting: Bool { liftedRow != nil && view.subviews.last === liftedRow }
-    var isLandingForTesting: Bool { landings > 0 }
-
-    var rowsForTesting: [ProjectRowView] { rows }
-    /// The stack top down: each row by its name's first letter, the open
-    /// project's tree and Git lists as "+".
-    var arrangementForTesting: [String] {
-        stack.arrangedSubviews.map {
-            ($0 as? ProjectRowView).map { String($0.titleForTesting.prefix(1)) } ?? "+"
-        }
-    }
-    func hoverRowForTesting(_ index: Int) {
-        guard rows.indices.contains(index) else { clearProjectHover(); return }
-        setProjectHovered(rows[index], hovering: true)
-    }
-    var hoveredProjectFrameForTesting: NSRect? { projectHover.targetRect }
-    var displayedProjectHoverFrameForTesting: NSRect? { projectHover.displayedRect }
-    var isProjectHoverMovingForTesting: Bool { projectHover.isFlyingForTesting }
-    func advanceProjectHoverForTesting(elapsed: TimeInterval) {
-        projectHover.advanceForTesting(elapsed: elapsed)
-    }
-    var projectHoverReduceMotionForTesting: Bool? {
-        get { projectHover.reduceMotionForTesting }
-        set { projectHover.reduceMotionForTesting = newValue }
-    }
-    /// Start carrying a row, as a press that has travelled far enough does.
-    func beginDragForTesting(_ index: Int) -> Bool {
-        rows.indices.contains(index) && beginRowDrag(rows[index])
-    }
-    func moveDragForTesting(_ index: Int, by travel: CGFloat) {
-        rowDragMoved(rows[index], by: travel)
-    }
-    func endDragForTesting() { endRowDrag() }
     var columnsForTesting: ProjectColumnsView { columns }
     var gitColumnForTesting: ProjectColumnsView { gitColumn }
-    /// Drag the line inside the Git column, the way a pointer moves it.
     func dragGitDividerForTesting(to y: CGFloat) { gitColumn.moveDivider(to: y) }
     var dividerFractionForTesting: CGFloat { dividerFraction }
-    /// Drag the line to `x`, the way a pointer moves it.
     func dragDividerForTesting(to x: CGFloat) { columns.moveDivider(to: x) }
-    var visualOrderForTesting: [String] {
-        stack.arrangedSubviews.compactMap { ($0 as? ProjectRowView)?.titleForTesting }
-    }
-    /// Where the expanded columns sit among the rows, which is what "expanded
-    /// underneath" means in layout terms.
-    var treePositionForTesting: Int? {
-        stack.arrangedSubviews.firstIndex(of: columns)
-    }
 }

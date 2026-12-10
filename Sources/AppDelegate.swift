@@ -51,14 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         prepareSettings()
         LauncherInstaller.installIfNeeded()
-        // A settings.json written by an older build lacks options added since;
-        // rewrite it with the full documented set, keeping the user's values.
-        Settings.shared.upgradeFileIfNeeded()
         setupMenu()
         setupMemoryPressureHandling()
-        // Diff buffers are synthetic, so nothing could read one back once it was
-        // dropped and they were excluded from eviction entirely. With a way to
-        // rebuild them from their URL they take part like every other buffer.
         WorkspaceWindowController.registerDiffContentProvider()
 
         NotificationCenter.default.addObserver(
@@ -413,14 +407,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let i = args.firstIndex(of: "--find"), i + 1 < args.count {
                 controller.editor.showFindBar(seed: args[i + 1])
             }
-            // `--history N`: open the History tab and expand the Nth commit.
             if let i = args.firstIndex(of: "--history"), i + 1 < args.count,
                 let n = Int(args[i + 1]) {
                 controller.sidebar.showGit()
                 controller.sidebar.showHistory()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                     controller.sidebar.expandCommit(at: n)
-                    // `--history-file M` also opens that file's diff.
                     if let j = args.firstIndex(of: "--history-file"), j + 1 < args.count,
                         let m = Int(args[j + 1]) {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
@@ -429,7 +421,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
             }
-            // `--diff <relative-path>`: show that file's git diff (scripting).
             if let i = args.firstIndex(of: "--diff"), i + 1 < args.count,
                let dir = controller.projectURL {
                 let path = args[i + 1]
@@ -471,8 +462,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         appMenu.addItem(withTitle: "About Puzzle", action: #selector(showAbout), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Settings…",
-                        action: #selector(WorkspaceWindowController.showSettings(_:)),
+                        action: #selector(showSettings(_:)),
                         keyEquivalent: ",")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Hide Puzzle",
+                        action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = NSMenuItem(title: "Hide Others",
+                                    action: #selector(NSApplication.hideOtherApplications(_:)),
+                                    keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(hideOthers)
+        appMenu.addItem(withTitle: "Show All",
+                        action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Puzzle",
                         action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -481,14 +482,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let fileMenuItem = NSMenuItem()
         mainMenu.addItem(fileMenuItem)
         let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(withTitle: "New File",
+                         action: #selector(WorkspaceWindowController.newFile(_:)), keyEquivalent: "t")
         fileMenu.addItem(withTitle: "New Window",
                          action: #selector(newWindow(_:)), keyEquivalent: "n")
+        fileMenu.addItem(.separator())
+        fileMenu.addItem(withTitle: "Open Project…",
+                         action: #selector(WorkspaceWindowController.openFolder(_:)),
+                         keyEquivalent: "o")
+        let openRecentItem = NSMenuItem(title: "Open Recent", action: nil, keyEquivalent: "")
+        recentMenu.title = "Open Recent"
+        recentMenu.delegate = self
+        openRecentItem.submenu = recentMenu
+        fileMenu.addItem(openRecentItem)
         fileMenu.addItem(withTitle: "Quick Open…",
                          action: #selector(WorkspaceWindowController.quickOpen(_:)),
                          keyEquivalent: "p")
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Save",
                          action: #selector(WorkspaceWindowController.saveDocument(_:)), keyEquivalent: "s")
+        fileMenu.addItem(withTitle: "Save As…",
+                         action: #selector(WorkspaceWindowController.saveDocumentAs(_:)), keyEquivalent: "S")
+        fileMenu.addItem(withTitle: "Revert to Saved",
+                         action: #selector(WorkspaceWindowController.revertDocument(_:)), keyEquivalent: "")
         fileMenu.addItem(.separator())
         // ⌘W closes the tab, as it does in every editor; the window needs the
         // shift. Closing the last tab still closes the window.
@@ -505,31 +521,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                          action: #selector(WorkspaceWindowController.reopenClosedTab(_:)),
                          keyEquivalent: "T")
         fileMenuItem.submenu = fileMenu
-
-        // Keep the menu actions and shortcuts alongside the workspace status bar.
-        let openMenuItem = NSMenuItem()
-        mainMenu.addItem(openMenuItem)
-        let openMenu = NSMenu(title: "Open")
-        openMenu.addItem(withTitle: "Open Project…",
-                         action: #selector(WorkspaceWindowController.openFolder(_:)),
-                         keyEquivalent: "o")
-        openMenuItem.submenu = openMenu
-
-        // Filled by the delegate when it is pulled down, and using the same
-        // project-window matching as Open.
-        let recentMenuItem = NSMenuItem()
-        mainMenu.addItem(recentMenuItem)
-        recentMenu.delegate = self
-        recentMenuItem.submenu = recentMenu
-
-        let terminalMenuItem = NSMenuItem()
-        mainMenu.addItem(terminalMenuItem)
-        let terminalMenu = NSMenu(title: "Terminal")
-        terminalMenu.addItem(
-            withTitle: "Open Project in Terminal",
-            action: #selector(WorkspaceWindowController.openProjectInTerminal(_:)),
-            keyEquivalent: "")
-        terminalMenuItem.submenu = terminalMenu
 
         let editMenuItem = NSMenuItem()
         mainMenu.addItem(editMenuItem)
@@ -559,25 +550,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 [.command, .option], in: editMenu)
         command("Add Cursor Below", #selector(PuzzleTextView.addCursorBelow(_:)), "\u{F701}",
                 [.command, .option], in: editMenu)
-        command("Format Document", #selector(WorkspaceWindowController.formatDocument(_:)),
-                "f", [.option, .shift], in: editMenu)
-        command("Trigger Code Completion", #selector(WorkspaceWindowController.triggerCodeCompletion(_:)),
-                " ", [.control, .shift], in: editMenu)
-        editMenu.addItem(.separator())
-        // Markdown formatting. ⌘B is the sidebar's, as in Zed, so bold takes
-        // ⇧⌘B; the others are what every editor uses.
-        editMenu.addItem(withTitle: "Bold",
-                         action: #selector(PuzzleTextView.toggleMarkdownBold(_:)),
-                         keyEquivalent: "B")
-        editMenu.addItem(withTitle: "Italic",
-                         action: #selector(PuzzleTextView.toggleMarkdownItalic(_:)),
-                         keyEquivalent: "i")
-        editMenu.addItem(withTitle: "Code",
-                         action: #selector(PuzzleTextView.toggleMarkdownCode(_:)),
-                         keyEquivalent: "e")
-        editMenu.addItem(withTitle: "Link",
-                         action: #selector(PuzzleTextView.insertMarkdownLink(_:)),
-                         keyEquivalent: "k")
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Find in File…",
                          action: #selector(WorkspaceWindowController.findInFile(_:)), keyEquivalent: "f")
@@ -591,6 +563,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         editMenu.addItem(withTitle: "Go to Line…",
                          action: #selector(WorkspaceWindowController.goToLine(_:)),
                          keyEquivalent: "l")
+        command("Go to Symbol…", #selector(WorkspaceWindowController.goToSymbol(_:)),
+                "o", [.command, .shift], in: editMenu)
         command("Go to Definition", #selector(WorkspaceWindowController.goToDefinition(_:)),
                 "\u{F70F}", [], in: editMenu)
         command("Go to Matching Bracket", #selector(WorkspaceWindowController.goToMatchingBracket(_:)),
@@ -631,9 +605,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                          action: #selector(WorkspaceWindowController.showGit(_:)), keyEquivalent: "3")
         viewMenu.addItem(withTitle: "Toggle Sidebar",
                          action: #selector(WorkspaceWindowController.toggleSidebar(_:)), keyEquivalent: "b")
-        viewMenu.addItem(withTitle: "Show Markdown Source",
-                         action: #selector(PuzzleTextView.toggleMarkdownSource(_:)),
-                         keyEquivalent: "M")
+        viewMenu.addItem(withTitle: "Read-Only Mode",
+                         action: #selector(WorkspaceWindowController.toggleReadOnly(_:)), keyEquivalent: "")
         viewMenu.addItem(.separator())
         // A PDF's zoom, with a browser's keys: ⌘= or ⌘+ in, ⌘- out, ⌘0 back
         // to the page fitted to the pane. Greyed out for anything else.
@@ -677,22 +650,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         windowMenu.addItem(.separator())
         windowMenuItem.submenu = windowMenu
         NSApp.windowsMenu = windowMenu
-
-        // The application menu is visible. The workspace's status bar offers
-        // the project, recent, window, search, and terminal actions in one click.
-        //
-        // Hidden, not deleted. A key equivalent is dispatched by walking the
-        // main menu, so deleting the Edit menu takes ⌘C, ⌘V, ⌘X, ⌘A and ⌘Z
-        // with it, in a text editor. Measured: a hidden top-level menu still
-        // answers its shortcuts, an absent one does not.
-        //
-        // The application menu cannot be taken off at all. macOS renders
-        // whichever menu is first under the process name whatever its own
-        // title says, and that slot is where Quit lives.
-        for item in [fileMenuItem, editMenuItem, viewMenuItem, windowMenuItem,
-                     openMenuItem, recentMenuItem, terminalMenuItem] {
-            item.isHidden = true
-        }
 
         return mainMenu
     }
@@ -768,6 +725,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Re-apply fonts/metrics to every open window.
         DocumentStore.shared.reapplyDisplaySettings()
         windows.forEach { $0.refreshDisplay() }
+    }
+
+    @objc func showSettings(_ sender: Any?) {
+        SettingsWindowController.shared.show(relativeTo: activeController?.window)
     }
 
     @objc private func showAbout() {

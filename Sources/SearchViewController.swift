@@ -1032,9 +1032,11 @@ struct SearchRowAction {
 }
 
 /// A result row that can carry a `SearchRowAction`, drawn at its trailing edge
-/// while the pointer is over the row — the Git panel's file actions, measured
-/// the same way. Shown always, it would put a mark against every line.
+/// A search row cell that carries a single hover-only action on its right edge.
 class SearchActionCell: DrawnSidebarCell, RowHoverAware {
+    static let actionSize: CGFloat = 20
+    static let actionInset: CGFloat = 4
+    static let actionGlyph: CGFloat = 12
     var action: SearchRowAction? {
         didSet {
             actionLit = false
@@ -1059,14 +1061,14 @@ class SearchActionCell: DrawnSidebarCell, RowHoverAware {
     /// Where the action sits, `.zero` while it is not shown.
     var actionRect: NSRect {
         guard showsAction else { return .zero }
-        let size = GitFileActionCell.actionSize
-        return NSRect(x: bounds.maxX - GitFileActionCell.actionInset - size,
+        let size = Self.actionSize
+        return NSRect(x: bounds.maxX - Self.actionInset - size,
                       y: ((bounds.height - size) / 2).rounded(), width: size, height: size)
     }
 
     /// The room the action takes from the row's text, nothing when it is gone.
     var actionWidth: CGFloat {
-        showsAction ? GitFileActionCell.actionSize + GitFileActionCell.actionInset : 0
+        showsAction ? Self.actionSize + Self.actionInset : 0
     }
 
     func drawAction() {
@@ -1076,7 +1078,7 @@ class SearchActionCell: DrawnSidebarCell, RowHoverAware {
             Theme.activeRow.setFill()
             NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
         }
-        let glyph = GitFileActionCell.actionGlyph
+        let glyph = Self.actionGlyph
         SidebarCellDrawing.image(
             Theme.symbol(action.symbol, accessibilityDescription: action.label, pointSize: 11),
             tint: actionLit ? Theme.foreground : Theme.dimText,
@@ -1428,11 +1430,14 @@ final class SearchOutlineView: NSOutlineView, PointerHoverRefreshing {
 
     func setHoveredRowForTesting(_ row: Int) { setHoveredRow(row) }
 
+    private lazy var hoverFollower = RowHoverFollower(host: self)
+
     private func setHoveredRow(_ row: Int) {
         let next = row >= 0 && row < numberOfRows ? row : -1
         guard next != hoveredRow else { return }
         let previous = hoveredRow
         hoveredRow = next
+        hoverFollower.setTarget(next >= 0 ? rect(ofRow: next) : nil)
         // `previous` may name a row that has gone since: asking for it raises,
         // and this runs from `layout()`, where that is a crash.
         for index in [previous, next] where index >= 0 && index < numberOfRows {

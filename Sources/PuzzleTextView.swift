@@ -139,25 +139,12 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// like a user-selected line. The pane uses this callback to activate line
     /// UI only for real pointer/keyboard interaction.
     var onExplicitCaretInteraction: (() -> Void)?
-    var onCodeCompletionKey: ((NSEvent) -> Bool)?
     var onMarkedTextEnded: (() -> Void)?
     var onFoldingChanged: (() -> Void)?
     /// Return true to consume a Command-click and resolve its file/symbol.
     var onCommandClick: ((Int) -> Bool)?
     /// `nil` means Command was released or the pointer left the text.
     var onCommandHover: ((Int?) -> Void)?
-    /// Invoked when the user clicks a colour preview swatch in `settings.json`.
-    var onSettingsColorSwatchClick: ((SettingsColorSwatch) -> Void)?
-    /// Enabled only while displaying `settings.json`.
-    var showsSettingsColorSwatches = false {
-        didSet {
-            if showsSettingsColorSwatches != oldValue {
-                refreshSettingsColorSwatches()
-            }
-        }
-    }
-    private(set) var settingsColorSwatches: [SettingsColorSwatch] = []
-    private var hoveredColorSwatchIndex: Int?
     private var commandHoverTrackingArea: NSTrackingArea?
     private var commandModifierMonitor: Any?
     private(set) var commandHoverRange: NSRange? {
@@ -346,241 +333,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         didSet { enclosingScrollView?.verticalRulerView?.needsDisplay = true }
     }
 
-    private var markdownCodeBlocks: [MarkdownCodeBlockDecoration] = []
-    private var markdownTables: [MarkdownTableDecoration] = []
-    private var markdownTasks: [MarkdownTaskDecoration] = []
-    private var markdownLineMarkers: [MarkdownLineMarkerDecoration] = []
-    private var markdownRules: [MarkdownRuleDecoration] = []
-    private var markdownImages: [MarkdownImageDecoration] = []
-    /// Decoded at the size they are drawn at, not the size they were saved at,
-    /// and only while the document's pictures together stay under a budget: a
-    /// three-line Markdown file can reference a folder full of camera JPEGs, and
-    /// full-resolution frames for all of them are hundreds of megabytes.
-    private struct CachedImage {
-        let image: NSImage
-        let bytes: Int
-    }
-    private var markdownImageCache: [URL: CachedImage] = [:]
-    /// Enough for the widest measure on a Retina display; the drawn box is at
-    /// most 320pt tall, so a larger frame would only be thrown away by `draw`.
-    private static let markdownImagePixels = 1600
-    private static let markdownImageByteBudget = 48 * 1024 * 1024
-    /// The line being edited, whose source shows.
-    private var markdownActiveSourceRange: NSRange?
-    /// A block's lead the caret is inside, shown in the text itself.
-    private var markdownRevealedLead: NSRange?
-    private var measuredMarkdownTableWidth: CGFloat = -1
-    private var measuredMarkdownTableFont: NSFont?
-
-    func updateMarkdownDecorations(codeBlocks: [MarkdownCodeBlockDecoration],
-                                   tables: [MarkdownTableDecoration],
-                                   tasks: [MarkdownTaskDecoration] = [],
-                                   lineMarkers: [MarkdownLineMarkerDecoration] = [],
-                                   rules: [MarkdownRuleDecoration] = [],
-                                   images: [MarkdownImageDecoration] = [],
-                                   links: [MarkdownLinkDecoration] = [],
-                                   activeSourceRange: NSRange?,
-                                   revealedLead: NSRange? = nil) {
-        if links != markdownLinks {
-            markdownLinks = links
-            hideLinkPopover()
-        }
-        let measured = tables != markdownTables || images != markdownImages
-            || foldingManager?.markdownTableMetricsNeedRefresh == true
-            || measuredMarkdownTableFont != Theme.markdownFont()
-        guard measured || codeBlocks != markdownCodeBlocks || tables != markdownTables
-                || tasks != markdownTasks
-                || lineMarkers != markdownLineMarkers
-                || rules != markdownRules
-                || images != markdownImages
-                || activeSourceRange != markdownActiveSourceRange
-                || revealedLead != markdownRevealedLead else { return }
-        markdownCodeBlocks = codeBlocks
-        markdownTables = tables
-        markdownTasks = tasks
-        markdownLineMarkers = lineMarkers
-        markdownRules = rules
-        markdownImages = images
-        let retainedURLs = Set(images.compactMap(\.url))
-        markdownImageCache = markdownImageCache.filter { retainedURLs.contains($0.key) }
-        markdownActiveSourceRange = activeSourceRange
-        markdownRevealedLead = revealedLead
-        // Rows are measured again only when a table or a picture changed —
-        // not for every move of the caret, which re-measured every cell of
-        // every table.
-        if measured {
-            measuredMarkdownTableWidth = -1
-            updateMarkdownTableRowMetrics()
-        }
-        needsDisplay = true
-    }
-
-    override func layout() {
-        super.layout()
-        updateMarkdownTableRowMetrics()
-    }
-
-    var markdownDecorationCountsForTesting: (codeBlocks: Int, tables: Int) {
-        (markdownCodeBlocks.count, markdownTables.count)
-    }
-    var markdownTaskCountForTesting: Int { markdownTasks.count }
-
-    private func updateMarkdownTableRowMetrics() {
-        let width = bounds.width
-        guard abs(width - measuredMarkdownTableWidth) > 0.5
-                || measuredMarkdownTableFont != Theme.markdownFont() else { return }
-        measuredMarkdownTableWidth = width
-        measuredMarkdownTableFont = Theme.markdownFont()
-        guard width > 0, !markdownTables.isEmpty || !markdownImages.isEmpty else {
-            foldingManager?.updateMarkdownTableRowMetrics([])
-            return
-        }
-        var metrics: [MarkdownTableRowMetric] = []
-        var measuredNow: [TableMeasureKey: TableMeasure] = [:]
-        for table in markdownTables {
-            let measure = tableMeasure(for: table)
-            measuredNow[TableMeasureKey(table, width: bounds.width)] = measure
-            for (index, row) in table.rows.enumerated() {
-                // The metric covers the row's characters, not its line: a
-                // hidden line's terminator floats into the *next* fragment, and
-                // a fragment holding nothing but that terminator would take the
-                // row's height a second time.
-                let leading = index == 0 && table.leadsWithBlankLine
-                    ? Theme.markdownBlankLineHeight() : 0
-                metrics.append(MarkdownTableRowMetric(
-                    range: row.sourceRange,
-                    height: measure.heights[index] + leading))
-            }
-            // The last row's terminator has no row after it to float into, so
-            // it forms a fragment of its own and would read as a blank line the
-            // source does not have.
-            if let last = table.rows.last, last.lineRange.length > last.sourceRange.length {
-                metrics.append(MarkdownTableRowMetric(
-                    range: NSRange(location: NSMaxRange(last.sourceRange), length: 1),
-                    height: 1))
-            }
-        }
-        tableMeasures = measuredNow
-        for image in markdownImages {
-            metrics.append(MarkdownTableRowMetric(
-                range: image.lineRange,
-                height: markdownImageHeight(image), isImage: true))
-        }
-        foldingManager?.updateMarkdownTableRowMetrics(metrics)
-        needsDisplay = true
-        enclosingScrollView?.verticalRulerView?.needsDisplay = true
-    }
-
-    /// A table's column widths and row heights, by what it holds and the
-    /// width it is set in. An edit anywhere moves every table's ranges, and
-    /// measuring every cell again for that — and on every draw — was a large
-    /// part of a keystroke in a long document.
-    private struct TableMeasureKey: Hashable {
-        let cells: [[String]]
-        let headers: [Bool]
-        let width: CGFloat
-        /// The type is set in: measured again when the font size changes.
-        let font = Theme.markdownFont()
-        init(_ table: MarkdownTableDecoration, width: CGFloat) {
-            cells = table.rows.map(\.cells)
-            headers = table.rows.map(\.isHeader)
-            self.width = width
-        }
-    }
-    private struct TableMeasure {
-        let widths: [CGFloat]
-        let heights: [CGFloat]
-    }
-    private var tableMeasures: [TableMeasureKey: TableMeasure] = [:]
-
-    private func tableMeasure(for table: MarkdownTableDecoration) -> TableMeasure {
-        let key = TableMeasureKey(table, width: bounds.width)
-        if let known = tableMeasures[key] { return known }
-        let widths = markdownTableColumnWidths(for: table)
-        let measure = TableMeasure(widths: widths, heights: table.rows.map {
-            markdownTableRowHeight($0, widths: widths)
-        })
-        tableMeasures[key] = measure
-        return measure
-    }
-
-    private func markdownTableAttributes(header: Bool)
-        -> [NSAttributedString.Key: Any] {
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byWordWrapping
-        // The table is part of the prose, in its face; the header in its bold.
-        let size = Theme.markdownFontSize()
-        return [
-            .font: header ? NSFont.boldSystemFont(ofSize: size) : Theme.markdownFont(),
-            .foregroundColor: Theme.foreground,
-            .paragraphStyle: paragraph,
-        ]
-    }
-
-    private func markdownTableColumnWidths(for table: MarkdownTableDecoration) -> [CGFloat] {
-        let availableWidth = max(80, bounds.width - textContainerInset.width * 2)
-        var widths = Array(repeating: CGFloat(60), count: table.columnCount)
-        for row in table.rows {
-            let attributes = markdownTableAttributes(header: row.isHeader)
-            for (column, cell) in row.cells.enumerated() where column < widths.count {
-                widths[column] = max(widths[column],
-                    ceil((cell as NSString).size(withAttributes: attributes).width) + 20)
-            }
-        }
-        let preferred = widths.reduce(0, +)
-        guard preferred > availableWidth else { return widths }
-        let scale = availableWidth / preferred
-        widths = widths.map { max(40, floor($0 * scale)) }
-        let adjusted = widths.reduce(0, +)
-        if adjusted > availableWidth, let last = widths.indices.last {
-            widths[last] = max(20, widths[last] - (adjusted - availableWidth))
-        }
-        return widths
-    }
-
-    private func markdownTableRowHeight(_ row: MarkdownTableDecoration.Row,
-                                        widths: [CGFloat]) -> CGFloat {
-        let attributes = markdownTableAttributes(header: row.isHeader)
-        var contentHeight: CGFloat = 0
-        for (column, cell) in row.cells.enumerated() where column < widths.count {
-            let textWidth = max(1, widths[column] - 16)
-            let bounds = (cell as NSString).boundingRect(
-                with: NSSize(width: textWidth, height: .greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: attributes)
-            contentHeight = max(contentHeight, ceil(bounds.height))
-        }
-        return max(Theme.markdownLineHeight(), contentHeight + 12)
-    }
-
-    private func markdownImage(_ decoration: MarkdownImageDecoration) -> NSImage? {
-        guard let url = decoration.url, url.isFileURL else { return nil }
-        if let cached = markdownImageCache[url] { return cached.image }
-        let used = markdownImageCache.values.reduce(0) { $0 + $1.bytes }
-        // Past the budget the picture falls back to its alt text rather than
-        // being decoded. `draw` already has that path for images it cannot read.
-        guard used < Self.markdownImageByteBudget,
-              let data = try? Data(contentsOf: url, options: .mappedIfSafe),
-              let source = PreviewImageSource(url: url, data: data),
-              let image = source.decode(maximum: Self.markdownImagePixels) else { return nil }
-        // The decoded frame keeps the file's logical size, so every measurement
-        // below is unchanged; only the bitmap behind it is smaller.
-        let longest = max(source.pixelSize.width, source.pixelSize.height)
-        let scale = longest > 0 ? min(1, CGFloat(Self.markdownImagePixels) / longest) : 1
-        let bytes = Int(source.pixelSize.width * scale)
-            * Int(source.pixelSize.height * scale) * 4
-        markdownImageCache[url] = CachedImage(image: image, bytes: bytes)
-        return image
-    }
-
-    private func markdownImageHeight(_ decoration: MarkdownImageDecoration) -> CGFloat {
-        let available = max(80, bounds.width - textContainerInset.width * 2)
-        guard let image = markdownImage(decoration), image.size.width > 0,
-              image.size.height > 0 else { return Theme.markdownLineHeight() * 2 }
-        let scale = min(1, available / image.size.width, 320 / image.size.height)
-        return max(Theme.markdownLineHeight() * 2, floor(image.size.height * scale) + 8)
-    }
-
     private(set) var codeBlocks: [CodeBlock] = []
 
     private var foldingManager: FoldingLayoutManager? {
@@ -641,7 +393,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     @objc func foldCodeBlocksAtLevel(_ sender: NSMenuItem) { foldCodeBlocks(atLevel: sender.tag) }
 
     func foldCodeBlocks(atLevel level: Int?) {
-        guard !rendersMarkdown, diffLineNumbers.isEmpty, let foldingManager else { return }
+        guard diffLineNumbers.isEmpty, let foldingManager else { return }
         let targets = codeBlocks.filter { level == nil || $0.depth + 1 == level }
         guard !targets.isEmpty else { return }
         func overlaps(_ selection: NSRange, _ hidden: NSRange) -> Bool {
@@ -686,7 +438,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         }
     }
 
-    var showsFoldRangeMarkers: Bool { !rendersMarkdown && diffLineNumbers.isEmpty }
+    var showsFoldRangeMarkers: Bool { diffLineNumbers.isEmpty }
 
     func foldRangeLabel(for hidden: NSRange) -> FoldRangeLabel {
         let index = lineIndexProvider?() ?? LineIndex(string)
@@ -862,20 +614,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         // over anything the view drew in `drawBackground`, which would swallow
         // the rule under whichever match the caret was left on.
         drawSearchUnderlines()
-        drawMarkdownTables(in: dirtyRect)
-        drawMarkdownImages(in: dirtyRect)
-        // Markers hang in the margin, left of the text container — and AppKit
-        // leaves the clip at the container once it has drawn the text, which
-        // cut a heading's `##` off entirely and a task's `-` off its `[ ]`.
-        NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(rect: NSIntersectionRect(dirtyRect, bounds)).setClip()
-        drawMarkdownLineMarkers(in: dirtyRect)
-        drawMarkdownTasks(in: dirtyRect)
-        drawMarkdownSpanMarks(in: dirtyRect)
-        drawSettingsColorSwatches(in: dirtyRect)
-        NSGraphicsContext.restoreGraphicsState()
-        drawMarkdownRules(in: dirtyRect)
-        drawMarkdownCodeLabels(in: dirtyRect)
         drawCommandHoverUnderline()
         // Whatever made this draw may have moved the active pair — an edit, a
         // fold, a new font, a new theme — so the line follows it.
@@ -1042,8 +780,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         super.drawBackground(in: rect)
         drawZebraStripes(in: rect)
         drawDiffBands()
-        drawMarkdownCodeBlocks(in: rect)
-        drawMarkdownInlineCode(in: rect)
         drawLineBands()
         drawGitChangeHighlight()
         drawScopeEndTint()
@@ -1055,468 +791,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// filled that too — and only around what is drawn: the backtick of a span
     /// opening a line is laid out, hidden, with the line above, and its
     /// background ran across the whole of that line.
-    private func drawMarkdownInlineCode(in dirtyRect: NSRect) {
-        guard rendersMarkdown, let layoutManager, let container = textContainer else { return }
-        let origin = textContainerOrigin
-        let visibleGlyphs = layoutManager.glyphRange(
-            forBoundingRect: dirtyRect.offsetBy(dx: -origin.x, dy: -origin.y), in: container)
-        let visible = layoutManager.characterRange(forGlyphRange: visibleGlyphs,
-                                                   actualGlyphRange: nil)
-        Theme.inputBackground.setFill()
-        for box in markdownInlineCodeBoxes(in: visible, font: Theme.editorFont()) {
-            NSBezierPath(roundedRect: box, xRadius: 3, yRadius: 3).fill()
-        }
-    }
-
-    private func markdownInlineCodeBoxes(in visible: NSRange, font: NSFont) -> [NSRect] {
-        guard let layoutManager, let container = textContainer else { return [] }
-        let origin = textContainerOrigin
-        let notSelected = NSRange(location: NSNotFound, length: 0)
-        let length = (string as NSString).length
-        var boxes: [NSRect] = []
-        for span in markdownSpans where span.kind == .code && span.content.length > 0
-            && NSIntersectionRange(span.range, visible).length > 0
-            && NSMaxRange(span.content) <= length {
-            let glyphs = layoutManager.glyphRange(forCharacterRange: span.content,
-                                                  actualCharacterRange: nil)
-            guard glyphs.length > 0 else { continue }
-            layoutManager.enumerateEnclosingRects(
-                forGlyphRange: glyphs, withinSelectedGlyphRange: notSelected, in: container
-            ) { rect, _ in
-                guard rect.width > 0 else { return }
-                let glyph = layoutManager.glyphIndex(for: NSPoint(x: rect.midX, y: rect.midY),
-                                                     in: container)
-                let fragment = layoutManager.lineFragmentRect(forGlyphAt: glyph,
-                                                              effectiveRange: nil)
-                let baseline = fragment.minY + layoutManager.location(forGlyphAt: glyph).y
-                boxes.append(NSRect(x: rect.minX - 2 + origin.x,
-                                    y: baseline - font.ascender - 1 + origin.y,
-                                    width: rect.width + 4,
-                                    height: font.ascender - font.descender + 2))
-            }
-        }
-        return boxes
-    }
-
-    var inlineCodeBoxesForTesting: [NSRect] {
-        markdownInlineCodeBoxes(in: NSRange(location: 0, length: (string as NSString).length),
-                                font: Theme.editorFont())
-    }
-
-    private func drawMarkdownCodeBlocks(in dirtyRect: NSRect) {
-        guard !markdownCodeBlocks.isEmpty,
-              let layoutManager, let container = textContainer else { return }
-        let inset = textContainerInset
-        // Only the blocks being drawn: walking the lines of every block in the
-        // document, on every draw, was as long as restyling it.
-        let reach = dirtyRect.insetBy(dx: 0, dy: -Theme.markdownCodePaddingY * 2)
-            .offsetBy(dx: -inset.width, dy: -inset.height)
-        let shown = layoutManager.characterRange(
-            forGlyphRange: layoutManager.glyphRange(forBoundingRect: reach, in: container),
-            actualGlyphRange: nil)
-        for block in markdownCodeBlocks
-        where NSIntersectionRange(block.range, shown).length > 0
-            || NSLocationInRange(shown.location, block.range) {
-            // Inside a list the first line starts with the item's hidden
-            // indent, which TextKit keeps with the line above.
-            let start = firstDrawnCharacter(from: block.range.location)
-            let drawn = NSRange(location: start,
-                                length: max(0, NSMaxRange(block.range) - start))
-            let clamped = NSIntersectionRange(
-                drawn, NSRange(location: 0, length: (string as NSString).length))
-            guard clamped.length > 0 else { continue }
-            let glyphs = layoutManager.glyphRange(
-                forCharacterRange: clamped, actualCharacterRange: nil)
-            guard glyphs.length > 0 else { continue }
-            var union = NSRect.null
-            layoutManager.enumerateLineFragments(forGlyphRange: glyphs) {
-                fragment, _, _, _, _ in union = union.union(fragment)
-            }
-            guard !union.isNull else { continue }
-            // The fence lines above and below are the box's padding; an
-            // indented block has none, and takes the same room from the gap
-            // around it.
-            let padding = Theme.markdownCodePaddingY
-            let rect = NSRect(x: inset.width + block.indent,
-                              y: union.minY + inset.height - padding,
-                              width: max(0, bounds.width - inset.width * 2 - block.indent),
-                              height: union.height + padding * 2)
-            codeBoxRectsForTesting[block.range.location] = rect
-            guard rect.intersects(dirtyRect) else { continue }
-            Theme.inputBackground.setFill()
-            let path = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
-            path.fill()
-            Theme.border.setStroke()
-            path.lineWidth = 1
-            path.stroke()
-        }
-    }
-
-    private func drawMarkdownCodeLabels(in dirtyRect: NSRect) {
-        guard let layoutManager else { return }
-        let inset = textContainerInset
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: Theme.uiFont(9.5), .foregroundColor: Theme.dimText,
-        ]
-        let length = (string as NSString).length
-        for block in markdownCodeBlocks {
-            guard let language = block.language, !language.isEmpty,
-                  block.range.length > 0, NSMaxRange(block.range) <= length else { continue }
-            let glyph = layoutManager.glyphIndexForCharacter(
-                at: firstDrawnCharacter(from: block.range.location))
-            let line = layoutManager.lineFragmentRect(forGlyphAt: glyph,
-                                                       effectiveRange: nil)
-            let size = (language as NSString).size(withAttributes: attributes)
-            // In the box's top padding, clear of the code.
-            let rect = NSRect(x: max(inset.width, bounds.width - inset.width - size.width - 8),
-                              y: line.minY + inset.height - Theme.markdownCodePaddingY + 1,
-                              width: size.width, height: size.height)
-            guard rect.intersects(dirtyRect) else { continue }
-            (language as NSString).draw(in: rect, withAttributes: attributes)
-        }
-    }
-
-    private func drawMarkdownTables(in dirtyRect: NSRect) {
-        guard !markdownTables.isEmpty, let layoutManager,
-              let container = textContainer else { return }
-        let inset = textContainerInset
-        let shown = layoutManager.characterRange(
-            forGlyphRange: layoutManager.glyphRange(
-                forBoundingRect: dirtyRect.offsetBy(dx: -inset.width, dy: -inset.height),
-                in: container),
-            actualGlyphRange: nil)
-
-        for table in markdownTables where NSIntersectionRange(table.sourceRange, shown).length > 0 {
-            let measure = tableMeasure(for: table)
-            let tableWidth = min(max(80, bounds.width - inset.width * 2),
-                                 measure.widths.reduce(0, +))
-            let widths = measure.widths
-
-            for (rowIndex, row) in table.rows.enumerated() {
-                if let active = markdownActiveSourceRange,
-                   NSIntersectionRange(active, row.sourceRange).length > 0 {
-                    continue
-                }
-                guard row.sourceRange.length > 0 else { continue }
-                // Anchor on the row's first source character, not on its line
-                // terminator: TextKit starts a fragment *at* the preceding
-                // terminator, so the terminator of a row belongs to the next
-                // fragment and reading geometry from it drew every row one line
-                // too low — and put the header on the collapsed delimiter line,
-                // a 1pt fragment.
-                let glyph = layoutManager.glyphIndexForCharacter(
-                    at: row.sourceRange.location)
-                let fragment = layoutManager.lineFragmentRect(forGlyphAt: glyph,
-                                                               effectiveRange: nil)
-                // The fragment can be taller than the row when it also carries
-                // the blank line above the table. The row occupies its bottom.
-                let rowHeight = min(fragment.height, measure.heights[rowIndex])
-                let rowRect = NSRect(x: inset.width,
-                                     y: fragment.maxY - rowHeight + inset.height,
-                                     width: tableWidth, height: rowHeight)
-                guard rowRect.intersects(dirtyRect) else { continue }
-
-                // Cover the source row first, then paint the rendered cells.
-                Theme.editorBackground.setFill()
-                NSRect(x: 0, y: rowRect.minY, width: bounds.width,
-                       height: rowRect.height).fill()
-                (row.isHeader ? Theme.inputBackground : Theme.editorBackground).setFill()
-                rowRect.fill()
-
-                var x = rowRect.minX
-                for column in 0..<table.columnCount {
-                    let width = column < widths.count ? widths[column] : 60
-                    let cellRect = NSRect(x: x, y: rowRect.minY,
-                                          width: width, height: rowRect.height)
-                    let textRect = cellRect.insetBy(dx: 8, dy: 0)
-                    let cell = column < row.cells.count ? row.cells[column] : ""
-                    let attrs = markdownTableAttributes(header: row.isHeader)
-                    let measured = (cell as NSString).boundingRect(
-                        with: NSSize(width: max(1, textRect.width),
-                                     height: .greatestFiniteMagnitude),
-                        options: [.usesLineFragmentOrigin, .usesFontLeading],
-                        attributes: attrs)
-                    let verticallyCentered = NSRect(
-                        x: textRect.minX,
-                        y: textRect.midY - ceil(measured.height) / 2,
-                        width: textRect.width, height: ceil(measured.height))
-                    (cell as NSString).draw(
-                        with: verticallyCentered,
-                        options: [.usesLineFragmentOrigin, .usesFontLeading],
-                        attributes: attrs)
-                    x += width
-                }
-
-                Theme.border.setStroke()
-                let grid = NSBezierPath()
-                grid.lineWidth = 1
-                grid.appendRect(rowRect)
-                x = rowRect.minX
-                for width in widths.dropLast() {
-                    x += width
-                    grid.move(to: NSPoint(x: x, y: rowRect.minY))
-                    grid.line(to: NSPoint(x: x, y: rowRect.maxY))
-                }
-                grid.stroke()
-            }
-        }
-    }
-
-    /// How far a marker drawn in the margin stays from the text it marks.
-    private var markerGap: CGFloat { (Theme.markdownFontSize() * 0.45).rounded() }
-
-    /// The first character from `location` on its line that is drawn. A
-    /// hidden character at the start of a line — a list marker, a quote's
-    /// `>` — has no place of its own, and TextKit puts it with the line
-    /// before: anchoring there drew every bullet a line too high.
-    private func firstDrawnCharacter(from location: Int) -> Int {
-        let source = string as NSString
-        guard location < source.length else { return location }
-        let line = source.lineRange(for: NSRange(location: location, length: 0))
-        var index = location
-        while index < NSMaxRange(line) {
-            let character = source.character(at: index)
-            if character == 0x0A || character == 0x0D { break }
-            if foldingManager?.isCharacterHidden(at: index) != true { return index }
-            index += 1
-        }
-        return location
-    }
-
-    /// The box a rendered line's text sits in, in view coordinates: the line
-    /// a marker in the margin is centred on.
-    private func markdownLineBox(at location: Int) -> NSRect? {
-        guard let layoutManager, location < (string as NSString).length else { return nil }
-        let glyph = layoutManager.glyphIndexForCharacter(at: firstDrawnCharacter(from: location))
-        let origin = textContainerOrigin
-        let fragment = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-        let text = foldingManager?.markdownTextBox(forGlyphAt: glyph)?.text ?? fragment
-        return text.offsetBy(dx: origin.x, dy: origin.y)
-    }
-
-    /// How a block's lead is shown: as its rendered marker, as its own source
-    /// in the margin while the line is edited, or not at all once the caret
-    /// is inside it and the source is in the text.
-    private enum LeadDisplay { case rendered, source, inText }
-
-    private func leadDisplay(for range: NSRange) -> LeadDisplay {
-        if let lead = markdownRevealedLead, NSIntersectionRange(lead, range).length > 0 {
-            return .inText
-        }
-        if let active = markdownActiveSourceRange,
-           NSIntersectionRange(active, range).length > 0 {
-            return .source
-        }
-        return .rendered
-    }
-
-    /// A lead's own characters, as the margin shows them while it is edited.
-    private func leadSource(_ range: NSRange) -> String {
-        let source = string as NSString
-        let clamped = NSIntersectionRange(range, NSRange(location: 0, length: source.length))
-        return source.substring(with: clamped).trimmingCharacters(in: .whitespaces)
-    }
-
-    private var leadSourceAttributes: [NSAttributedString.Key: Any] {
-        [.font: Theme.markdownFont(), .foregroundColor: Theme.dimText.withAlphaComponent(0.8)]
-    }
-
-    /// Right-aligned against the text, in the margin before it, centred on
-    /// the line: where every marker is drawn.
-    @discardableResult
-    private func drawMarginLabel(_ label: String, attributes: [NSAttributedString.Key: Any],
-                                 indent: CGFloat, line: NSRect, in dirtyRect: NSRect) -> NSRect? {
-        let size = (label as NSString).size(withAttributes: attributes)
-        let rect = NSRect(x: textContainerOrigin.x + indent - markerGap - size.width,
-                          y: line.midY - size.height / 2,
-                          width: size.width, height: size.height)
-        guard rect.intersects(dirtyRect) else { return rect }
-        (label as NSString).draw(in: rect, withAttributes: attributes)
-        return rect
-    }
-
-    private func drawMarkdownTasks(in dirtyRect: NSRect) {
-        guard !markdownTasks.isEmpty else { return }
-        let origin = textContainerOrigin
-        for task in markdownTasks {
-            guard task.sourceRange.length > 0,
-                  let line = markdownLineBox(at: task.sourceRange.location) else { continue }
-            switch leadDisplay(for: task.sourceRange) {
-            case .inText:
-                continue
-            case .source:
-                markerRectsForTesting[task.sourceRange.location] = drawMarginLabel(
-                    leadSource(task.sourceRange), attributes: leadSourceAttributes,
-                    indent: task.indent, line: line, in: dirtyRect)
-                markerLabelsForTesting[task.sourceRange.location] = leadSource(task.sourceRange)
-                continue
-            case .rendered:
-                break
-            }
-            // The box hangs in the margin, as a bullet does, the text after it.
-            let side = min(14, max(10, line.height - 8))
-            let box = NSRect(x: origin.x + task.indent - markerGap - side,
-                             y: line.midY - side / 2,
-                             width: side, height: side)
-            markerRectsForTesting[task.sourceRange.location] = box
-            markerLabelsForTesting[task.sourceRange.location] = task.checked ? "☑" : "☐"
-            guard box.intersects(dirtyRect) else { continue }
-            let outline = NSBezierPath(roundedRect: box, xRadius: 2.5, yRadius: 2.5)
-            if task.checked {
-                Theme.blue.setFill()
-                outline.fill()
-                NSColor.white.setStroke()
-                let check = NSBezierPath()
-                check.lineWidth = 1.6
-                check.lineCapStyle = .round
-                check.lineJoinStyle = .round
-                check.move(to: NSPoint(x: box.minX + side * 0.24,
-                                       y: box.midY))
-                check.line(to: NSPoint(x: box.minX + side * 0.43,
-                                       y: box.maxY - side * 0.27))
-                check.line(to: NSPoint(x: box.maxX - side * 0.20,
-                                       y: box.minY + side * 0.27))
-                check.stroke()
-            } else {
-                Theme.dimText.setStroke()
-                outline.lineWidth = 1.2
-                outline.stroke()
-            }
-        }
-    }
-
-    private func drawMarkdownLineMarkers(in dirtyRect: NSRect) {
-        guard !markdownLineMarkers.isEmpty, let layoutManager else { return }
-        let origin = textContainerOrigin
-        let labelAttributes: [NSAttributedString.Key: Any] = [
-            .font: Theme.markdownFont(), .foregroundColor: Theme.dimText,
-        ]
-        for marker in markdownLineMarkers {
-            switch marker.kind {
-            case .quote:
-                // One bar down the whole quote, every line of it — including
-                // those that do not repeat its `>`. From its first drawn
-                // character: the hidden `>` before it belongs to the line above.
-                let start = firstDrawnCharacter(from: marker.sourceRange.location)
-                let quote = NSRange(location: start,
-                                    length: max(0, NSMaxRange(marker.sourceRange) - start))
-                let glyphs = layoutManager.glyphRange(
-                    forCharacterRange: quote, actualCharacterRange: nil)
-                guard glyphs.length > 0 else { continue }
-                var union = NSRect.null
-                layoutManager.enumerateLineFragments(forGlyphRange: glyphs) {
-                    fragment, _, _, _, _ in union = union.union(fragment)
-                }
-                guard !union.isNull else { continue }
-                let bar = NSRect(x: origin.x + marker.indent + 1, y: union.minY + origin.y,
-                                 width: 3, height: union.height)
-                guard bar.intersects(dirtyRect) else { continue }
-                Theme.dimText.withAlphaComponent(0.45).setFill()
-                bar.fill()
-                markerRectsForTesting[marker.sourceRange.location] = bar
-            case .bullet, .footnote, .heading:
-                guard let line = markdownLineBox(at: marker.sourceRange.location) else {
-                    continue
-                }
-                let display = leadDisplay(for: marker.sourceRange)
-                let label: String
-                var attributes = labelAttributes
-                switch (display, marker.kind) {
-                case (.inText, _):
-                    continue
-                case (.source, _):
-                    label = leadSource(marker.sourceRange)
-                    attributes = leadSourceAttributes
-                case (.rendered, .footnote(let identifier)):
-                    label = "\(identifier)."
-                case (.rendered, .bullet(let text)):
-                    label = text
-                default:
-                    // A heading draws nothing of its marker until it is edited.
-                    continue
-                }
-                // Right-aligned against the text, so a column of numbers lines
-                // up on its full stops and every item's text starts together.
-                markerRectsForTesting[marker.sourceRange.location] = drawMarginLabel(
-                    label, attributes: attributes, indent: marker.indent,
-                    line: line, in: dirtyRect)
-                markerLabelsForTesting[marker.sourceRange.location] = label
-            }
-        }
-    }
-
-    /// Where each marker was last drawn, by the location of its source, and
-    /// what it said.
-    private(set) var markerRectsForTesting: [Int: NSRect] = [:]
-    private(set) var markerLabelsForTesting: [Int: String] = [:]
-    /// Where each code block's box was last drawn, by where its code starts.
-    private(set) var codeBoxRectsForTesting: [Int: NSRect] = [:]
-
-    private func drawMarkdownRules(in dirtyRect: NSRect) {
-        guard !markdownRules.isEmpty, let layoutManager else { return }
-        let origin = textContainerOrigin
-        let length = (string as NSString).length
-        for rule in markdownRules {
-            // Decorations from the document this view held last, if it has
-            // been handed another one since.
-            guard rule.lineRange.length > 0, NSMaxRange(rule.lineRange) <= length else { continue }
-            let anchor = NSMaxRange(rule.lineRange) - 1
-            let glyph = layoutManager.glyphIndexForCharacter(at: anchor)
-            let fragment = layoutManager.lineFragmentRect(forGlyphAt: glyph,
-                                                           effectiveRange: nil)
-            let y = fragment.midY + origin.y
-            let rect = NSRect(x: origin.x + 4, y: y,
-                              width: max(0, bounds.width - origin.x * 2 - 8), height: 1)
-            guard rect.intersects(dirtyRect) else { continue }
-            Theme.border.setFill()
-            rect.fill()
-        }
-    }
-
-    private func drawMarkdownImages(in dirtyRect: NSRect) {
-        guard !markdownImages.isEmpty, let layoutManager else { return }
-        let origin = textContainerOrigin
-        let available = max(80, bounds.width - origin.x * 2)
-        for decoration in markdownImages {
-            if let active = markdownActiveSourceRange,
-               NSIntersectionRange(active, decoration.sourceRange).length > 0 { continue }
-            let anchor = decoration.lineRange.length > decoration.sourceRange.length
-                ? NSMaxRange(decoration.lineRange) - 1 : decoration.sourceRange.location
-            let glyph = layoutManager.glyphIndexForCharacter(at: anchor)
-            let fragment = layoutManager.lineFragmentRect(forGlyphAt: glyph,
-                                                           effectiveRange: nil)
-            let row = NSRect(x: 0, y: fragment.minY + origin.y,
-                             width: bounds.width, height: fragment.height)
-            guard row.intersects(dirtyRect) else { continue }
-            Theme.editorBackground.setFill()
-            row.fill()
-            if let image = markdownImage(decoration), image.size.width > 0,
-               image.size.height > 0 {
-                let scale = min(1, available / image.size.width,
-                                max(1, row.height - 8) / image.size.height)
-                let size = NSSize(width: floor(image.size.width * scale),
-                                  height: floor(image.size.height * scale))
-                let rect = NSRect(x: origin.x, y: row.midY - size.height / 2,
-                                  width: size.width, height: size.height)
-                image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1,
-                           respectFlipped: true, hints: nil)
-            } else {
-                let label = decoration.alt.isEmpty ? "Image" : decoration.alt
-                let attributes: [NSAttributedString.Key: Any] = [
-                    .font: Theme.editorFont(), .foregroundColor: Theme.dimText,
-                ]
-                let icon = Theme.symbol("photo", accessibilityDescription: "Image",
-                                        pointSize: 13)
-                icon?.draw(in: NSRect(x: origin.x, y: row.midY - 7,
-                                      width: 14, height: 14))
-                (label as NSString).draw(
-                    in: NSRect(x: origin.x + 20, y: row.midY - 9,
-                               width: max(0, available - 20), height: 18),
-                    withAttributes: attributes)
-            }
-        }
-    }
-
     private func drawDiffBands() {
         guard !diffBands.isEmpty, let layoutManager, let container = textContainer else { return }
         let inset = textContainerInset
@@ -1721,10 +995,16 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     }
 
     private func drawLineBands() {
-        // Fill the union once: hovering the active row, or a row the band is
-        // crossing, must not stack two translucent coats of the same colour.
-        Theme.drawRowHighlights(in: [displayedHoverLineBandRect(), displayedCurrentLineBandRect()]
-            .compactMap { $0 })
+        let active = displayedCurrentLineBandRect()
+        if let active {
+            Theme.drawRowHighlights(in: [active])
+        }
+        for entry in hoverFadePool.entries where entry.alpha > 0.005 {
+            if let active, abs(entry.rect.minY - active.minY) < 0.5, abs(entry.rect.height - active.height) < 0.5 {
+                continue
+            }
+            Theme.drawRowHighlights(in: [entry.rect], alpha: entry.alpha)
+        }
     }
 
     // MARK: - The caret's line, flying
@@ -1801,9 +1081,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         super.didChangeText()
         endLineFlight()
         refreshHoverLine(animated: false)
-        if showsSettingsColorSwatches {
-            refreshSettingsColorSwatches()
-        }
     }
 
     /// The caret has moved — its line's band flies there from `shown`, if it
@@ -1893,42 +1170,25 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// pane with each document it shows.
     var showsHoverLineBand = false { didSet { refreshHoverLine(animated: false) } }
 
-    /// The band across the line under the pointer, in view coordinates. Kept
-    /// where it is rather than tied to a character: the pointer is still over
-    /// the same row when the text under it changes.
+    /// The band across the line under the pointer, in view coordinates.
     private var hoverLineBand: NSRect?
-    private struct HoverLineFlight {
-        let from: NSRect
-        let to: NSRect
-    }
-    /// Hover follows continuous pointer input rather than restarting the
-    /// caret's slow-start curve every time the pointer crosses another row.
-    private static let hoverLineResponseTime: TimeInterval = 0.03
-    private static let hoverLineLandingTolerance: CGFloat = 0.25
-    private var hoverLineFlight: HoverLineFlight?
-    private var hoverLineFlightTimer: Timer?
-    private var hoverLineLastTick: CFTimeInterval?
-    private var displayedHoverFlightBand: NSRect?
-    private var hoverLineFlightDamage: NSRect?
+    private lazy var hoverFadePool = HoverFadePool(
+        canAnimate: { [weak self] in
+            guard let self, self.window?.isVisible == true else { return false }
+            return !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        },
+        onInvalidate: { [weak self] rects in
+            guard let self else { return }
+            for rect in rects {
+                self.setNeedsDisplay(rect.insetBy(dx: 0, dy: -1))
+            }
+        }
+    )
     var hoverLineBandForTesting: NSRect? { hoverLineBand }
 
-    /// Drawing and invalidation use the same tick's position, just as the
-    /// active line does. The real hovered row remains the hit-test target.
-    func displayedHoverLineBandRect() -> NSRect? {
-        guard let target = hoverLineBand else { return nil }
-        guard hoverLineFlight != nil, let displayedHoverFlightBand else { return target }
-        return NSRect(x: target.minX, y: displayedHoverFlightBand.minY,
-                      width: target.width, height: displayedHoverFlightBand.height)
-    }
+    func displayedHoverLineBandRect() -> NSRect? { hoverLineBand }
 
-    var hoverLineFlightForTesting: (from: NSRect, to: NSRect, duration: TimeInterval)? {
-        hoverLineFlight.map {
-            let distance = max(abs($0.to.minY - $0.from.minY), abs($0.to.height - $0.from.height))
-            let duration = Self.hoverLineResponseTime
-                * log(max(1, Double(distance / Self.hoverLineLandingTolerance)))
-            return ($0.from, $0.to, duration)
-        }
-    }
+    var hoverLineFlightForTesting: (from: NSRect, to: NSRect, duration: TimeInterval)? { nil }
 
     /// Where the pointer is now — after the code scrolled under it, say. Not
     /// while a scroller is dragged, which scrolls every line past it.
@@ -1951,75 +1211,9 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     }
 
     private func setHoverLineBand(_ target: NSRect?, animated: Bool) {
-        let canAnimate = animated && window?.isVisible == true
-            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        guard target != hoverLineBand else {
-            if !canAnimate { endHoverLineFlight() }
-            return
-        }
-        let shown = displayedHoverLineBandRect()
-        let previous = hoverLineBand
+        guard target != hoverLineBand else { return }
         hoverLineBand = target
-        guard canAnimate, let shown, let target,
-              abs(shown.minY - target.minY) > 0.5 else {
-            for rect in [previous, target, shown].compactMap({ $0 }) {
-                setNeedsDisplay(rect.insetBy(dx: 0, dy: -1))
-            }
-            endHoverLineFlight()
-            return
-        }
-        hoverLineFlight = HoverLineFlight(from: shown, to: target)
-        displayedHoverFlightBand = shown
-        hoverLineFlightDamage = hoverLineFlightDamage.map { $0.union(shown) } ?? shown
-        if hoverLineFlightTimer == nil {
-            hoverLineLastTick = CACurrentMediaTime()
-            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-                self?.advanceHoverLineFlight()
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            hoverLineFlightTimer = timer
-        }
-        // A burst of pointer events only replaces the destination. The next
-        // tick consumes the latest one and damages only what is really drawn.
-    }
-
-    private func advanceHoverLineFlight() {
-        guard hoverLineFlight != nil, let target = hoverLineBand,
-              let previous = displayedHoverFlightBand,
-              window?.isVisible == true,
-              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
-            endHoverLineFlight()
-            return
-        }
-        let time = CACurrentMediaTime()
-        let elapsed = max(0, time - (hoverLineLastTick ?? time))
-        hoverLineLastTick = time
-        // Exact exponential integration keeps the same response when frames
-        // run late. Retargeting never resets the clock or introduces a pause.
-        let fraction = CGFloat(-expm1(-elapsed / Self.hoverLineResponseTime))
-        let now = NSRect(x: target.minX,
-                         y: previous.minY + (target.minY - previous.minY) * fraction,
-                         width: target.width,
-                         height: previous.height + (target.height - previous.height) * fraction)
-        for rect in [previous, now] {
-            setNeedsDisplay(rect.insetBy(dx: 0, dy: -1))
-        }
-        displayedHoverFlightBand = now
-        hoverLineFlightDamage = hoverLineFlightDamage.map { $0.union(now) } ?? now
-        if max(abs(now.minY - target.minY), abs(now.height - target.height))
-            <= Self.hoverLineLandingTolerance { endHoverLineFlight() }
-    }
-
-    private func endHoverLineFlight() {
-        hoverLineFlightTimer?.invalidate()
-        hoverLineFlightTimer = nil
-        hoverLineLastTick = nil
-        guard hoverLineFlight != nil else { return }
-        hoverLineFlight = nil
-        for rect in [hoverLineFlightDamage, displayedHoverFlightBand, hoverLineBand]
-            .compactMap({ $0 }) { setNeedsDisplay(rect.insetBy(dx: 0, dy: -1)) }
-        displayedHoverFlightBand = nil
-        hoverLineFlightDamage = nil
+        hoverFadePool.setTarget(target, animated: animated)
     }
 
     /// The band across the line at `point`, as wide as the current-line band;
@@ -2109,62 +1303,12 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         var r = rect
         r.size.height = Theme.lineMetrics().target
         r.size.width = Self.caretWidth
-        guard let foldingManager, let container = textContainer else { return r }
-        let origin = textContainerOrigin
-        let point = NSPoint(x: max(0, rect.minX - origin.x), y: rect.midY - origin.y)
-        let glyph = foldingManager.glyphIndex(for: point, in: container)
-        guard let placed = foldingManager.markdownTextBox(forGlyphAt: glyph),
-              point.y >= placed.fragment.minY, point.y <= placed.fragment.maxY else { return r }
-        r.origin.y = placed.text.minY + origin.y
-        r.size.height = placed.text.height
         return r
     }
 
-    /// In rendered Markdown the caret also says what typing would be: thicker
-    /// in bold, slanted in italic, capped at both ends in code — the only way
-    /// to tell the two places at a hidden `**` apart.
     override func drawInsertionPoint(in rect: NSRect, color: NSColor, turnedOn flag: Bool) {
-        let caret = caretRect(from: rect)
-        let formats = caretFormats
-        guard flag, !formats.isEmpty else {
-            // Whatever the caret was, a slanted one reaches past the rect.
-            if rendersMarkdown {
-                setNeedsDisplay(NSRect(x: caret.minX - Self.codeCaretCap - 1, y: caret.minY,
-                                       width: caret.width + Self.italicCaretSlant(caret)
-                                        + Self.codeCaretCap * 2 + 3,
-                                       height: caret.height))
-            }
-            super.drawInsertionPoint(in: caret, color: color, turnedOn: flag)
-            return
-        }
-        color.setFill()
-        Self.caretShape(in: caret, formats: formats).fill()
+        super.drawInsertionPoint(in: caretRect(from: rect), color: color, turnedOn: flag)
     }
-
-    static func caretShape(in caret: NSRect,
-                           formats: Set<MarkdownSpanDecoration.Kind>) -> NSBezierPath {
-        let width: CGFloat = formats.contains(.strong) ? 3 : caret.width
-        let slant = formats.contains(.emphasis) ? italicCaretSlant(caret) : 0
-        let path = NSBezierPath()
-        path.move(to: NSPoint(x: caret.minX, y: caret.maxY))
-        path.line(to: NSPoint(x: caret.minX + width, y: caret.maxY))
-        path.line(to: NSPoint(x: caret.minX + width + slant, y: caret.minY))
-        path.line(to: NSPoint(x: caret.minX + slant, y: caret.minY))
-        path.close()
-        if formats.contains(.code) {
-            let cap = codeCaretCap
-            path.append(NSBezierPath(rect: NSRect(x: caret.minX + slant - cap, y: caret.minY,
-                                                  width: width + cap * 2, height: 2)))
-            path.append(NSBezierPath(rect: NSRect(x: caret.minX - cap, y: caret.maxY - 2,
-                                                  width: width + cap * 2, height: 2)))
-        }
-        return path
-    }
-
-    private static func italicCaretSlant(_ caret: NSRect) -> CGFloat {
-        round(caret.height * 0.18)
-    }
-    private static let codeCaretCap: CGFloat = 2
 
     /// Lay the caret's own line out before the caret is placed on it.
     ///
@@ -2228,14 +1372,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
                 return
             }
         }
-        if modifiers.isEmpty,
-           isEditable,
-           showsSettingsColorSwatches,
-           let index = settingsColorSwatchIndex(at: point) {
-            onSettingsColorSwatchClick?(settingsColorSwatches[index])
-            return
-        }
-        if modifiers == [.option], isEditable, !rendersMarkdown, !hasMarkedText() {
+        if modifiers == [.option], isEditable, !hasMarkedText() {
             onExplicitCaretInteraction?()
             let offset = min(characterIndexForInsertion(at: point), textStorage?.length ?? 0)
             setEditorSelections([NSRange(location: offset, length: 0)] + editorSelections)
@@ -2279,7 +1416,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         }
         guard window != nil else {
             clearCommandHover()
-            updateColorSwatchHover(at: nil)
             setHoverLineBand(nil, animated: false)
             scopeLine?.finishDrawing()
             scopeLine?.isHidden = true
@@ -2296,7 +1432,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
             ) { [weak self] _ in
                 self?.syncScopeLine()
                 self?.refreshHoverLine(animated: false)
-                self?.refreshColorSwatchHoverFromPointer()
             }
         }
         scheduleScopeLineSync()
@@ -2312,16 +1447,11 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
 
     deinit {
         lineFlightTimer?.invalidate()
-        hoverLineFlightTimer?.invalidate()
         if let commandModifierMonitor { NSEvent.removeMonitor(commandModifierMonitor) }
         if let scopeLineScrollObserver { NotificationCenter.default.removeObserver(scopeLineScrollObserver) }
         if let scopeLineMotionObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(scopeLineMotionObserver)
         }
-        if let caretLinkScrollObserver {
-            NotificationCenter.default.removeObserver(caretLinkScrollObserver)
-        }
-        caretLinkBar.close()
     }
 
     override func resetCursorRects() {
@@ -2336,8 +1466,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     }
 
     private func updatePointerCursor(at point: NSPoint) {
-        if commandHoverRange != nil || hoveredLink != nil || hoveredColorSwatchIndex != nil
-            || foldRangeMarker(at: point) != nil {
+        if commandHoverRange != nil || foldRangeMarker(at: point) != nil {
             NSCursor.pointingHand.set()
         } else if isEditable {
             NSCursor.iBeam.set()
@@ -2350,257 +1479,21 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         super.mouseEntered(with: event)
         updateCommandHover(with: event)
         let point = convert(event.locationInWindow, from: nil)
-        updateColorSwatchHover(at: point)
         updateHoverLine(at: point)
         updatePointerCursor(at: point)
     }
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
         updateCommandHover(with: event)
-        updateLinkHover(with: event)
         let point = convert(event.locationInWindow, from: nil)
-        updateColorSwatchHover(at: point)
         updateHoverLine(at: point)
         updatePointerCursor(at: point)
     }
 
     override func mouseExited(with event: NSEvent) {
         clearCommandHover()
-        updateLinkHover(with: nil)
-        updateColorSwatchHover(at: nil)
         setHoverLineBand(nil, animated: false)
     }
-
-    // MARK: - Markdown link hover
-
-    /// Links in the rendered document, and the one the pointer is on.
-    private(set) var markdownLinks: [MarkdownLinkDecoration] = []
-    private var hoveredLink: MarkdownLinkDecoration?
-    private let linkCard = MarkdownLinkCard()
-    private var linkHoverWork: DispatchWorkItem?
-    /// Long enough that crossing a link on the way somewhere else does not
-    /// open anything — the delay every editor's hover card uses.
-    private static let linkHoverDelay: TimeInterval = 0.35
-
-    /// Show what a link points at while the pointer rests on it. Nothing here
-    /// follows a link on its own: the address on the card is what is clicked.
-    private func updateLinkHover(with event: NSEvent?) {
-        guard !markdownLinks.isEmpty else {
-            if hoveredLink != nil { hideLinkPopover() }
-            return
-        }
-        let link = event.flatMap { event -> MarkdownLinkDecoration? in
-            guard let index = characterIndex(atWindowPoint: event.locationInWindow) else {
-                return nil
-            }
-            return markdownLinks.first { NSLocationInRange(index, $0.sourceRange) }
-        }.flatMap { link in
-            // The caret's link has its bar already.
-            caretLink?.sourceRange == link.sourceRange && caretLinkBar.isVisible ? nil : link
-        }
-        guard link?.sourceRange != hoveredLink?.sourceRange else { return }
-        linkHoverWork?.cancel()
-        guard let link else {
-            // The pointer may have travelled onto the card itself, which is a
-            // window of its own and stops sending this view mouse events.
-            guard !pointerIsOverLinkPopover else { return }
-            hideLinkPopover()
-            return
-        }
-        hoveredLink = link
-        let work = DispatchWorkItem { [weak self] in self?.showLinkPopover(for: link) }
-        linkHoverWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.linkHoverDelay, execute: work)
-    }
-
-    private var pointerIsOverLinkPopover: Bool {
-        guard linkCard.isVisible else { return false }
-        return linkCard.screenFrame.insetBy(dx: -6, dy: -6).contains(Pointer.location)
-    }
-
-    private func showLinkPopover(for link: MarkdownLinkDecoration) {
-        guard hoveredLink?.sourceRange == link.sourceRange,
-              let layoutManager, let textContainer, let window else { return }
-        let glyphs = layoutManager.glyphRange(forCharacterRange: link.sourceRange,
-                                              actualCharacterRange: nil)
-        var anchor = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
-        anchor.origin.x += textContainerOrigin.x
-        anchor.origin.y += textContainerOrigin.y
-        let onScreen = window.convertToScreen(convert(anchor, to: nil))
-        linkCard.onOpen = { [weak self] in
-            self?.hideLinkPopover()
-            self?.onOpenLink?(link)
-        }
-        linkCard.show(destination: link.destination, above: onScreen, in: window)
-    }
-
-    private func hideLinkPopover() {
-        linkHoverWork?.cancel()
-        linkHoverWork = nil
-        hoveredLink = nil
-        linkCard.close()
-    }
-
-    /// What clicking the address on the card does. Set by the pane, which
-    /// owns the decision.
-    var onOpenLink: ((MarkdownLinkDecoration) -> Void)?
-    var linkCardForTesting: MarkdownLinkCard { linkCard }
-
-    // MARK: - The caret's link
-
-    /// The link the caret is in, whose address the bar under it shows: the
-    /// address is hidden in the text, and editing no longer shows it.
-    private var caretLink: MarkdownLinkDecoration?
-    private var caretLinkEditable = false
-    private let caretLinkBar = MarkdownLinkCard()
-    private var caretLinkScrollObserver: NSObjectProtocol?
-    /// The bar's Edit: the pane shows the link as written.
-    var onEditLink: ((MarkdownLinkDecoration) -> Void)?
-
-    func setCaretLink(_ link: MarkdownLinkDecoration?, editable: Bool) {
-        guard link != caretLink || editable != caretLinkEditable || link != nil else { return }
-        caretLink = link
-        caretLinkEditable = editable
-        // The bar says what the hover card would.
-        if let link, hoveredLink?.sourceRange == link.sourceRange { hideLinkPopover() }
-        placeCaretLinkBar()
-    }
-
-    /// Under the link, while this view has the caret and the link is in sight.
-    private func placeCaretLinkBar() {
-        guard let link = caretLink, let window, window.firstResponder === self,
-              let layoutManager, let textContainer,
-              NSMaxRange(link.sourceRange) <= (string as NSString).length else {
-            caretLinkBar.close()
-            return
-        }
-        let glyphs = layoutManager.glyphRange(forCharacterRange: link.sourceRange,
-                                              actualCharacterRange: nil)
-        var anchor = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
-        anchor.origin.x += textContainerOrigin.x
-        anchor.origin.y += textContainerOrigin.y
-        guard visibleRect.intersects(anchor) else {
-            caretLinkBar.close()
-            return
-        }
-        let onScreen = window.convertToScreen(convert(anchor, to: nil))
-        caretLinkBar.onOpen = { [weak self] in self?.onOpenLink?(link) }
-        caretLinkBar.onEdit = caretLinkEditable
-            ? { [weak self] in self?.onEditLink?(link) } : nil
-        caretLinkBar.show(destination: link.destination, below: onScreen, in: window)
-    }
-
-    override func viewDidMoveToSuperview() {
-        super.viewDidMoveToSuperview()
-        if let caretLinkScrollObserver {
-            NotificationCenter.default.removeObserver(caretLinkScrollObserver)
-            self.caretLinkScrollObserver = nil
-        }
-        guard let clip = superview as? NSClipView else { return }
-        clip.postsBoundsChangedNotifications = true
-        caretLinkScrollObserver = NotificationCenter.default.addObserver(
-            forName: NSView.boundsDidChangeNotification, object: clip,
-            queue: .main) { [weak self] _ in
-            guard let self, self.caretLink != nil else { return }
-            self.placeCaretLinkBar()
-        }
-    }
-
-    override func becomeFirstResponder() -> Bool {
-        let became = super.becomeFirstResponder()
-        if became {
-            if caretLink != nil { placeCaretLinkBar() }
-            if !additionalSelections.isEmpty { needsDisplay = true }
-        }
-        return became
-    }
-
-    var caretLinkBarForTesting: MarkdownLinkCard { caretLinkBar }
-
-    // MARK: - Marks at the edges of formatting
-
-    /// Formatting the caret is in or at the edge of, whose hidden delimiters
-    /// are drawn faintly at its edges.
-    private var markdownSpanMarks: [MarkdownSpanDecoration] = []
-
-    func setMarkdownSpanMarks(_ spans: [MarkdownSpanDecoration]) {
-        guard spans != markdownSpanMarks else { return }
-        markdownSpanMarks = spans
-        needsDisplay = true
-    }
-
-    /// One mark: the delimiters on one side of a span — or of several, when
-    /// they meet, as `***` does — drawn small, above the capitals, outside the
-    /// text they close: an opening one ends where the text starts, a closing
-    /// one starts where it ends. Laid over the text, so nothing moves to make
-    /// room — and above it, where all they cross is the odd ascender.
-    private func markdownSpanMarkLayout() -> [(text: String, rect: NSRect)] {
-        guard !markdownSpanMarks.isEmpty, let layoutManager, let textContainer,
-              let folding = foldingManager else { return [] }
-        let source = string as NSString
-        var runs: [(range: NSRange, opens: Bool)] = []
-        for span in markdownSpanMarks {
-            runs.append((span.opening, true))
-            runs.append((span.closing, false))
-        }
-        runs.sort { $0.range.location < $1.range.location }
-        var merged: [(range: NSRange, opens: Bool)] = []
-        for run in runs {
-            if let last = merged.last, last.opens == run.opens,
-               NSMaxRange(last.range) == run.range.location {
-                merged[merged.count - 1].range.length += run.range.length
-            } else if merged.last?.range != run.range {
-                merged.append(run)
-            }
-        }
-        let font = Self.spanMarkFont
-        let prose = Theme.markdownFont()
-        let attributes: [NSAttributedString.Key: Any] = [.font: font]
-        let origin = textContainerOrigin
-        var marks: [(text: String, rect: NSRect)] = []
-        for run in merged {
-            guard NSMaxRange(run.range) <= source.length,
-                  folding.isCharacterHidden(at: run.range.location) else { continue }
-            // The character the mark sits against: the first one after an
-            // opening run, the last one before a closing run.
-            let neighbour = run.opens ? NSMaxRange(run.range) : run.range.location - 1
-            guard neighbour >= 0, neighbour < source.length,
-                  !folding.isCharacterHidden(at: neighbour) else { continue }
-            let glyph = layoutManager.glyphIndexForCharacter(at: neighbour)
-            let fragment = layoutManager.lineFragmentRect(forGlyphAt: glyph,
-                                                          effectiveRange: nil)
-            let location = layoutManager.location(forGlyphAt: glyph)
-            let glyphBox = layoutManager.boundingRect(
-                forGlyphRange: NSRange(location: glyph, length: 1), in: textContainer)
-            let text = source.substring(with: run.range)
-            let measured = (text as NSString).size(withAttributes: attributes)
-            let edge = run.opens ? fragment.minX + location.x : glyphBox.maxX
-            let baseline = fragment.minY + location.y - prose.capHeight
-            let rect = NSRect(x: origin.x + (run.opens ? edge - measured.width - 0.5 : edge + 0.5),
-                              y: origin.y + baseline - font.ascender,
-                              width: ceil(measured.width), height: ceil(measured.height))
-            marks.append((text, rect))
-        }
-        return marks
-    }
-
-    private func drawMarkdownSpanMarks(in dirtyRect: NSRect) {
-        let marks = markdownSpanMarkLayout()
-        guard !marks.isEmpty else { return }
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: Self.spanMarkFont, .foregroundColor: Theme.dimText,
-        ]
-        for mark in marks where mark.rect.intersects(dirtyRect) {
-            (mark.text as NSString).draw(at: mark.rect.origin, withAttributes: attributes)
-        }
-    }
-
-    private static var spanMarkFont: NSFont {
-        NSFont.monospacedSystemFont(ofSize: round(Theme.markdownFontSize() * 0.55),
-                                    weight: .regular)
-    }
-
-    var spanMarksForTesting: [(text: String, rect: NSRect)] { markdownSpanMarkLayout() }
 
     override func flagsChanged(with event: NSEvent) {
         super.flagsChanged(with: event)
@@ -2684,12 +1577,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// something at column 120, and moving it would misrepresent the file.
     /// Rendered Markdown is prose, and prose read across a full-width window is
     /// hard to track from one line to the next.
-    var readingColumn: MarkdownColumn? {
-        didSet {
-            guard readingColumn != oldValue else { return }
-            applyReadingInset()
-        }
-    }
     /// The insets the pane configured, before any centring.
     private var baseHorizontalInset: CGFloat = 6
     private var baseVerticalInset: CGFloat = 0
@@ -2699,13 +1586,8 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     }
 
     override func setFrameSize(_ newSize: NSSize) {
-        let changed = frame.size != newSize
         super.setFrameSize(newSize)
         applyReadingInset()
-        if changed, hoverLineFlight != nil {
-            endHoverLineFlight()
-            DispatchQueue.main.async { [weak self] in self?.refreshHoverLine(animated: false) }
-        }
     }
 
     /// Room above the text, left by the pane when the text above the caret
@@ -2720,14 +1602,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     }
 
     private func applyReadingInset() {
-        guard let readingColumn else {
-            setInset(width: baseHorizontalInset, height: baseVerticalInset + topSlack)
-            return
-        }
-        // Centred; never narrower than the pane's own margin. A document also
-        // starts a little way down the page rather than against the tabs.
-        setInset(width: readingColumn.inset(forWidth: bounds.width, base: baseHorizontalInset),
-                 height: max(baseVerticalInset, Theme.markdownTopInset) + topSlack)
+        setInset(width: baseHorizontalInset, height: baseVerticalInset + topSlack)
     }
 
     private func setInset(width: CGFloat, height: CGFloat) {
@@ -2742,8 +1617,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
         if resigned {
-            caretLinkBar.close()
-            if !additionalSelections.isEmpty { needsDisplay = true }
+                if !additionalSelections.isEmpty { needsDisplay = true }
             onLostFocus?()
         }
         return resigned
@@ -2753,7 +1627,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// the caret, and ⌥⌘] unfolds the pane.
     override func keyDown(with event: NSEvent) {
         onExplicitCaretInteraction?()
-        if !hasMarkedText(), onCodeCompletionKey?(event) == true { return }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if !hasMarkedText(), event.keyCode == 53, modifiers.isEmpty, !additionalSelections.isEmpty {
             clearAdditionalSelections()
@@ -2967,7 +1840,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     @objc func addCursorBelow(_ sender: Any?) { addCursor(up: false) }
 
     private func addCursor(up: Bool) {
-        guard isEditable, !rendersMarkdown, !hasMarkedText() else { return }
+        guard isEditable, !hasMarkedText() else { return }
         let selections = editorSelections
         let index = lineIndexProvider?() ?? LineIndex(string)
         let primary = selectedRange().location
@@ -2976,7 +1849,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         guard let outer = up ? offsets.min() : offsets.max() else { return }
         let line = index.line(at: outer) + (up ? -1 : 1)
         guard (1...index.lineCount).contains(line) else { return }
-        let offset = CodeFormatter.offset(forLine: line, column: column, in: index, text: string as NSString)
+        let offset = index.offset(forLine: line, column: column, text: string as NSString)
         let caret = NSRange(location: offset, length: 0)
         revealFolds(covering: [caret])
         setEditorSelections([caret] + selections)
@@ -2985,7 +1858,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     }
 
     @objc func selectNextOccurrence(_ sender: Any?) {
-        guard isEditable, !rendersMarkdown, !hasMarkedText() else { return }
+        guard isEditable, !hasMarkedText() else { return }
         let source = string as NSString
         let primary = selectedRange()
         let separators = CharacterSet.alphanumerics
@@ -3424,390 +2297,32 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
              #selector(moveLinesUp(_:)), #selector(moveLinesDown(_:)), #selector(insertLineAbove(_:)):
             return isEditable && !hasMarkedText()
         case #selector(selectNextOccurrence(_:)), #selector(addCursorAbove(_:)), #selector(addCursorBelow(_:)):
-            return isEditable && !rendersMarkdown && !hasMarkedText()
+            return isEditable && !hasMarkedText()
         case #selector(foldAllCodeBlocks(_:)), #selector(foldCodeBlocksAtLevel(_:)):
-            return !rendersMarkdown && diffLineNumbers.isEmpty && !codeBlocks.isEmpty
+            return diffLineNumbers.isEmpty && !codeBlocks.isEmpty
         case #selector(unfoldAllCodeBlocks(_:)):
             return foldingManager?.foldedBlockIdentities.isEmpty == false
-        case #selector(toggleMarkdownBold(_:)), #selector(toggleMarkdownItalic(_:)),
-             #selector(toggleMarkdownCode(_:)), #selector(insertMarkdownLink(_:)):
-            return isEditable && rendersMarkdown
-        case #selector(toggleMarkdownSource(_:)):
-            return rendersMarkdown
         default:
             return super.validateUserInterfaceItem(item)
         }
     }
 
-    // MARK: - Editing rendered Markdown
-
-    /// Set by the pane for a Markdown document, rendered or shown as source.
-    var rendersMarkdown = false
-    /// Every span of inline formatting in the document, for the commands that
-    /// add and remove it and for the caret that shows it.
-    var markdownSpans: [MarkdownSpanDecoration] = []
-    /// Show `range` as written until the caret leaves it: a link just made,
-    /// whose address goes where nothing is drawn.
-    var onShowMarkdownSource: ((NSRange) -> Void)?
-    /// ⇧⌘M: the whole document as source, or rendered again.
-    var onToggleMarkdownSource: (() -> Void)?
-
-    // AppKit's arrows step over hidden characters, but land on one side of
-    // them only — after a `**` going right, before it going left — so typing
-    // at the end of bold text, or just before it, could not be reached from
-    // the keyboard at all. Each edge of a span is two stops here, outside and
-    // then inside, that look alike: the marks at the edges and the caret
-    // itself say which one it is. A block's lead is one stop, the text's
-    // start: stepping into a `##` would bring it into the line.
-    override func moveRight(_ sender: Any?) {
-        guard let target = markdownStep(forward: true) else {
-            super.moveRight(sender)
-            return
-        }
-        placeCaretByKeyboard(target)
-    }
-
-    override func moveLeft(_ sender: Any?) {
-        guard let target = markdownStep(forward: false) else {
-            super.moveLeft(sender)
-            return
-        }
-        placeCaretByKeyboard(target)
-    }
-
-    override func moveForward(_ sender: Any?) {
-        guard let target = markdownStep(forward: true) else {
-            super.moveForward(sender)
-            return
-        }
-        placeCaretByKeyboard(target)
-    }
-
-    override func moveBackward(_ sender: Any?) {
-        guard let target = markdownStep(forward: false) else {
-            super.moveBackward(sender)
-            return
-        }
-        placeCaretByKeyboard(target)
-    }
-
-    private func placeCaretByKeyboard(_ location: Int) {
-        setSelectedRange(NSRange(location: location, length: 0))
-        scrollRangeToVisible(NSRange(location: location, length: 0))
-    }
-
-    /// Where one press of an arrow takes the caret in rendered Markdown; nil
-    /// where AppKit's own step is the right one — a selection, or no hidden
-    /// syntax next to the caret, where AppKit also knows which way is visually
-    /// right in a right-to-left line. Next to hidden syntax it is not: from
-    /// just before a `**` its left arrow went to another line entirely.
-    private func markdownStep(forward: Bool) -> Int? {
-        guard rendersMarkdown, let folding = foldingManager else { return nil }
-        let selection = selectedRange()
-        let source = string as NSString
-        guard selection.length == 0 else { return nil }
-        var position = min(selection.location, source.length)
-        let besideHidden = (position > 0 && folding.isCharacterHidden(at: position - 1))
-            || (position < source.length && folding.isCharacterHidden(at: position))
-        if forward {
-            guard position < source.length else { return nil }
-            if folding.isMarkdownInlineSyntaxHidden(at: position) {
-                // Outside an edge: in.
-                while position < source.length,
-                      folding.isMarkdownInlineSyntaxHidden(at: position) { position += 1 }
-                return position
-            }
-            let character = visibleCharacter(at: position, in: source)
-            position = NSMaxRange(character)
-            // Onto a line with a lead: at its text.
-            var skippedLead = false
-            while position < source.length, folding.isMarkdownLeadHidden(at: position) {
-                position += 1
-                skippedLead = true
-            }
-            // Up to an edge, where AppKit would carry on past it; or over an
-            // entity, which it would step into.
-            let stopsAtEdge = position < source.length
-                && folding.isMarkdownInlineSyntaxHidden(at: position)
-            let isEntity = character != source.rangeOfComposedCharacterSequence(
-                at: character.location)
-            return skippedLead || stopsAtEdge || isEntity || besideHidden ? position : nil
-        }
-        guard position > 0 else { return nil }
-        if folding.isMarkdownInlineSyntaxHidden(at: position - 1) {
-            // Inside an edge: out.
-            while position > 0, folding.isMarkdownInlineSyntaxHidden(at: position - 1) {
-                position -= 1
-            }
-            return position
-        }
-        if folding.isMarkdownLeadHidden(at: position - 1) {
-            // From a block's text, over its lead, to the end of the line above.
-            while position > 0, folding.isMarkdownLeadHidden(at: position - 1) { position -= 1 }
-            return position > 0 ? position - 1 : selection.location
-        }
-        let character = visibleCharacter(at: position - 1, in: source)
-        let stopsAtEdge = character.location > 0
-            && folding.isMarkdownInlineSyntaxHidden(at: character.location - 1)
-        let isEntity = character != source.rangeOfComposedCharacterSequence(at: position - 1)
-        return stopsAtEdge || isEntity || besideHidden ? character.location : nil
-    }
-
-    /// The drawn character at `location`: a composed sequence, or an entity
-    /// drawn as one character.
-    private func visibleCharacter(at location: Int, in source: NSString) -> NSRange {
-        foldingManager?.markdownDrawnReplacement(containing: location)
-            ?? source.rangeOfComposedCharacterSequence(at: location)
-    }
-
-    /// Delete never takes a character that is not drawn: removing half a `**`
-    /// changed the formatting of a whole span with nothing seen to go. Hidden
-    /// syntax in front of the caret is stepped over, and the character the
-    /// reader sees before it goes instead — with its span, when it was all
-    /// the span held. At the start of a heading or a list item, what goes is
-    /// the `##` or the `-`: the block becomes a paragraph, as the line shows.
     override func deleteBackward(_ sender: Any?) {
-        if !hasMarkedText(), editorSelections.count > 1 {
+        if !additionalSelections.isEmpty, !hasMarkedText() {
             deleteAtEditorSelections(backward: true)
             return
         }
-        let selection = selectedRange()
-        let insertionPoint = selection.location
-        if usesBracketIndent, isEditable, !hasMarkedText(), selection.length == 0,
-           insertionPoint > 0, let closer = automaticCloser(at: insertionPoint),
-           let source = textStorage?.mutableString,
-           let scalar = UnicodeScalar(source.character(at: insertionPoint - 1)),
-           Self.brackets.contains(where: { $0.open == Character(scalar) && $0.close == closer }) {
-            breakUndoCoalescing()
-            super.insertText("", replacementRange: NSRange(location: insertionPoint - 1, length: 2))
-            breakUndoCoalescing()
-            return
-        }
-        guard rendersMarkdown, let folding = foldingManager, isEditable,
-              selectedRange().length == 0 else {
-            super.deleteBackward(sender)
-            return
-        }
-        let source = string as NSString
-        let caret = min(selectedRange().location, source.length)
-        var visible = caret
-        while visible > 0, folding.isMarkdownInlineSyntaxHidden(at: visible - 1) { visible -= 1 }
-        if visible > 0, folding.isMarkdownLeadHidden(at: visible - 1),
-           let lead = folding.markdownLeadRange(endingAt: visible) {
-            let marker = Self.leadMarker(in: source.substring(with: lead))
-            replaceMarkdown(NSRange(location: NSMaxRange(lead) - marker, length: marker),
-                            with: "", caret: NSMaxRange(lead) - marker)
-            return
-        }
-        guard visible > 0 else {
-            if visible < caret { setSelectedRange(NSRange(location: 0, length: 0)) }
-            return
-        }
-        let character = visibleCharacter(at: visible - 1, in: source)
-        // Nothing hidden in the way: AppKit's own Delete, which is what joins
-        // a run of them into one ⌘Z.
-        guard visible < caret
-                || character != source.rangeOfComposedCharacterSequence(at: visible - 1)
-                || markdownSpans.contains(where: { $0.content == character }) else {
-            super.deleteBackward(sender)
-            return
-        }
-        deleteVisibleCharacter(character)
+        super.deleteBackward(sender)
     }
 
     override func deleteForward(_ sender: Any?) {
-        if !hasMarkedText(), editorSelections.count > 1 {
+        if !additionalSelections.isEmpty, !hasMarkedText() {
             deleteAtEditorSelections(backward: false)
             return
         }
-        guard rendersMarkdown, let folding = foldingManager, isEditable,
-              selectedRange().length == 0 else {
-            super.deleteForward(sender)
-            return
-        }
-        let source = string as NSString
-        let caret = min(selectedRange().location, source.length)
-        var visible = caret
-        while visible < source.length, folding.isMarkdownInlineSyntaxHidden(at: visible) {
-            visible += 1
-        }
-        guard visible < source.length else {
-            if visible > caret { setSelectedRange(NSRange(location: source.length, length: 0)) }
-            return
-        }
-        let character = visibleCharacter(at: visible, in: source)
-        guard visible > caret
-                || character != source.rangeOfComposedCharacterSequence(at: visible)
-                || markdownSpans.contains(where: { $0.content == character }) else {
-            super.deleteForward(sender)
-            return
-        }
-        deleteVisibleCharacter(character)
+        super.deleteForward(sender)
     }
 
-    /// Delete one drawn character — or, when it is all a span holds, the span:
-    /// an empty `****` is not formatting any more but four asterisks. The
-    /// caret keeps its side of the hidden syntax it was on: Delete from after
-    /// a `**` leaves it after the `**`, still outside the bold.
-    private func deleteVisibleCharacter(_ character: NSRange) {
-        let deleted = markdownSpans.first(where: { $0.content == character })?.range ?? character
-        let caret = selectedRange().location
-        let after = caret >= NSMaxRange(deleted) ? caret - deleted.length
-            : caret <= deleted.location ? caret : deleted.location
-        replaceMarkdown(deleted, with: "", caret: after)
-    }
-
-    /// How much of a lead's end one Delete takes: its last marker and the
-    /// space after it — a `- [ ] `'s box before its bullet, the innermost of
-    /// `> - `, the whole of an indent.
-    static func leadMarker(in lead: String) -> Int {
-        let characters = Array(lead.utf16)
-        var end = characters.count
-        while end > 0, characters[end - 1] == 0x20 || characters[end - 1] == 0x09 { end -= 1 }
-        guard end > 0 else { return characters.count }
-        // A task's box has a space inside it.
-        if end >= 3, characters[end - 1] == 0x5D, characters[end - 3] == 0x5B {
-            return characters.count - (end - 3)
-        }
-        var start = end
-        while start > 0, characters[start - 1] != 0x20, characters[start - 1] != 0x09 { start -= 1 }
-        return characters.count - start
-    }
-
-    /// One edit, one ⌘Z.
-    private func replaceMarkdown(_ range: NSRange, with replacement: String, caret: Int,
-                                 selecting length: Int = 0) {
-        guard shouldChangeText(in: range, replacementString: replacement) else { return }
-        textStorage?.replaceCharacters(in: range, with: replacement)
-        didChangeText()
-        setSelectedRange(NSRange(location: caret, length: length))
-    }
-
-    /// The formatting typing at the caret would get: the spans whose text the
-    /// caret is in, either end of it included.
-    var caretFormats: Set<MarkdownSpanDecoration.Kind> {
-        guard rendersMarkdown else { return [] }
-        let selection = selectedRange()
-        guard selection.length == 0 else { return [] }
-        return Set(markdownSpans.filter {
-            NSLocationInRange(selection.location, NSRange(location: $0.content.location,
-                                                          length: $0.content.length + 1))
-                && foldingManager?.isCharacterHidden(at: $0.opening.location) == true
-        }.map(\.kind))
-    }
-
-    // MARK: Formatting commands
-
-    @objc func toggleMarkdownBold(_ sender: Any?) { toggleMarkdownSpan(.strong) }
-    @objc func toggleMarkdownItalic(_ sender: Any?) { toggleMarkdownSpan(.emphasis) }
-    @objc func toggleMarkdownCode(_ sender: Any?) { toggleMarkdownSpan(.code) }
-    @objc func toggleMarkdownSource(_ sender: Any?) { onToggleMarkdownSource?() }
-
-    private static func delimiter(for kind: MarkdownSpanDecoration.Kind) -> String {
-        switch kind {
-        case .strong: return "**"
-        case .emphasis: return "*"
-        case .strikethrough: return "~~"
-        case .code: return "`"
-        }
-    }
-
-    /// Bold, italic or code: off where the selection or the caret is already
-    /// in it, on otherwise — around the selection, the word at the caret, or
-    /// an empty pair to type into.
-    func toggleMarkdownSpan(_ kind: MarkdownSpanDecoration.Kind) {
-        guard isEditable, rendersMarkdown else {
-            NSSound.beep()
-            return
-        }
-        let source = string as NSString
-        let selection = selectedRange()
-        // Taking it off: the span the selection is, or the caret is in.
-        if let span = markdownSpans.filter({ span in
-            span.kind == kind && (selection.length > 0
-                ? selection == span.content || selection == span.range
-                : NSLocationInRange(selection.location,
-                                    NSRange(location: span.content.location,
-                                            length: span.content.length + 1)))
-        }).min(by: { $0.range.length < $1.range.length }) {
-            let content = source.substring(with: span.content)
-            let offset = selection.location - span.content.location
-            replaceMarkdown(span.range, with: content,
-                            caret: span.range.location + max(0, min(offset, span.content.length)),
-                            selecting: selection.length > 0 ? span.content.length : 0)
-            return
-        }
-        var target = selection
-        if target.length > 0 {
-            // `**word **` is not bold: the delimiters go against the text.
-            while target.length > 0, Self.isSpace(source.character(at: target.location)) {
-                target.location += 1
-                target.length -= 1
-            }
-            while target.length > 0, Self.isSpace(source.character(at: NSMaxRange(target) - 1)) {
-                target.length -= 1
-            }
-        } else {
-            target = wordRange(at: selection.location, in: source)
-        }
-        var delimiter = Self.delimiter(for: kind)
-        let text = source.substring(with: target)
-        var inner = text
-        if kind == .code, text.contains("`") {
-            delimiter = "``"
-            inner = " " + text + " "
-        }
-        let caret = target.location + delimiter.utf16.count
-            + (selection.length > 0 ? (inner.utf16.count - text.utf16.count) / 2
-                                    : selection.location - target.location)
-        replaceMarkdown(target, with: delimiter + inner + delimiter, caret: caret,
-                        selecting: selection.length > 0 ? text.utf16.count : 0)
-    }
-
-    private static func isSpace(_ character: unichar) -> Bool {
-        character == 0x20 || character == 0x09 || character == 0x0A || character == 0x0D
-    }
-
-    /// The word the caret is in or against; empty where there is none.
-    private func wordRange(at location: Int, in source: NSString) -> NSRange {
-        func isWord(_ index: Int) -> Bool {
-            guard index >= 0, index < source.length else { return false }
-            guard let scalar = UnicodeScalar(source.character(at: index)) else { return false }
-            return CharacterSet.alphanumerics.contains(scalar)
-        }
-        var start = location
-        while isWord(start - 1) { start -= 1 }
-        var end = location
-        while isWord(end) { end += 1 }
-        return NSRange(location: start, length: end - start)
-    }
-
-    /// ⌘K: a link around the selection — or, in a link already, that link's
-    /// source — with what goes nowhere on screen shown until the caret leaves.
-    @objc func insertMarkdownLink(_ sender: Any?) {
-        guard isEditable, rendersMarkdown else {
-            NSSound.beep()
-            return
-        }
-        let selection = selectedRange()
-        if let link = markdownLinks.first(where: {
-            $0.fullRange.location < selection.location
-                && NSMaxRange(selection) < NSMaxRange($0.fullRange)
-        }) {
-            onEditLink?(link)
-            return
-        }
-        let label = (string as NSString).substring(with: selection)
-        let link = "[" + label + "]()"
-        replaceMarkdown(selection, with: link,
-                        caret: selection.length > 0 ? selection.location + link.utf16.count - 1
-                                                    : selection.location + 1)
-        onShowMarkdownSource?(NSRange(location: selection.location, length: link.utf16.count))
-    }
-
-    /// The full leading whitespace of a line, whatever the caret is doing:
-    /// measured from the end of the line's text, so a caret sitting inside the
-    /// indent does not shorten it.
     private func indentOfLine(at location: Int) -> String {
         carriedIndent(at: endOfLineContent(at: location))
     }
@@ -3843,7 +2358,7 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// lines carry bands of their own.
     private func readingAidRows(in rect: NSRect)
         -> (text: NSString, index: LineIndex, rows: [(row: NSRect, line: Int, startsLine: Bool)])? {
-        guard !rendersMarkdown, diffBands.isEmpty,
+        guard diffBands.isEmpty,
               let layoutManager, let container = textContainer else { return nil }
         let text = string as NSString
         guard text.length > 0 else { return nil }
@@ -4392,327 +2907,5 @@ private final class ScopeLineOverlay: NSView {
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
-/// One colour entry in `settings.json` (`theme_overrides`), active or commented.
-struct SettingsColorSwatch: Equatable {
-    let fieldName: String
-    /// Zero-based occurrence of `fieldName` in the file, distinguishing e.g. a
-    /// commented example from an active override of the same key.
-    let occurrence: Int
-    /// UTF-16 index of the first non-whitespace character on the line.
-    let anchorLocation: Int
-    /// UTF-16 range of the `#RRGGBB` (or `RRGGBB`) value inside its quotes.
-    let valueRange: NSRange
-    /// Leading `// ` (or `//`) on commented example lines; `nil` when active.
-    let commentPrefixRange: NSRange?
-    let rgb: UInt32
-
-    var isCommented: Bool { commentPrefixRange != nil }
-
-    var color: NSColor {
-        NSColor(srgbRed: CGFloat((rgb >> 16) & 0xff) / 255.0,
-                green: CGFloat((rgb >> 8) & 0xff) / 255.0,
-                blue: CGFloat(rgb & 0xff) / 255.0,
-                alpha: 1)
-    }
-
-    static let knownFields: Set<String> = Set(
-        ThemePalette.colorGroups.flatMap(\.fields).map(\.name)
-    )
-
-    static func parse(text: String) -> [SettingsColorSwatch] {
-        let ns = text as NSString
-        let total = ns.length
-        guard total > 0 else { return [] }
-
-        var result: [SettingsColorSwatch] = []
-        var seen: [String: Int] = [:]
-        var offset = 0
-        var inBlockComment = false
-        var waitingForOverridesBrace = false
-        var overridesDepth: Int? = nil
-
-        while offset < total {
-            let lineRange = ns.lineRange(for: NSRange(location: offset, length: 0))
-            offset = NSMaxRange(lineRange)
-
-            var lineEnd = NSMaxRange(lineRange)
-            while lineEnd > lineRange.location {
-                let c = ns.character(at: lineEnd - 1)
-                if c == 0x0A || c == 0x0D { lineEnd -= 1 } else { break }
-            }
-
-            let lineStartedInBlockComment = inBlockComment
-            let depthAtLineStart = overridesDepth
-
-            // Advance JSON5 structural state (block comments and "theme_overrides" brace depth).
-            var scan = lineRange.location
-            var quote: unichar? = nil
-            var escaped = false
-            while scan < lineEnd {
-                let c = ns.character(at: scan)
-                if inBlockComment {
-                    if c == 0x2A, scan + 1 < lineEnd, ns.character(at: scan + 1) == 0x2F {
-                        inBlockComment = false
-                        scan += 2
-                        continue
-                    }
-                    scan += 1
-                    continue
-                }
-                if let q = quote {
-                    if escaped {
-                        escaped = false
-                    } else if c == 0x5C {
-                        escaped = true
-                    } else if c == q {
-                        quote = nil
-                    }
-                    scan += 1
-                    continue
-                }
-                if c == 0x2F, scan + 1 < lineEnd {
-                    let next = ns.character(at: scan + 1)
-                    if next == 0x2F { break }
-                    if next == 0x2A {
-                        inBlockComment = true
-                        scan += 2
-                        continue
-                    }
-                }
-                if c == 0x22 || c == 0x27 {
-                    let strStart = scan + 1
-                    var strEnd = strStart
-                    var esc = false
-                    while strEnd < lineEnd {
-                        let sc = ns.character(at: strEnd)
-                        if esc { esc = false }
-                        else if sc == 0x5C { esc = true }
-                        else if sc == c { break }
-                        strEnd += 1
-                    }
-                    if strEnd < lineEnd {
-                        if overridesDepth == nil {
-                            let token = ns.substring(with: NSRange(location: strStart, length: strEnd - strStart))
-                            if token == "theme_overrides" {
-                                waitingForOverridesBrace = true
-                            }
-                        }
-                        scan = strEnd + 1
-                        continue
-                    } else {
-                        quote = c
-                        scan += 1
-                        continue
-                    }
-                }
-                if waitingForOverridesBrace {
-                    if c == 0x7B { // '{'
-                        overridesDepth = 1
-                        waitingForOverridesBrace = false
-                    } else if c != 0x3A && c != 0x20 && c != 0x09 {
-                        waitingForOverridesBrace = false
-                    }
-                } else if let depth = overridesDepth {
-                    if c == 0x7B { overridesDepth = depth + 1 }
-                    else if c == 0x7D { overridesDepth = depth > 1 ? depth - 1 : nil }
-                }
-                scan += 1
-            }
-
-            guard !lineStartedInBlockComment, depthAtLineStart == 1 else { continue }
-
-            var pos = lineRange.location
-            while pos < lineEnd {
-                let c = ns.character(at: pos)
-                if c == 0x20 || c == 0x09 { pos += 1 } else { break }
-            }
-            guard pos < lineEnd else { continue }
-            let firstNonWS = pos
-
-            var commentPrefixRange: NSRange?
-            if pos + 1 < lineEnd, ns.character(at: pos) == 0x2F, ns.character(at: pos + 1) == 0x2F {
-                let commentStart = pos
-                pos += 2
-                let prefixEnd = (pos < lineEnd && ns.character(at: pos) == 0x20) ? pos + 1 : pos
-                commentPrefixRange = NSRange(location: commentStart, length: prefixEnd - commentStart)
-                while pos < lineEnd {
-                    let c = ns.character(at: pos)
-                    if c == 0x20 || c == 0x09 { pos += 1 } else { break }
-                }
-            }
-
-            guard pos < lineEnd else { continue }
-            let keyQuote = ns.character(at: pos)
-            guard keyQuote == 0x22 || keyQuote == 0x27 else { continue }
-            let keyStart = pos + 1
-            pos = keyStart
-            while pos < lineEnd, ns.character(at: pos) != keyQuote { pos += 1 }
-            guard pos < lineEnd else { continue }
-            let fieldName = ns.substring(with: NSRange(location: keyStart, length: pos - keyStart))
-            guard knownFields.contains(fieldName) else { continue }
-            pos += 1
-
-            while pos < lineEnd {
-                let c = ns.character(at: pos)
-                if c == 0x20 || c == 0x09 { pos += 1 } else { break }
-            }
-            guard pos < lineEnd, ns.character(at: pos) == 0x3A else { continue }
-            pos += 1
-            while pos < lineEnd {
-                let c = ns.character(at: pos)
-                if c == 0x20 || c == 0x09 { pos += 1 } else { break }
-            }
-
-            guard pos < lineEnd else { continue }
-            let valQuote = ns.character(at: pos)
-            guard valQuote == 0x22 || valQuote == 0x27 else { continue }
-            let valStart = pos + 1
-            pos = valStart
-            while pos < lineEnd, ns.character(at: pos) != valQuote { pos += 1 }
-            guard pos < lineEnd else { continue }
-            let valRange = NSRange(location: valStart, length: pos - valStart)
-            let rawValue = ns.substring(with: valRange)
-            let digits = rawValue.hasPrefix("#") ? rawValue.dropFirst() : rawValue[...]
-            guard digits.count == 6, digits.allSatisfy(\.isHexDigit),
-                  let rgb = UInt32(digits, radix: 16) else { continue }
-
-            let occurrence = seen[fieldName, default: 0]
-            seen[fieldName] = occurrence + 1
-            result.append(SettingsColorSwatch(
-                fieldName: fieldName,
-                occurrence: occurrence,
-                anchorLocation: firstNonWS,
-                valueRange: valRange,
-                commentPrefixRange: commentPrefixRange,
-                rgb: rgb
-            ))
-        }
-        return result
-    }
-}
-
-extension PuzzleTextView {
-    func refreshSettingsColorSwatches() {
-        let updated = showsSettingsColorSwatches ? SettingsColorSwatch.parse(text: string) : []
-        if updated != settingsColorSwatches {
-            settingsColorSwatches = updated
-            hoveredColorSwatchIndex = nil
-            needsDisplay = true
-        } else if !showsSettingsColorSwatches, hoveredColorSwatchIndex != nil {
-            hoveredColorSwatchIndex = nil
-            needsDisplay = true
-        }
-    }
-
-    func settingsColorSwatchRect(for swatch: SettingsColorSwatch) -> NSRect? {
-        guard let layoutManager else { return nil }
-        let length = (string as NSString).length
-        guard swatch.anchorLocation < length else { return nil }
-        let glyphIndex = layoutManager.glyphIndexForCharacter(at: swatch.anchorLocation)
-        guard glyphIndex < layoutManager.numberOfGlyphs,
-              !layoutManager.propertyForGlyph(at: glyphIndex).contains(.null) else { return nil }
-        let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex,
-                                                      effectiveRange: nil,
-                                                      withoutAdditionalLayout: true)
-        guard !lineRect.isEmpty else { return nil }
-        let glyphLocation = layoutManager.location(forGlyphAt: glyphIndex)
-        let inset = textContainerInset
-        let side = min(12, max(9, floor(lineRect.height * 0.48)))
-        let firstGlyphX = inset.width + lineRect.minX + glyphLocation.x
-        // Require horizontal clearance so zero-indented lines never overlap the opening quote.
-        guard firstGlyphX - side - 4 >= 2 else { return nil }
-        let x = floor(firstGlyphX - side - 6)
-        let y = floor(inset.height + lineRect.minY + (lineRect.height - side) / 2)
-        return NSRect(x: x, y: y, width: side, height: side)
-    }
-
-    private func characterRangeIntersecting(_ viewRect: NSRect) -> NSRange? {
-        guard let layoutManager, let container = textContainer else { return nil }
-        let inset = textContainerInset
-        let containerRect = viewRect.offsetBy(dx: -inset.width, dy: -inset.height)
-        let glyphRange = layoutManager.glyphRange(
-            forBoundingRectWithoutAdditionalLayout: containerRect, in: container)
-        guard glyphRange.length > 0 else { return nil }
-        return layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
-    }
-
-    func settingsColorSwatchIndex(at point: NSPoint) -> Int? {
-        guard showsSettingsColorSwatches, !settingsColorSwatches.isEmpty else { return nil }
-        let query = NSRect(x: 0, y: point.y - 16, width: bounds.width, height: 32)
-        let visibleChars = characterRangeIntersecting(query)
-        for (index, swatch) in settingsColorSwatches.enumerated() {
-            if let visibleChars, !NSLocationInRange(swatch.anchorLocation, visibleChars) {
-                continue
-            }
-            guard let rect = settingsColorSwatchRect(for: swatch) else { continue }
-            if rect.insetBy(dx: -3, dy: -3).contains(point) {
-                return index
-            }
-        }
-        return nil
-    }
-
-    private func drawSettingsColorSwatches(in dirtyRect: NSRect) {
-        guard showsSettingsColorSwatches, !settingsColorSwatches.isEmpty else { return }
-        let query = NSRect(x: 0, y: dirtyRect.minY - 8,
-                           width: bounds.width, height: dirtyRect.height + 16)
-        guard let visibleChars = characterRangeIntersecting(query) else { return }
-        let borderColor = NSColor(white: Theme.palette.isDark ? 1 : 0, alpha: 0.24)
-        for (index, swatch) in settingsColorSwatches.enumerated() {
-            guard NSLocationInRange(swatch.anchorLocation, visibleChars) else { continue }
-            guard let rect = settingsColorSwatchRect(for: swatch),
-                  rect.insetBy(dx: -3, dy: -3).intersects(dirtyRect) else { continue }
-            let path = NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3)
-            swatch.color.setFill()
-            path.fill()
-
-            let borderRect = rect.insetBy(dx: 0.5, dy: 0.5)
-            let borderPath = NSBezierPath(roundedRect: borderRect, xRadius: 2.5, yRadius: 2.5)
-            borderColor.setStroke()
-            borderPath.lineWidth = 1
-            borderPath.stroke()
-
-            if isEditable, index == hoveredColorSwatchIndex {
-                let ring = NSBezierPath(roundedRect: rect.insetBy(dx: -1.5, dy: -1.5),
-                                        xRadius: 4, yRadius: 4)
-                Theme.cursor.setStroke()
-                ring.lineWidth = 1.5
-                ring.stroke()
-            }
-        }
-    }
-
-    private func refreshColorSwatchHoverFromPointer() {
-        guard showsSettingsColorSwatches, isEditable, let window else {
-            updateColorSwatchHover(at: nil)
-            return
-        }
-        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        updateColorSwatchHover(at: visibleRect.contains(point) ? point : nil)
-    }
-
-    private func updateColorSwatchHover(at point: NSPoint?) {
-        let next = (isEditable && showsSettingsColorSwatches)
-            ? point.flatMap { settingsColorSwatchIndex(at: $0) }
-            : nil
-        guard next != hoveredColorSwatchIndex else {
-            if next != nil { NSCursor.pointingHand.set() }
-            return
-        }
-        if let prev = hoveredColorSwatchIndex, settingsColorSwatches.indices.contains(prev),
-           let rect = settingsColorSwatchRect(for: settingsColorSwatches[prev]) {
-            setNeedsDisplay(rect.insetBy(dx: -4, dy: -4))
-        }
-        hoveredColorSwatchIndex = next
-        if let next, settingsColorSwatches.indices.contains(next),
-           let rect = settingsColorSwatchRect(for: settingsColorSwatches[next]) {
-            setNeedsDisplay(rect.insetBy(dx: -4, dy: -4))
-            NSCursor.pointingHand.set()
-        } else if point != nil {
-            NSCursor.iBeam.set()
-        }
-    }
 }
 

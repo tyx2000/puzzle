@@ -3,13 +3,30 @@ import AppKit
 struct EditorCaretPosition: Equatable {
     let line: Int
     let column: Int
+    let selectedChars: Int
+    let selectedLines: Int
+    let currentSymbol: String?
+
+    init(line: Int, column: Int, selectedChars: Int = 0, selectedLines: Int = 0, currentSymbol: String? = nil) {
+        self.line = line
+        self.column = column
+        self.selectedChars = selectedChars
+        self.selectedLines = selectedLines
+        self.currentSymbol = currentSymbol
+    }
 }
 
 /// One editor pane: its own tab strip + text view + gutter. Panes are
 /// independent (own tabs) but share document buffers via DocumentStore.
 final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     var onActiveDocumentChanged: ((URL?) -> Void)?
+    private var lastReportedMetadata: DocumentMetadata?
+    private var cachedSymbolOutline: (url: URL, changeCount: Int, symbols: [SymbolOutline.Symbol])?
+    private var largeFilePageInfo: (page: UInt64, totalPages: UInt64, fileSize: UInt64)?
+    enum UnsavedCloseDecision { case save, discard, cancel }
+    var unsavedCloseDecisionForTesting: ((Document) -> UnsavedCloseDecision)?
     var onCaretPositionChanged: ((EditorCaretPosition?) -> Void)?
+    var onDocumentMetadataChanged: ((DocumentMetadata?) -> Void)?
     private var reportedCaretPosition: EditorCaretPosition?
     /// A step went past the first or last change of the diff at this URL.
     var onStepPastDiff: ((URL, _ forward: Bool) -> Void)?
@@ -38,7 +55,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     }
     private var backLocations: [NavigationLocation] = []
     private var forwardLocations: [NavigationLocation] = []
-    private var formatOnSaveGeneration = 0
     private var definitionHoverGeneration = 0
     private var definitionHoverWork: DispatchWorkItem?
     private var definitionHoverURL: URL?
@@ -53,7 +69,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     private let tabBar = EditorTabBar()
     private var scrollView: NSScrollView!
     private var textView: PuzzleTextView!
-    private var codeCompletion: CodeCompletionController?
     private var layoutManager = FoldingLayoutManager()
     /// Empty storage used when the pane has no open file.
     private let blankStorage = NSTextStorage()
@@ -90,7 +105,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     }
 
     var currentURL: URL? { activeIndex.flatMap { openURLs.indices.contains($0) ? openURLs[$0] : nil } }
-    private var currentDocument: Document? { currentURL.map { DocumentStore.shared.document(for: $0) } }
+    var currentDocument: Document? { currentURL.map { DocumentStore.shared.document(for: $0) } }
 
     /// Highlight the tab strip when this pane has focus.
     /// The strip's height as laid out, which follows the window's traffic-light
@@ -143,13 +158,12 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     private var scrollTopBelowSVGPreview: NSLayoutConstraint?
     /// Shown instead of the text view when the active document is audio/video.
     private var mediaPreview: MediaPreviewView?
-    /// Shown instead of the text view when the active document is an EPUB.
-    private var epubReader: EPUBReaderView?
     /// Shown instead of the text view when the buffer is only an explanation.
     private var placeholder: PlaceholderView?
     private var pdfPreview: PDFPreviewView?
+    private var markdownPreview: MarkdownPreviewView?
+    private var largeFilePreview: LargeFilePreviewView?
     private var pdfThumbnailsVisible = true
-    private var epubContentsVisible = true
     /// Shown instead of the text view for a file-history table tab.
     private var fileHistoryView: FileHistoryView?
     private var fileHistoryScrollPositions: [URL: NSPoint] = [:]
@@ -199,9 +213,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
                                   height: CGFloat.greatestFiniteMagnitude)
         textView.autoresizingMask = [.width]
         textView.delegate = self
-        let completion = CodeCompletionController(textView: textView)
-        codeCompletion = completion
-        textView.onCodeCompletionKey = { [weak completion] in completion?.handleKey($0) ?? false }
         textView.onMarkedTextEnded = { [weak self] in
             guard let self, let doc = self.currentDocument else { return }
             HighlightService.shared.scheduleHighlight(doc)
@@ -215,7 +226,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         // closing a tab may have just asked the user, who answered Don't Save.
         textView.onLostFocus = { [weak self] in
             guard let self, let document = self.currentDocument else { return }
-            self.codeCompletion?.dismiss()
             DispatchQueue.main.async { [weak self, weak document] in
                 guard let self, let document, self.view.window != nil,
                       self.currentDocument === document else { return }
@@ -233,15 +243,8 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             self?.navigateToDefinition(at: location) ?? false
         }
         textView.onFoldingChanged = { [weak self] in self?.updateWrappedCodeWidth() }
-        textView.onOpenLink = { [weak self] link in self?.openMarkdownLink(link) }
-        textView.onEditLink = { [weak self] link in self?.showMarkdownSource(link.fullRange) }
-        textView.onShowMarkdownSource = { [weak self] range in self?.showMarkdownSource(range) }
-        textView.onToggleMarkdownSource = { [weak self] in self?.toggleMarkdownSource() }
         textView.onCommandHover = { [weak self] location in
             self?.updateDefinitionHover(at: location)
-        }
-        textView.onSettingsColorSwatchClick = { [weak self] swatch in
-            self?.openSettingsColorPicker(for: swatch)
         }
         // Custom find bar (the system one can't be restyled and shows a focus ring).
         textView.usesFindBar = false
@@ -584,26 +587,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.setSelectedRange(NSRange(location: target.location, length: 0))
         textView.scrollRangeToVisible(textView.selectedRange())
         return true
-    }
-
-    /// Follow a link from a rendered Markdown document, at the reader's
-    /// request. A Markdown file next to this one opens in a tab — leaving the
-    /// editor to read the notes it links to would be absurd — and everything
-    /// else is handed to whatever the system opens it with.
-    private func openMarkdownLink(_ link: MarkdownLinkDecoration) {
-        guard let url = link.url else { return }
-        if url.isFileURL {
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path,
-                                                 isDirectory: &isDirectory),
-                  !isDirectory.boolValue else {
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-                return
-            }
-            open(url: url)
-            return
-        }
-        NSWorkspace.shared.open(url)
     }
 
     private func showGitChange(_ change: GitLineChanges.Change, from rect: NSRect) {
@@ -1101,22 +1084,73 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         return preview
     }
 
-    private func ensureEPUBReader() -> EPUBReaderView {
-        if let epubReader { return epubReader }
-        let reader = EPUBReaderView()
-        reader.contentsVisible = epubContentsVisible
-        reader.translatesAutoresizingMaskIntoConstraints = false
-        reader.isHidden = true
-        view.addSubview(reader)
+    private func ensureMarkdownPreview() -> MarkdownPreviewView {
+        if let markdownPreview { return markdownPreview }
+        let preview = MarkdownPreviewView()
+        preview.translatesAutoresizingMaskIntoConstraints = false
+        preview.isHidden = true
+        preview.onOpenLink = { [weak self] url in
+            guard let self else { return }
+            if url.isFileURL {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {
+                    self.open(url: url)
+                } else {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
+            } else {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        view.addSubview(preview)
         NSLayoutConstraint.activate([
-            reader.topAnchor.constraint(equalTo: diffHeader.bottomAnchor),
-            reader.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            reader.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            reader.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            preview.topAnchor.constraint(equalTo: diffHeader.bottomAnchor),
+            preview.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            preview.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            preview.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
-        epubReader = reader
-        return reader
+        markdownPreview = preview
+        return preview
     }
+
+    private func releaseMarkdownPreview() {
+        markdownPreview?.clear()
+        markdownPreview?.isHidden = true
+        markdownPreview?.removeFromSuperview()
+        markdownPreview = nil
+    }
+
+    var markdownPreviewForTesting: MarkdownPreviewView? { markdownPreview }
+
+    private func ensureLargeFilePreview() -> LargeFilePreviewView {
+        if let largeFilePreview { return largeFilePreview }
+        let preview = LargeFilePreviewView()
+        preview.translatesAutoresizingMaskIntoConstraints = false
+        preview.isHidden = true
+        preview.onPageChanged = { [weak self] page, totalPages, fileSize in
+            guard let self else { return }
+            self.largeFilePageInfo = (page, totalPages, fileSize)
+            self.notifyDocumentMetadata(for: self.currentDocument)
+        }
+        view.addSubview(preview)
+        NSLayoutConstraint.activate([
+            preview.topAnchor.constraint(equalTo: diffHeader.bottomAnchor),
+            preview.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            preview.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            preview.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+        largeFilePreview = preview
+        return preview
+    }
+
+    private func releaseLargeFilePreview() {
+        largeFilePreview?.clear()
+        largeFilePreview?.isHidden = true
+        largeFilePreview?.removeFromSuperview()
+        largeFilePreview = nil
+    }
+
+    var largeFilePreviewForTesting: LargeFilePreviewView? { largeFilePreview }
 
     private func ensurePDFPreview() -> PDFPreviewView {
         if let pdfPreview { return pdfPreview }
@@ -1283,7 +1317,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         if findBarURL == oldURL { findBarURL = newURL }
         if let value = selections.removeValue(forKey: oldURL) { selections[newURL] = value }
         if lineActivatedURLs.remove(oldURL) != nil { lineActivatedURLs.insert(newURL) }
-        if markdownSourceURLs.remove(oldURL) != nil { markdownSourceURLs.insert(newURL) }
         if let value = foldedBlocks.removeValue(forKey: oldURL) { foldedBlocks[newURL] = value }
     }
 
@@ -1311,7 +1344,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     var canWrapCode: Bool {
         guard let document = currentDocument, !scrollView.isHidden else { return false }
         return !document.isVirtual && !document.isPreviewOnly && !document.isPlaceholder
-            && document.languageSpec?.name != "markdown"
     }
 
     func toggleCodeWrapping() {
@@ -1319,17 +1351,16 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         wrapsCode.toggle()
         configureLineWrapping(for: document)
         textView.scrollRangeToVisible(textView.selectedRange())
+        notifyDocumentMetadata(for: document)
     }
 
     private func configureLineWrapping(for document: Document) {
         guard let container = textView.textContainer else { return }
-        let markdown = document.languageSpec?.name == "markdown"
-        let wraps = markdown || (wrapsCode && canWrapCode)
-        scrollView.rulersVisible = !markdown
+        let wraps = wrapsCode && canWrapCode
+        scrollView.rulersVisible = true
         scrollView.hasHorizontalScroller = !wraps
         textView.isHorizontallyResizable = !wraps
-        container.widthTracksTextView = markdown
-        textView.readingColumn = markdown ? Theme.markdownColumn() : nil
+        container.widthTracksTextView = false
         scrollView.tile()
         let clip = scrollView.contentView
         let width = max(0, clip.bounds.width - clip.contentInsets.left - clip.contentInsets.right)
@@ -1401,11 +1432,8 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         clearDefinitionHover()
         let url = openURLs[index]
         if url != previousURL {
-            formatOnSaveGeneration += 1
             definitionNavigationGeneration += 1
-            markdownLinkSource = nil
             textView.topSlack = 0
-            detachSettingsColorPicker()
         }
         let doc = DocumentStore.shared.document(for: url)
 
@@ -1419,7 +1447,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         // (code-block boxes), and geometry for a range that has not been laid
         // out yet comes back at the origin — measured, a fenced block's box
         // landed at the top of the file.
-        layoutManager.allowsNonContiguousLayout = doc.languageSpec?.name != "markdown"
+        layoutManager.allowsNonContiguousLayout = true
 
         // Move this pane's layout manager onto the document's storage.
         if layoutManager.textStorage !== doc.storage {
@@ -1444,8 +1472,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         suppressSelectionSideEffects = false
         textView.updateJSXTagMatches(doc.jsxTagMatches)
         textView.refreshBracketMatches()
-        textView.showsSettingsColorSwatches = isSettingsFile(url)
-        textView.refreshSettingsColorSwatches()
         // A document whose caret is at its start is shown from its top. The
         // view still holds what the last one was scrolled to; revealing the
         // caret from there scrolled only until its line showed, which left
@@ -1463,16 +1489,13 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.isEditable = !doc.isReadOnly
         let lineIsActive = lineActivatedURLs.contains(url)
         textView.showsCurrentLineBand = lineIsActive
-            && doc.languageSpec?.name != "markdown"
         // The line under the pointer is lit wherever the line being worked on
         // would be: not in a diff or a preview, which are read, nor in
         // rendered Markdown, which is laid out as prose.
-        textView.showsHoverLineBand = !doc.isReadOnly && doc.languageSpec?.name != "markdown"
+        textView.showsHoverLineBand = !doc.isReadOnly
         // Brackets open blocks in code. In prose, and in a file with no
         // language at all, a line ending in "(" is just a line ending in "(".
         textView.usesBracketIndent = doc.languageSpec != nil
-            && doc.languageSpec?.name != "markdown"
-        textView.rendersMarkdown = doc.languageSpec?.name == "markdown"
         textView.commentSyntax = CommentToggle.syntax(forLanguage: doc.languageSpec?.name,
                                                       fileExtension: url.pathExtension)
         if !lineIsActive { clearInlineBlameRequest() }
@@ -1481,7 +1504,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.updateCodeBlocks(doc.codeBlocks, resetFolds: false)
         layoutManager.restoreFoldedBlockIdentities(foldedBlocks[url] ?? [])
         updateWrappedCodeWidth()
-        presentMarkdown(of: doc)
 
         if !doc.isPDF {
             releasePDFPreview()
@@ -1502,7 +1524,11 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             }
         } else if let source = doc.previewImage {
             releaseMediaPreview()
-            releaseEPUBReader()
+            releasePDFPreview()
+            releaseMarkdownPreview()
+            releaseLargeFilePreview()
+            releasePlaceholder()
+            releaseSVGPreview()
             let imagePreview = ensureImagePreview()
             imagePreview.show(source: source, caption: doc.text)
             imagePreview.isHidden = false
@@ -1510,7 +1536,11 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             showDiffHeader(for: nil)
         } else if doc.isMedia {
             releaseImagePreview()
-            releaseEPUBReader()
+            releasePDFPreview()
+            releaseMarkdownPreview()
+            releaseLargeFilePreview()
+            releasePlaceholder()
+            releaseSVGPreview()
             let mediaPreview = ensureMediaPreview()
             mediaPreview.show(url: url, caption: doc.text, isVideo: doc.isVideoMedia)
             mediaPreview.isHidden = false
@@ -1519,26 +1549,45 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         } else if doc.isPDF {
             releaseImagePreview()
             releaseMediaPreview()
-            releaseEPUBReader()
+            releaseMarkdownPreview()
+            releaseLargeFilePreview()
+            releasePlaceholder()
+            releaseSVGPreview()
             let preview = ensurePDFPreview()
             preview.show(url: url, caption: doc.text)
             preview.isHidden = false
             scrollView.isHidden = true
             showDiffHeader(for: nil)
-        } else if doc.isEPUB, ensureEPUBReader().show(url: url) {
-            // A file that claims to be an EPUB but is not a readable archive
-            // falls through to the text path, where it reports itself as an
-            // unsupported binary instead of showing an empty reader.
+        } else if doc.isMarkdownPreview {
             releaseImagePreview()
             releaseMediaPreview()
-            epubReader?.isHidden = false
+            releasePDFPreview()
+            releaseLargeFilePreview()
+            releasePlaceholder()
+            releaseSVGPreview()
+            let preview = ensureMarkdownPreview()
+            preview.show(markdown: doc.text, documentURL: url)
+            preview.isHidden = false
+            scrollView.isHidden = true
+            showDiffHeader(for: nil)
+        } else if doc.isLargeText {
+            releaseImagePreview()
+            releaseMediaPreview()
+            releasePDFPreview()
+            releaseMarkdownPreview()
+            releasePlaceholder()
+            releaseSVGPreview()
+            let preview = ensureLargeFilePreview()
+            preview.show(url: url, fileSize: doc.largeFileByteSize)
+            preview.isHidden = false
             scrollView.isHidden = true
             showDiffHeader(for: nil)
         } else if doc.isPlaceholder {
             releaseImagePreview()
             releaseMediaPreview()
-            releaseEPUBReader()
             releasePDFPreview()
+            releaseMarkdownPreview()
+            releaseLargeFilePreview()
             releaseSVGPreview()
             let placeholder = ensurePlaceholder()
             placeholder.show(message: doc.text)
@@ -1566,7 +1615,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         refreshGitLineChanges()
         scrollView.verticalRulerView?.needsDisplay = true
         textView.needsDisplay = true
-        codeCompletion?.activate(doc, projectRoot: repositoryRoot)
         reportCaretPosition(in: doc)
         onActiveDocumentChanged?(url)
         if lineIsActive { scheduleInlineBlame() }
@@ -1591,16 +1639,11 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         fileHistoryScrollPositions.removeValue(forKey: url)
         findStates.removeValue(forKey: url)
         lineActivatedURLs.remove(url)
-        markdownSourceURLs.remove(url)
         foldedBlocks.removeValue(forKey: url)
         defer { onTabClosed?(url) }
         if openURLs.isEmpty {
-            formatOnSaveGeneration += 1
             activeIndex = nil
-            codeCompletion?.activate(nil, projectRoot: repositoryRoot)
-            detachSettingsColorPicker()
             textView.clearAutomaticClosers()
-            textView.showsSettingsColorSwatches = false
             moveLayoutManager(to: blankStorage)
             restoreFindState(for: nil)
             // No document: don't paint a current-line band in the empty area.
@@ -1608,9 +1651,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             textView.showsHoverLineBand = false
             textView.updateCodeBlocks([], resetFolds: false)
             textView.updateJSXTagMatches([])
-            layoutManager.updateMarkdownSyntaxRanges([], revealing: nil)
-            textView.updateMarkdownDecorations(
-                codeBlocks: [], tables: [], tasks: [], activeSourceRange: nil)
             hidePreviews()
             releaseFileHistoryView()
             releaseSideBySideDiff()
@@ -1746,7 +1786,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             fileHistoryScrollPositions.removeValue(forKey: $0)
             findStates.removeValue(forKey: $0)
             lineActivatedURLs.remove($0)
-            markdownSourceURLs.remove($0)
             foldedBlocks.removeValue(forKey: $0)
         }
         defer { closed.forEach { onTabClosed?($0) } }
@@ -1757,90 +1796,123 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         activate(index: kept)
     }
 
-    func save() { formatCurrentDocument(saving: true) }
-
-    func formatDocument() { formatCurrentDocument(saving: false) }
-
-    private func formatCurrentDocument(saving: Bool) {
+    func save() {
         guard let doc = currentDocument else { return }
-        if !saving && pendingFormatSaveGeneration == formatOnSaveGeneration { return }
-        formatOnSaveGeneration += 1
-        let generation = formatOnSaveGeneration
-        let source = doc.storage.string
-        guard !saving || Settings.shared.formatOnSave,
-              !doc.isVirtual, !doc.isReadOnly, doc.url.isFileURL,
-              !isSettingsFile(doc.url),
-              source.utf8.count <= CodeFormatter.maximumBytes,
-              !textView.hasMarkedText(),
-              let launch = CodeFormatter.resolveLaunch(
-                  for: doc.url, languageName: doc.languageSpec?.name, projectRoot: repositoryRoot) else {
-            if saving { saveCoordinator.save(doc, because: .explicit) }
-            else { NSSound.beep() }
+        if doc.isUntitled {
+            saveAs()
             return
         }
-        pendingFormatSaveGeneration = saving ? generation : nil
-        let startRevision = doc.textRevision
-        CodeFormatter.format(source, using: launch,
-                             workingDirectory: doc.url.deletingLastPathComponent()) { [weak self, weak doc] formatted in
-            guard let self, let doc,
-                  self.formatOnSaveGeneration == generation,
-                  self.currentDocument === doc else { return }
-            self.pendingFormatSaveGeneration = nil
-            if doc.textRevision == startRevision,
-               !self.textView.hasMarkedText(),
-               let formatted, formatted != source {
-                self.applyFormattedText(formatted, to: doc)
+        saveCoordinator.save(doc, because: .explicit)
+    }
+
+    func newUntitledFile() {
+        let doc = DocumentStore.shared.makeUntitledDocument()
+        open(url: doc.url)
+        _ = focusTextArea()
+    }
+
+    func saveAs() {
+        guard let doc = currentDocument, !doc.isPreviewOnly, !doc.isUnsupported, !doc.isVirtual else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = doc.isUntitled ? "Untitled.txt" : doc.url.lastPathComponent
+        if let dir = repositoryRoot ?? (doc.url.isFileURL ? doc.url.deletingLastPathComponent() : nil) {
+            panel.directoryURL = dir
+        }
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self, weak doc] response in
+            guard response == .OK, let destination = panel.url, let self, let doc else { return }
+            self.completeSaveAs(doc: doc, to: destination)
+        }
+        if let window = view.window {
+            panel.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            finish(panel.runModal())
+        }
+    }
+
+    @discardableResult
+    func completeSaveAs(doc: Document, to destination: URL) -> Bool {
+        do {
+            try doc.saveAs(to: destination)
+            let oldURL = doc.url
+            if let existing = DocumentStore.shared.cachedDocument(forFileAt: destination), existing !== doc {
+                DocumentStore.shared.refreshFromDisk(existing)
             }
-            if saving { self.saveCoordinator.save(doc, because: .explicit) }
-            else if formatted == nil { NSSound.beep() }
+            if let oldIndex = openURLs.firstIndex(of: oldURL) {
+                if let dupIndex = openURLs.firstIndex(of: destination), dupIndex != oldIndex {
+                    openURLs.remove(at: oldIndex)
+                    onTabClosed?(oldURL)
+                    let targetIndex = dupIndex > oldIndex ? dupIndex - 1 : dupIndex
+                    activate(index: targetIndex)
+                } else {
+                    openURLs[oldIndex] = destination
+                    if let sel = selections.removeValue(forKey: oldURL) { selections[destination] = sel }
+                    if let find = findStates.removeValue(forKey: oldURL) { findStates[destination] = find }
+                    if let folds = foldedBlocks.removeValue(forKey: oldURL) { foldedBlocks[destination] = folds }
+                    if lineActivatedURLs.remove(oldURL) != nil { lineActivatedURLs.insert(destination) }
+                    onTabOpened?(destination)
+                    onTabClosed?(oldURL)
+                    activate(index: oldIndex)
+                }
+            } else {
+                open(url: destination)
+            }
+            onDocumentSaved?(destination)
+            return true
+        } catch {
+            presentError(error)
+            return false
         }
     }
 
-    private func applyFormattedText(_ formatted: String, to doc: Document) {
-        let oldText = doc.storage.string
-        guard let change = CodeFormatter.minimalReplacement(from: oldText, to: formatted) else { return }
-        func position(at offset: Int) -> (line: Int, column: Int) {
-            let line = doc.lineIndex.line(at: offset)
-            return (line, offset - doc.lineIndex.start(ofLine: line))
+    @discardableResult
+    func revertCurrentDocument() -> Bool {
+        guard let doc = currentDocument, doc.url.isFileURL, !doc.isPreviewOnly, !doc.isVirtual else {
+            return false
         }
-        let positions = textView.editorSelections.map { (position(at: $0.location), position(at: NSMaxRange($0))) }
-        let visibleOrigin = scrollView.documentVisibleRect.origin
-
-        // Keep formatting in its own undo step so ⌘Z reverts only the format,
-        // not the user's preceding typing.
-        textView.breakUndoCoalescing()
-        guard textView.shouldChangeText(in: change.range, replacementString: change.replacement) else { return }
-        doc.storage.replaceCharacters(in: change.range, with: change.replacement)
-        textView.didChangeText()
-
-        let newNS = doc.storage.string as NSString
-        textView.setEditorSelections(positions.map { start, end in
-            let newStart = CodeFormatter.offset(
-                forLine: start.line, column: start.column, in: doc.lineIndex, text: newNS)
-            let newEnd = CodeFormatter.offset(
-                forLine: end.line, column: end.column, in: doc.lineIndex, text: newNS)
-            return NSRange(location: newStart, length: max(0, newEnd - newStart))
-        })
-        let docHeight = scrollView.documentView?.bounds.height ?? 0
-        let clipHeight = scrollView.contentView.bounds.height
-        let maxY = max(0, docHeight - clipHeight)
-        let clampedOrigin = NSPoint(x: visibleOrigin.x, y: min(max(0, visibleOrigin.y), maxY))
-        scrollView.contentView.scroll(to: clampedOrigin)
-        scrollView.reflectScrolledClipView(scrollView.contentView)
+        guard doc.revertToSaved() else { return false }
+        reloadTabs()
+        notifyDocumentMetadata(for: doc)
+        refreshGitLineChanges()
+        return true
     }
 
-    /// Write the buffer the user is leaving, the way Zed's
-    /// `autosave: on_focus_change` does: switching tabs or panes, clicking into
-    /// another part of the window, or leaving the app.
-    ///
-    /// Silent by design. A save that cannot go through — the file changed on
-    /// disk underneath the edit — leaves the document dirty and says nothing,
-    /// rather than throwing a modal at someone who has already looked away.
-    /// Explicit Save writes the current buffer; closing can ask about a conflict.
+    func toggleReadOnly() {
+        guard let doc = currentDocument, !doc.isPreviewOnly, !doc.isUnsupported, !doc.isVirtual else { return }
+        doc.isUserReadOnly.toggle()
+        textView.isEditable = !doc.isReadOnly
+        textView.showsHoverLineBand = !doc.isReadOnly
+        notifyDocumentMetadata(for: doc)
+    }
+
+    @discardableResult
+    func reopenWithEncoding(_ encoding: String.Encoding) -> Bool {
+        guard let doc = currentDocument, doc.reloadWithEncoding(encoding) else { return false }
+        reloadTabs()
+        notifyDocumentMetadata(for: doc)
+        return true
+    }
+
+    func convertLineEnding(to target: Document.LineEnding) {
+        guard let doc = currentDocument, !doc.isReadOnly else { return }
+        doc.convertLineEnding(to: target)
+        reloadTabs()
+        notifyDocumentMetadata(for: doc)
+    }
+
+    func setLanguageSpec(_ spec: SyntaxHighlighter.LanguageSpec?) {
+        guard let doc = currentDocument, !doc.isPreviewOnly, !doc.isUnsupported else { return }
+        doc.languageSpecOverride = spec
+        doc.markUnhighlighted()
+        HighlightService.shared.highlight(doc)
+        textView.commentSyntax = CommentToggle.syntax(forLanguage: doc.languageSpec?.name,
+                                                      fileExtension: doc.url.pathExtension)
+        notifyDocumentMetadata(for: doc)
+    }
+
     func autosaveIfNeeded() {
-        // Virtual buffers are excluded here and only here: leaving a diff tab
-        // is not a reason to replay it into a source file. Closing one is.
-        guard let document = currentDocument, !document.isVirtual else { return }
+        guard Settings.shared.autoSave,
+              let document = currentDocument,
+              !document.isVirtual, !document.isUntitled else { return }
         saveCoordinator.save(document, because: .leaving)
     }
 
@@ -1848,27 +1920,50 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         saveCoordinator.save(document, because: .test)
     }
 
-    /// Write every modified document before mutating tab ownership.
-    ///
-    /// Closing writes the buffer rather than asking about it — the same rule
-    /// leaving it does, and the reason there is no "Save changes?" sheet: a
-    /// question whose answer we already know is not worth asking. Undo, not a
-    /// modal, is how an edit is taken back.
-    ///
-    /// The one case that still asks is a save that cannot go through on its
-    /// own: the file changed on disk under the edit. Choosing between the two
-    /// versions is not ours to make, and closing silently would drop one of
-    /// them. `persist` puts that question up itself.
-    ///
-    /// Returns false only when the user cancelled such a question, which
-    /// leaves the tab (or the window) open.
     func confirmClose(urls: [URL]) -> Bool {
         var seen = Set<URL>()
         for url in urls where seen.insert(url).inserted {
             guard let document = DocumentStore.shared.cachedDocument(for: url) else { continue }
-            guard saveCoordinator.save(document, because: .closing) else { return false }
+            guard document.isModified, !document.isReadOnly else { continue }
+            if document.isUntitled || !Settings.shared.autoSave {
+                switch promptUnsavedClose(for: document) {
+                case .cancel:
+                    return false
+                case .discard:
+                    document.isModified = false
+                    continue
+                case .save:
+                    if document.isUntitled {
+                        let panel = NSSavePanel()
+                        panel.nameFieldStringValue = (document.displayName ?? "Untitled") + ".txt"
+                        guard panel.runModal() == .OK, let dest = panel.url else { return false }
+                        guard completeSaveAs(doc: document, to: dest) else { return false }
+                    } else {
+                        guard saveCoordinator.save(document, because: .closing) else { return false }
+                    }
+                }
+            } else {
+                guard saveCoordinator.save(document, because: .closing) else { return false }
+            }
         }
         return true
+    }
+
+    private func promptUnsavedClose(for document: Document) -> UnsavedCloseDecision {
+        if let override = unsavedCloseDecisionForTesting { return override(document) }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        let name = document.displayName ?? document.url.lastPathComponent
+        alert.messageText = "Save changes to “\(name)”?"
+        alert.informativeText = "Your changes will be lost if you don't save them."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Don't Save")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .save
+        case .alertSecondButtonReturn: return .discard
+        default: return .cancel
+        }
     }
 
     @discardableResult
@@ -1876,17 +1971,104 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
 
     private func reportCaretPosition(in document: Document?) {
         let position: EditorCaretPosition?
-        if let document, !document.isReadOnly, !scrollView.isHidden {
+        if let document, !document.isPreviewOnly, !document.isUnsupported, !scrollView.isHidden {
             let index = document.lineIndex
-            let offset = min(textView.selectedRange().location, index.length)
+            let sel = textView.selectedRange()
+            let offset = min(sel.location, index.length)
             let line = index.line(at: offset)
-            position = EditorCaretPosition(line: line, column: offset - index.start(ofLine: line) + 1)
+            let selectedChars = sel.length
+            let selectedLines: Int
+            if selectedChars > 0 {
+                let endOffset = min(sel.location + sel.length, index.length)
+                let adjustedEnd = endOffset > offset ? endOffset - 1 : endOffset
+                let endLine = index.line(at: adjustedEnd)
+                selectedLines = max(1, endLine - line + 1)
+            } else {
+                selectedLines = 0
+            }
+            let symbolName = currentSymbolName(atLine: line, in: document)
+            position = EditorCaretPosition(
+                line: line,
+                column: offset - index.start(ofLine: line) + 1,
+                selectedChars: selectedChars,
+                selectedLines: selectedLines,
+                currentSymbol: symbolName
+            )
         } else {
             position = nil
         }
-        guard position != reportedCaretPosition else { return }
-        reportedCaretPosition = position
-        onCaretPositionChanged?(position)
+        if position != reportedCaretPosition {
+            reportedCaretPosition = position
+            onCaretPositionChanged?(position)
+        }
+        notifyDocumentMetadata(for: document)
+    }
+
+    private func currentSymbolName(atLine line: Int, in document: Document) -> String? {
+        guard let spec = document.languageSpec,
+              document.storage.length <= SyntaxHighlighter.maximumBytes else { return nil }
+        let changeCount = document.storage.length ^ document.lineIndex.lineCount
+        let symbols: [SymbolOutline.Symbol]
+        if let cached = cachedSymbolOutline,
+           cached.url == document.url,
+           cached.changeCount == changeCount {
+            symbols = cached.symbols
+        } else {
+            let extracted = SymbolOutline.extract(from: document.storage.string, languageSpec: spec)
+            cachedSymbolOutline = (document.url, changeCount, extracted)
+            symbols = extracted
+        }
+        return SymbolOutline.enclosingSymbol(atLine: line, in: symbols)?.name
+    }
+
+    private static let fileSizeFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        f.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
+        return f
+    }()
+
+    private func notifyDocumentMetadata(for document: Document?) {
+        let meta: DocumentMetadata?
+        if let doc = document, doc.isLargeText {
+            let info = largeFilePageInfo
+            let sizeBytes = Int64(info?.fileSize ?? doc.largeFileByteSize)
+            let sizeStr = Self.fileSizeFormatter.string(fromByteCount: sizeBytes)
+            let pageText = info.map { " · Page \($0.page)/\($0.totalPages)" } ?? ""
+            meta = DocumentMetadata(
+                isReadOnly: true,
+                canToggleReadOnly: false,
+                isWordWrap: false,
+                canToggleWordWrap: false,
+                fileStats: "\(sizeStr)\(pageText)",
+                encodingName: nil,
+                lineEnding: nil,
+                indentation: nil,
+                languageName: "Large File"
+            )
+        } else if let doc = document, !doc.isPreviewOnly, !doc.isUnsupported, !scrollView.isHidden {
+            let indent = doc.detectedIndentation()
+            let indentLabel = indent.usesTabs ? "Tabs: \(indent.size)" : "Spaces: \(indent.size)"
+            let byteCount = Int64(doc.storage.string.utf8.count)
+            let sizeStr = Self.fileSizeFormatter.string(fromByteCount: byteCount)
+            let lines = max(1, doc.lineIndex.lineCount)
+            meta = DocumentMetadata(
+                isReadOnly: doc.isReadOnly,
+                canToggleReadOnly: !doc.isUnsupported && !doc.isVirtual && !doc.isPreviewOnly,
+                isWordWrap: wrapsCode && canWrapCode,
+                canToggleWordWrap: canWrapCode,
+                fileStats: "\(sizeStr) · \(lines) 行",
+                encodingName: doc.encodingDisplayName,
+                lineEnding: doc.lineEnding.rawValue,
+                indentation: indentLabel,
+                languageName: doc.languageSpec?.display ?? "Plain Text"
+            )
+        } else {
+            meta = nil
+        }
+        guard meta != lastReportedMetadata else { return }
+        lastReportedMetadata = meta
+        onDocumentMetadataChanged?(meta)
     }
 
     func jumpToLine(_ line: Int, column: Int? = nil, in url: URL? = nil) {
@@ -1936,13 +2118,13 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         }
         guard let document = currentDocument, document.url == location.url,
               !document.isPreviewOnly, !scrollView.isHidden else { return false }
-        let offset = CodeFormatter.offset(forLine: location.line, column: location.column - 1,
-                                         in: document.lineIndex, text: document.storage.mutableString)
+        let offset = document.lineIndex.offset(forLine: location.line, column: location.column - 1,
+                                               text: document.storage.mutableString)
         let target = NSRange(location: offset, length: 0)
         textView.revealFolds(covering: [target])
         textView.searchResultLineLocation = nil
         lineActivatedURLs.insert(document.url)
-        textView.showsCurrentLineBand = document.languageSpec?.name != "markdown"
+        textView.showsCurrentLineBand = true
         textView.setSelectedRange(target)
         textView.scrollRangeToVisible(target)
         view.window?.makeFirstResponder(textView)
@@ -1964,12 +2146,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         let index = doc.lineIndex
         let line = index.line(at: destination)
         jumpToLine(line, column: destination - index.start(ofLine: line) + 1)
-    }
-
-    func triggerCodeCompletion() {
-        guard isEditingTextWithoutIME else { return }
-        _ = view.window?.makeFirstResponder(textView)
-        if codeCompletion?.trigger() != true { NSSound.beep() }
     }
 
     @discardableResult
@@ -2072,46 +2248,23 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// pane leaves its layout manager attached to the document — leaking it,
     /// and pinning that document against eviction forever.
     func detachFromDocument() {
-        formatOnSaveGeneration += 1
-        codeCompletion?.activate(nil, projectRoot: repositoryRoot)
         reportCaretPosition(in: nil)
-        detachSettingsColorPicker()
         textView.clearAutomaticClosers()
-        textView.showsSettingsColorSwatches = false
         moveLayoutManager(to: blankStorage)
-    }
-
-    deinit {
-        if Thread.isMainThread {
-            detachSettingsColorPicker()
-        } else {
-            DispatchQueue.main.async {
-                if Self.colorPanelOwner == nil, NSColorPanel.sharedColorPanelExists {
-                    let panel = NSColorPanel.shared
-                    panel.setTarget(nil)
-                    panel.setAction(nil)
-                }
-            }
-        }
     }
 
     /// Tear down asynchronous/cached state and surrender this pane's tab
     /// ownership. Callers must run confirmClose(urls:) first.
     func prepareForClose() {
-        detachSettingsColorPicker()
         gitChangePopover?.close()
         clearDefinitionHover()
-        formatOnSaveGeneration += 1
         blameGeneration += 1
         blameWork?.cancel()
         blameWork = nil
         blameCache.removeAll()
         blameOrder.removeAll()
-        releaseImagePreview()
-        releaseMediaPreview()
-        releaseEPUBReader()
+        hidePreviews()
         textView.updateCodeBlocks([], resetFolds: false)
-        releasePDFPreview()
         textView.updateJSXTagMatches([])
         detachFromDocument()
         let urls = openURLs
@@ -2125,7 +2278,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         findStates.removeAll()
         restoreFindState(for: nil)
         lineActivatedURLs.removeAll()
-        markdownSourceURLs.removeAll()
         foldedBlocks.removeAll()
         urls.forEach { onTabClosed?($0) }
     }
@@ -2150,14 +2302,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         mediaPreview?.isHidden = true
         mediaPreview?.removeFromSuperview()
         mediaPreview = nil
-    }
-
-    private func releaseEPUBReader() {
-        if let epubReader { epubContentsVisible = epubReader.contentsVisible }
-        epubReader?.clear()
-        epubReader?.isHidden = true
-        epubReader?.removeFromSuperview()
-        epubReader = nil
     }
 
     private func releasePDFPreview() {
@@ -2189,21 +2333,22 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     private func hidePreviews() {
         releasePlaceholder()
         releasePDFPreview()
+        releaseMarkdownPreview()
+        releaseLargeFilePreview()
         releaseImagePreview()
         releaseMediaPreview()
-        releaseEPUBReader()
         releaseSVGPreview()
     }
 
     /// Release view-owned payloads that are not currently visible. Documents
     /// themselves are handled separately by `DocumentStore`.
     func releaseTransientMemory() {
-        codeCompletion?.releaseServer()
         if placeholder?.isHidden != false { releasePlaceholder() }
         if svgPreview?.isHidden != false { releaseSVGPreview() }
         if imagePreview?.isHidden != false { releaseImagePreview() }
         if mediaPreview?.isHidden != false { releaseMediaPreview() }
-        if epubReader?.isHidden != false { releaseEPUBReader() }
+        if markdownPreview?.isHidden != false { releaseMarkdownPreview() }
+        if largeFilePreview?.isHidden != false { releaseLargeFilePreview() }
         if pdfPreview?.isHidden != false { releasePDFPreview() }
         if sideBySideDiff?.isHidden != false { releaseSideBySideDiff() }
         if fileHistoryView?.isHidden != false { releaseFileHistoryView() }
@@ -2222,7 +2367,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
 
     /// Re-apply font / line metrics after settings change.
     func refreshDisplay() {
-        codeCompletion?.activate(currentDocument, projectRoot: repositoryRoot)
         for url in openURLs {
             HighlightService.shared.highlight(DocumentStore.shared.document(for: url))
         }
@@ -2242,7 +2386,8 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         svgPreview?.refreshFonts()
         mediaPreview?.refreshFonts()
         pdfPreview?.refreshFonts()
-        epubReader?.refreshFonts()
+        markdownPreview?.refreshFonts()
+        largeFilePreview?.refreshFonts()
         placeholder?.refreshFonts()
         textView.needsDisplay = true
         scrollView.verticalRulerView?.needsDisplay = true
@@ -2296,11 +2441,10 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     func textDidChange(_ notification: Notification) {
         guard let doc = currentDocument else { return }
         guard !doc.isApplyingExternalChange else { return }
-        if !applyingColorPickerEdit { colorPickerUndoActive = false }
         gitChangePopover?.close()
         clearDefinitionHover()
         if let url = currentURL { lineActivatedURLs.insert(url) }
-        textView.showsCurrentLineBand = doc.languageSpec?.name != "markdown"
+        textView.showsCurrentLineBand = true
         let wasModified = doc.isModified
         doc.markLocalEdit()
         if !wasModified { onDocumentEdited?() }
@@ -2317,54 +2461,24 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         } else {
             HighlightService.shared.scheduleHighlight(doc)
         }
-        // An edit is what shows a line's source: the line the caret is on now.
-        if doc.languageSpec?.name == "markdown", let url = currentURL {
-            let caret = min(textView.selectedRange().location, doc.storage.length)
-            markdownEditLine = (url, (doc.storage.string as NSString)
-                .lineRange(for: NSRange(location: caret, length: 0)).location)
-        }
-        applyMarkdownReveal(for: doc)
         textView.refreshBracketMatches()
-        textView.refreshSettingsColorSwatches()
         scheduleGitLineChanges()
         if doc.isSVG { scheduleSVGRender(for: doc) }
-        codeCompletion?.textDidChange(doc)
         reportCaretPosition(in: doc)
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
         guard !suppressSelectionSideEffects else { return }
-        codeCompletion?.selectionDidChange()
         textView.refreshBracketMatches()
         if let url = currentURL { selections[url] = textView.selectedRange() }
         let document = currentDocument
         reportCaretPosition(in: document)
-        if let document {
-            // Leaving the line being edited ends its editing: it goes back to
-            // being read.
-            let selection = textView.selectedRange()
-            if let editing = markdownEditLine {
-                let caret = min(selection.location, document.storage.length)
-                let line = (document.storage.string as NSString)
-                    .lineRange(for: NSRange(location: caret, length: 0))
-                if editing.url != currentURL || editing.start != line.location {
-                    markdownEditLine = nil
-                }
-            }
-            // And a link shown as written goes back to being a link.
-            if let link = markdownLinkSource,
-               link.url != currentURL || selection.location < link.range.location
-                || NSMaxRange(selection) > NSMaxRange(link.range) {
-                markdownLinkSource = nil
-            }
-            applyMarkdownReveal(for: document)
-        }
         guard let url = currentURL, lineActivatedURLs.contains(url) else {
             textView.showsCurrentLineBand = false
             textView.inlineBlame = nil
             return
         }
-        textView.showsCurrentLineBand = currentDocument?.languageSpec?.name != "markdown"
+        textView.showsCurrentLineBand = true
         textView.needsDisplay = true
         scrollView.verticalRulerView?.needsDisplay = true
         scheduleInlineBlame()
@@ -2379,10 +2493,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     }
     var hasActiveLineForTesting: Bool { textView.showsCurrentLineBand }
     var inlineBlameForTesting: String? { textView.inlineBlame?.text }
-    var markdownDecorationCountsForTesting: (codeBlocks: Int, tables: Int) {
-        textView.markdownDecorationCountsForTesting
-    }
-    var markdownTaskCountForTesting: Int { textView.markdownTaskCountForTesting }
     var tabTitlesForTesting: [String] { tabBar.titlesForTesting }
     var showsLineNumbersForTesting: Bool { scrollView.rulersVisible }
     var currentLineHeightForTesting: CGFloat? {
@@ -2395,8 +2505,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
               document.url == currentURL else { return }
         textView.updateCodeBlocks(document.codeBlocks, resetFolds: false)
         textView.updateJSXTagMatches(document.jsxTagMatches)
-        textView.refreshSettingsColorSwatches()
-        keepingCaretInPlace { presentMarkdown(of: document) }
     }
 
     @objc private func documentSyntaxTreeChanged(_ notification: Notification) {
@@ -2421,6 +2529,10 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         reloadTabs()
         guard document.url == currentURL else { return }
         gitChangePopover?.close()
+        if document.isMarkdownPreview {
+            markdownPreview?.show(markdown: document.text, documentURL: document.url)
+            return
+        }
         textView.clearAdditionalSelections()
 
         let location = min(textView.selectedRange().location, document.storage.length)
@@ -2431,7 +2543,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         // The reload re-decides whether this file can be shown in full, so the
         // buffer may have just become a read-only preview — or stopped being one.
         textView.isEditable = !document.isReadOnly
-        codeCompletion?.activate(document, projectRoot: repositoryRoot)
         reportCaretPosition(in: document)
         // The whole buffer was replaced, so every range the find bar is holding
         // belongs to text that is gone.
@@ -2439,8 +2550,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         clearInlineBlameRequest()
         textView.updateCodeBlocks(document.codeBlocks, resetFolds: false)
         textView.updateJSXTagMatches(document.jsxTagMatches)
-        textView.refreshSettingsColorSwatches()
-        keepingCaretInPlace { presentMarkdown(of: document) }
         textView.refreshBracketMatches()
         textView.needsDisplay = true
         scrollView.verticalRulerView?.needsDisplay = true
@@ -2464,13 +2573,16 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         reloadTabs()
         guard document.url == currentURL else { return }
         gitChangePopover?.close()
+        if document.isMarkdownPreview {
+            markdownPreview?.show(markdown: document.text, documentURL: document.url)
+            return
+        }
         // Every range the find bar holds was measured in the old text.
         textView.clearAdditionalSelections()
         findBar.invalidateMatches()
         clearInlineBlameRequest()
         document.updateJSXTagMatches([])
         textView.refreshBracketMatches()
-        textView.refreshSettingsColorSwatches()
         scheduleGitLineChanges()
         if document.isSVG { scheduleSVGRender(for: document) }
         textView.needsDisplay = true
@@ -2479,277 +2591,11 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
 
     /// The line of a rendered Markdown document being edited, by where it
     /// starts — until the caret leaves the line.
-    private var markdownEditLine: (url: URL, start: Int)?
 
     /// A link whose source the reader asked to edit, from the bar under it:
     /// shown as written until the caret leaves it. Kept in step with every
     /// edit to the buffer, which is what moves its end as the address is
     /// typed into.
-    private var markdownLinkSource: (url: URL, range: NSRange)? {
-        didSet {
-            // Moving the range is done from inside the observer itself; only
-            // a different link — or none — changes what is observed.
-            guard markdownLinkSource?.url != oldValue?.url
-                    || (markdownLinkSource == nil) != (oldValue == nil) else { return }
-            if let observer = linkSourceObserver {
-                NotificationCenter.default.removeObserver(observer)
-                linkSourceObserver = nil
-            }
-            guard markdownLinkSource != nil, let storage = currentDocument?.storage else { return }
-            linkSourceObserver = NotificationCenter.default.addObserver(
-                forName: NSTextStorage.didProcessEditingNotification,
-                object: storage, queue: nil) { [weak self] notification in
-                guard let storage = notification.object as? NSTextStorage,
-                      storage.editedMask.contains(.editedCharacters) else { return }
-                self?.shiftMarkdownLinkSource(edited: storage.editedRange,
-                                              delta: storage.changeInLength)
-            }
-        }
-    }
-    private var linkSourceObserver: NSObjectProtocol?
-
-    private func shiftMarkdownLinkSource(edited: NSRange, delta: Int) {
-        guard var source = markdownLinkSource else { return }
-        let removedEnd = edited.location + edited.length - delta
-        if removedEnd <= source.range.location {
-            source.range.location += delta
-        } else if edited.location < NSMaxRange(source.range) {
-            // An edit that reaches back before the link has taken its start
-            // with it: there is no link left to show.
-            guard edited.location >= source.range.location else {
-                markdownLinkSource = nil
-                return
-            }
-            source.range.length = max(0, source.range.length + delta)
-        }
-        markdownLinkSource = source
-    }
-
-    /// What of a rendered Markdown document shows its source.
-    private struct MarkdownReveal {
-        /// Shown in the text as written — laid out again, so only ever what
-        /// cannot be edited any other way: a line that draws nothing (a code
-        /// fence, a table's divider, a link definition), a table row or a
-        /// picture being edited — both are drawn over their source — a link
-        /// the reader asked to edit, an entity the caret is inside.
-        var text: NSRange?
-        /// The line being edited: its lead is shown in the margin as written.
-        var editLine: NSRange?
-        /// A block's lead — a heading's `#`, a list's marker — while the caret
-        /// is inside it.
-        var lead: NSRange?
-        /// What the decorations treat as source: the line being edited, or
-        /// whatever line-sized thing the text shows.
-        var source: NSRange? { editLine ?? text }
-    }
-
-    /// Editing a line leaves its inline syntax hidden: showing it moved the
-    /// text being edited sideways and, for a long link, pushed every line
-    /// under it down. The caret's place among hidden syntax is shown instead
-    /// by marks that take no room, and a link's address by the bar under it.
-    private func markdownReveal(for document: Document) -> MarkdownReveal {
-        guard document.languageSpec?.name == "markdown", let url = currentURL else {
-            return MarkdownReveal()
-        }
-        let source = document.storage.string as NSString
-        // The whole document as written, when the reader asked for it.
-        if markdownSourceURLs.contains(url) {
-            let all = NSRange(location: 0, length: source.length)
-            return MarkdownReveal(text: all, editLine: nil, lead: all)
-        }
-        let selection = textView.selectedRange()
-        let location = min(selection.location, source.length)
-        let line = source.lineRange(for: NSRange(location: location, length: 0))
-        var reveal = MarkdownReveal()
-        if let editing = markdownEditLine, editing.url == url, editing.start == line.location {
-            reveal.editLine = line
-            if isMarkdownDrawnLine(line, in: document) { reveal.text = line }
-        }
-        // Merely opening a file leaves it rendered: the caret starts at the
-        // top, which may well be inside a heading's `#`.
-        guard lineActivatedURLs.contains(url) else { return reveal }
-        if reveal.text == nil, isMarkdownControlLine(line, in: document) {
-            reveal.text = line
-        }
-        if reveal.text == nil, let link = markdownLinkSource, link.url == url,
-           link.range.location <= location, location <= NSMaxRange(link.range) {
-            reveal.text = link.range
-        }
-        if reveal.text == nil, selection.length == 0,
-           let entity = document.markdownGlyphReplacements.first(where: {
-               $0.sourceRange.location < location && location < NSMaxRange($0.sourceRange)
-           }) {
-            reveal.text = entity.sourceRange
-        }
-        reveal.lead = document.markdownLeadRanges.first {
-            NSLocationInRange(location, $0) && selection.length == 0
-        }
-        return reveal
-    }
-
-    /// A table row or a picture: drawn over its source, so editing one shows
-    /// the source instead.
-    private func isMarkdownDrawnLine(_ line: NSRange, in document: Document) -> Bool {
-        let content = MarkdownLiveStyler.lineContentRange(
-            line, in: document.storage.string as NSString)
-        guard content.length > 0 else { return false }
-        return document.markdownTables.contains(where: { table in
-            table.rows.contains { NSLocationInRange(content.location, $0.lineRange) }
-        }) || document.markdownImages.contains(where: {
-            NSLocationInRange(content.location, $0.lineRange)
-        })
-    }
-
-    /// A line whose every character is hidden — and which is not a table row
-    /// or a picture, which draw themselves.
-    private func isMarkdownControlLine(_ line: NSRange, in document: Document) -> Bool {
-        let source = document.storage.string as NSString
-        let content = MarkdownLiveStyler.lineContentRange(line, in: source)
-        guard content.length > 0, !isMarkdownDrawnLine(line, in: document) else { return false }
-        let hidden = document.markdownSyntaxRanges + document.markdownLeadRanges
-        var covered = content.location
-        for range in hidden.sorted(by: { $0.location < $1.location })
-        where range.location <= covered && NSMaxRange(range) > covered {
-            covered = NSMaxRange(range)
-            if covered >= NSMaxRange(content) { return true }
-        }
-        return false
-    }
-
-    /// Hand the layout and the text view the document's Markdown, and what
-    /// of it the caret shows.
-    private func presentMarkdown(of document: Document) {
-        let reveal = markdownReveal(for: document)
-        layoutManager.updateMarkdownSyntaxRanges(
-            document.markdownSyntaxRanges,
-            leads: document.markdownLeadRanges,
-            collapsedLines: document.markdownCollapsedLineRanges,
-            replacements: document.markdownGlyphReplacements,
-            revealing: reveal.text,
-            revealingLead: reveal.lead)
-        updateMarkdownDecorations(of: document, reveal: reveal)
-    }
-
-    /// Apply what `markdownReveal` says, holding the caret's line in place.
-    private func applyMarkdownReveal(for document: Document) {
-        keepingCaretInPlace {
-            let reveal = markdownReveal(for: document)
-            layoutManager.revealMarkdownSyntax(in: reveal.text, lead: reveal.lead)
-            updateMarkdownDecorations(of: document, reveal: reveal)
-        }
-    }
-
-    private func updateMarkdownDecorations(of document: Document, reveal: MarkdownReveal) {
-        textView.updateMarkdownDecorations(
-            codeBlocks: document.markdownCodeBlocks,
-            tables: document.markdownTables,
-            tasks: document.markdownTasks,
-            lineMarkers: document.markdownLineMarkers,
-            rules: document.markdownRules,
-            images: document.markdownImages,
-            links: document.markdownLinks,
-            activeSourceRange: reveal.source,
-            revealedLead: reveal.lead)
-        textView.markdownSpans = document.markdownSpans
-        updateMarkdownCaretCues(for: document, reveal: reveal)
-    }
-
-    /// The marks at the edges of the formatting the caret is in, and the bar
-    /// under the link it is in.
-    private func updateMarkdownCaretCues(for document: Document, reveal: MarkdownReveal) {
-        guard document.languageSpec?.name == "markdown", let url = currentURL,
-              lineActivatedURLs.contains(url) else {
-            textView.setMarkdownSpanMarks([])
-            textView.setCaretLink(nil, editable: false)
-            return
-        }
-        let selection = textView.selectedRange()
-        let location = selection.location
-        // At either edge as well as inside: that is where a `**` is on one
-        // side of the caret or the other, and where the marks are wanted.
-        let spans = selection.length > 0 ? [] : document.markdownSpans.filter { span in
-            span.range.location <= location && location <= NSMaxRange(span.range)
-                && reveal.text.map { NSIntersectionRange($0, span.range).length > 0 } != true
-        }
-        textView.setMarkdownSpanMarks(spans)
-        let link = selection.length > 0 ? nil : document.markdownLinks.first {
-            $0.fullRange.location < location && location < NSMaxRange($0.fullRange)
-        }
-        guard let link, Self.hidesDestination(link, in: document),
-              reveal.text.map({ NSIntersectionRange($0, link.fullRange).length > 0 }) != true
-        else {
-            textView.setCaretLink(nil, editable: false)
-            return
-        }
-        // Brackets alone are not worth showing: a `[label]` defined elsewhere
-        // has nothing here to edit.
-        textView.setCaretLink(link, editable: link.fullRange.length - link.sourceRange.length > 2)
-    }
-
-    /// Whether the reader cannot see where a link goes — its text is a label,
-    /// not the address. An autolink or a bare URL shows its own.
-    private static func hidesDestination(_ link: MarkdownLinkDecoration,
-                                         in document: Document) -> Bool {
-        let source = document.storage.string as NSString
-        guard NSMaxRange(link.sourceRange) <= source.length else { return false }
-        let label = source.substring(with: link.sourceRange)
-        return label != link.destination && "mailto:" + label != link.destination
-    }
-
-    /// Show `range` — a link, from the bar's Edit or ⌘K — as written, caret
-    /// where it was.
-    private func showMarkdownSource(_ range: NSRange) {
-        guard let url = currentURL, let document = currentDocument else { return }
-        markdownLinkSource = (url, range)
-        applyMarkdownReveal(for: document)
-    }
-
-    /// Documents shown as source rather than rendered, at the reader's asking.
-    private var markdownSourceURLs: Set<URL> = []
-    var showsMarkdownSourceForTesting: Bool {
-        currentURL.map { markdownSourceURLs.contains($0) } ?? false
-    }
-
-    /// ⇧⌘M. The line being read stays where it is: the caret's, when it is on
-    /// screen, or the one at the top of the view.
-    private func toggleMarkdownSource() {
-        guard let url = currentURL, let document = currentDocument,
-              document.languageSpec?.name == "markdown" else { return }
-        let caret = min(textView.selectedRange().location, max(0, document.storage.length - 1))
-        var anchor = caret
-        if let container = textView.textContainer, document.storage.length > 0 {
-            let caretLine = layoutManager.lineFragmentRect(
-                forGlyphAt: layoutManager.glyphIndexForCharacter(at: caret), effectiveRange: nil)
-                .offsetBy(dx: 0, dy: textView.textContainerOrigin.y)
-            if !textView.visibleRect.intersects(caretLine) {
-                let top = NSPoint(x: 0, y: max(0, textView.visibleRect.minY
-                                                - textView.textContainerOrigin.y))
-                anchor = layoutManager.characterIndexForGlyph(
-                    at: layoutManager.glyphIndex(for: top, in: container))
-            }
-        }
-        keepingCaretInPlace(anchor: anchor) {
-            if markdownSourceURLs.remove(url) == nil { markdownSourceURLs.insert(url) }
-            let reveal = markdownReveal(for: document)
-            layoutManager.revealMarkdownSyntax(in: reveal.text, lead: reveal.lead)
-            updateMarkdownDecorations(of: document, reveal: reveal)
-        }
-    }
-
-    /// Keep the caret's line where it is on screen while `change` lays the
-    /// text out again. Showing a line's source, or hiding it again once the
-    /// caret has left it, changes heights — and a line above the one just
-    /// clicked growing or shrinking moved the clicked line from under the
-    /// pointer. The view scrolls by whatever the change moved the caret's line.
-    ///
-    /// `anchor` holds another line instead — the one being read, when the
-    /// whole document changes at once.
-    ///
-    /// Near the top of the document there may be nothing left to scroll: the
-    /// text above shrank by more than the view is scrolled down. The page
-    /// takes the shortfall as room above the text instead, which it gives up
-    /// again once it is scrolled out of sight — or as soon as anything above
-    /// the caret, or the caret's own line, grows back into it.
     private func keepingCaretInPlace(anchor: Int? = nil, _ change: () -> Void) {
         guard currentDocument?.languageSpec?.name == "markdown",
               let storage = textView.textStorage, storage.length > 0 else {
@@ -2801,7 +2647,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// is out of sight, with the view moved by as much, so nothing on screen
     /// moves.
     @objc private func clipViewScrolled(_ notification: Notification) {
-        codeCompletion?.viewDidScroll()
+        if let doc = currentDocument { HighlightService.shared.highlightVisible(doc) }
         gitChangePopover?.close()
         let slack = textView.topSlack
         let clip = scrollView.contentView
@@ -2814,7 +2660,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
 
     @objc private func editorWindowResignedKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === textView.window else { return }
-        codeCompletion?.dismiss()
         autosaveIfNeeded()
     }
 
@@ -2827,18 +2672,11 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             if repositoryRoot != oldValue {
                 backLocations.removeAll()
                 forwardLocations.removeAll()
-                codeCompletion?.activate(currentDocument, projectRoot: repositoryRoot)
-            }
+                    }
         }
     }
     /// Uncommitted changes for the file on screen, per line.
     private var gitLineChanges: [GitLineChanges.Change] = []
-    private static weak var colorPanelOwner: EditorPaneViewController?
-    private var activeColorPickerTarget: (url: URL, fieldName: String, occurrence: Int)?
-    private var suppressColorPanelAction = false
-    private var applyingColorPickerEdit = false
-    private var colorPickerUndoActive = false
-    var settingsFileURLOverrideForTesting: URL?
     private var gitLineChangesURL: URL?
     private var gitChangePopover: GitChangePanel?
     private var gitLineChangeGeneration = 0
@@ -2855,7 +2693,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     private var gitBaseline: [String]?
     private var gitBaselineURL: URL?
     private var liveMarkWork: DispatchWorkItem?
-    private var pendingFormatSaveGeneration: Int?
     /// The one place that decides when a buffer is written and what it asks.
     private lazy var saveCoordinator: DocumentSaveCoordinator = {
         let coordinator = DocumentSaveCoordinator()
@@ -3016,117 +2853,3 @@ extension EditorPaneViewController: DocumentSaveHost {
     func documentDidReloadFromDisk(_ document: Document) { reloadTabs() }
 }
 
-// MARK: - Settings colour swatches & picker
-
-extension EditorPaneViewController {
-    private func isSettingsFile(_ url: URL) -> Bool {
-        let target = settingsFileURLOverrideForTesting ?? Settings.fileURL
-        let lhs = url.standardizedFileURL.resolvingSymlinksInPath()
-        let rhs = target.standardizedFileURL.resolvingSymlinksInPath()
-        if let lhsId = try? lhs.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject,
-           let rhsId = try? rhs.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject {
-            return lhsId.isEqual(rhsId)
-        }
-        return lhs == rhs
-    }
-
-    func openSettingsColorPicker(for swatch: SettingsColorSwatch) {
-        guard let url = currentURL, isSettingsFile(url), textView.isEditable else { return }
-        if let previousOwner = Self.colorPanelOwner, previousOwner !== self {
-            previousOwner.activeColorPickerTarget = nil
-            previousOwner.colorPickerUndoActive = false
-        }
-        Self.colorPanelOwner = self
-        activeColorPickerTarget = (url: url, fieldName: swatch.fieldName, occurrence: swatch.occurrence)
-        colorPickerUndoActive = false
-        let panel = NSColorPanel.shared
-        suppressColorPanelAction = true
-        panel.showsAlpha = false
-        panel.isContinuous = true
-        // Bind target/action before setting `panel.color` so AppKit never fires
-        // the colour change back to a previous pane's target.
-        panel.setTarget(self)
-        panel.setAction(#selector(settingsColorPanelChanged(_:)))
-        panel.color = swatch.color
-        suppressColorPanelAction = false
-        panel.orderFront(nil)
-    }
-
-    func detachSettingsColorPicker() {
-        activeColorPickerTarget = nil
-        colorPickerUndoActive = false
-        guard Self.colorPanelOwner === self else { return }
-        Self.colorPanelOwner = nil
-        if NSColorPanel.sharedColorPanelExists {
-            let panel = NSColorPanel.shared
-            panel.setTarget(nil)
-            panel.setAction(nil)
-        }
-    }
-
-    @objc func settingsColorPanelChanged(_ sender: NSColorPanel) {
-        guard !suppressColorPanelAction,
-              Self.colorPanelOwner === self,
-              let target = activeColorPickerTarget,
-              currentURL == target.url,
-              textView.isEditable,
-              let rgb = sender.color.usingColorSpace(.sRGB) else { return }
-        func byte(_ v: CGFloat) -> Int { max(0, min(255, Int((v * 255).rounded()))) }
-        let hex = String(format: "#%02X%02X%02X",
-                         byte(rgb.redComponent),
-                         byte(rgb.greenComponent),
-                         byte(rgb.blueComponent))
-        _ = applySettingsColorHex(hex, fieldName: target.fieldName, occurrence: target.occurrence)
-    }
-
-    @discardableResult
-    func applySettingsColorHex(_ hex: String, fieldName: String, occurrence: Int) -> Bool {
-        guard textView.isEditable, let storage = textView.textStorage else { return false }
-        if textView.hasMarkedText() {
-            textView.unmarkText()
-        }
-        let text = textView.string
-        let swatches = SettingsColorSwatch.parse(text: text)
-        guard let match = swatches.first(where: { $0.fieldName == fieldName && $0.occurrence == occurrence }) else {
-            return false
-        }
-        let ns = text as NSString
-        let replaceRange: NSRange
-        let replacement: String
-        if let commentRange = match.commentPrefixRange {
-            let betweenStart = NSMaxRange(commentRange)
-            guard betweenStart <= match.valueRange.location,
-                  NSMaxRange(match.valueRange) <= ns.length else { return false }
-            replaceRange = NSRange(location: commentRange.location,
-                                   length: NSMaxRange(match.valueRange) - commentRange.location)
-            let between = ns.substring(with: NSRange(location: betweenStart,
-                                                     length: match.valueRange.location - betweenStart))
-            replacement = between + hex
-        } else {
-            guard NSMaxRange(match.valueRange) <= ns.length else { return false }
-            if ns.substring(with: match.valueRange) == hex { return false }
-            replaceRange = match.valueRange
-            replacement = hex
-        }
-
-        // Coalesce continuous NSColorPanel drags into a single undo step while
-        // keeping the first edit's pre-drag value on the undo stack.
-        let suppressUndo = colorPickerUndoActive
-            && match.commentPrefixRange == nil
-            && replaceRange.length == (replacement as NSString).length
-        let undo = textView.undoManager
-        if suppressUndo { undo?.disableUndoRegistration() }
-        let allowed = textView.shouldChangeText(in: replaceRange, replacementString: replacement)
-        if allowed {
-            applyingColorPickerEdit = true
-            storage.replaceCharacters(in: replaceRange, with: replacement)
-            textView.didChangeText()
-            applyingColorPickerEdit = false
-        }
-        if suppressUndo { undo?.enableUndoRegistration() }
-        if allowed && !suppressUndo {
-            colorPickerUndoActive = true
-        }
-        return allowed
-    }
-}

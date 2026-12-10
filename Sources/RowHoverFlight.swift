@@ -1,94 +1,174 @@
 import AppKit
 
-/// The pointer's background follows its latest row without restarting an
-/// easing curve at every boundary. Geometry stays in the list's coordinates;
-/// each row draws only its piece of the complete rounded shape.
+/// Tracks per-rect hover opacity with smooth fade-in / fade-out transitions and zero position flight.
+final class HoverFadePool {
+    struct Entry {
+        let rect: NSRect
+        var alpha: CGFloat
+        var target: CGFloat
+    }
+
+    static let fadeInDuration: TimeInterval = 0.12
+    static let fadeOutDuration: TimeInterval = 0.16
+
+    private(set) var entries: [Entry] = []
+    private var timer: Timer?
+    private var lastTick: CFTimeInterval?
+    private let onInvalidate: ([NSRect]) -> Void
+    private let canAnimate: () -> Bool
+
+    init(canAnimate: @escaping () -> Bool, onInvalidate: @escaping ([NSRect]) -> Void) {
+        self.canAnimate = canAnimate
+        self.onInvalidate = onInvalidate
+    }
+
+    deinit {
+        timer?.invalidate()
+    }
+
+    func setTarget(_ rect: NSRect?, animated: Bool = true) {
+        let animate = animated && canAnimate()
+        if !animate {
+            let dirty = entries.map(\.rect) + (rect.map { [$0] } ?? [])
+            timer?.invalidate()
+            timer = nil
+            lastTick = nil
+            entries = rect.map { [Entry(rect: $0, alpha: 1, target: 1)] } ?? []
+            if !dirty.isEmpty { onInvalidate(dirty) }
+            return
+        }
+
+        var matched = false
+        var dirty: [NSRect] = []
+        for idx in entries.indices {
+            if let rect, entries[idx].rect == rect {
+                entries[idx].target = 1
+                matched = true
+                dirty.append(entries[idx].rect)
+            } else if entries[idx].target != 0 {
+                entries[idx].target = 0
+                dirty.append(entries[idx].rect)
+            }
+        }
+        if let rect, !matched {
+            entries.append(Entry(rect: rect, alpha: 0, target: 1))
+            dirty.append(rect)
+        }
+        if !dirty.isEmpty { onInvalidate(dirty) }
+        ensureTimer()
+    }
+
+    func clear() {
+        let dirty = entries.map(\.rect)
+        timer?.invalidate()
+        timer = nil
+        lastTick = nil
+        entries.removeAll()
+        if !dirty.isEmpty { onInvalidate(dirty) }
+    }
+
+    func alpha(for rect: NSRect) -> CGFloat {
+        entries.first { $0.rect == rect }?.alpha ?? 0
+    }
+
+    private func ensureTimer() {
+        guard timer == nil, entries.contains(where: { abs($0.alpha - $0.target) > 0.005 }) else { return }
+        lastTick = CACurrentMediaTime()
+        let ticker = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            self?.step()
+        }
+        timer = ticker
+        RunLoop.main.add(ticker, forMode: .common)
+    }
+
+    private func step() {
+        let now = CACurrentMediaTime()
+        let dt = max(1.0 / 120.0, min(0.05, now - (lastTick ?? now)))
+        lastTick = now
+        var dirty: [NSRect] = []
+        var stillActive = false
+        for idx in entries.indices {
+            let current = entries[idx].alpha
+            let target = entries[idx].target
+            guard abs(current - target) > 0.005 else {
+                entries[idx].alpha = target
+                continue
+            }
+            let duration = target > current ? Self.fadeInDuration : Self.fadeOutDuration
+            let stepDelta = CGFloat(dt / duration)
+            if target > current {
+                entries[idx].alpha = min(target, current + stepDelta)
+            } else {
+                entries[idx].alpha = max(target, current - stepDelta)
+            }
+            dirty.append(entries[idx].rect)
+            if abs(entries[idx].alpha - target) > 0.005 {
+                stillActive = true
+            }
+        }
+        entries.removeAll { $0.target == 0 && $0.alpha <= 0.005 }
+        if !stillActive {
+            timer?.invalidate()
+            timer = nil
+            lastTick = nil
+        }
+        if !dirty.isEmpty { onInvalidate(dirty) }
+    }
+}
+
+/// Manages hover background fade-in / fade-out for sidebar lists and project rows (no position flight).
 final class RowHoverFollower {
-    static let responseTime: TimeInterval = 0.03
-    private static let landingTolerance: CGFloat = 0.25
     private static let followers = NSHashTable<RowHoverFollower>.weakObjects()
 
     private weak var host: NSView?
     private let invalidate: ((NSRect) -> Void)?
     private(set) var targetRect: NSRect?
-    private var followedRect: NSRect?
-    private var timer: Timer?
-    private var lastTick: CFTimeInterval?
     private weak var observedClip: NSClipView?
     private var scrollObserver: NSObjectProtocol?
-    private var motionObserver: NSObjectProtocol?
-
-    var displayedRect: NSRect? { followedRect ?? targetRect }
-    var isFlyingForTesting: Bool { timer != nil }
-    var reduceMotionForTesting: Bool? {
-        didSet {
-            if shouldReduceMotion { cancel(clear: false) }
+    private lazy var fadePool = HoverFadePool(
+        canAnimate: { [weak self] in
+            guard let self, let host = self.host, host.window?.isVisible == true else { return false }
+            return !(self.reduceMotionForTesting ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        },
+        onInvalidate: { [weak self] rects in
+            self?.refreshRects(rects)
         }
-    }
+    )
+
+    var displayedRect: NSRect? { targetRect }
+    var isFlyingForTesting: Bool { false }
+    var reduceMotionForTesting: Bool?
 
     init(host: NSView, invalidate: ((NSRect) -> Void)? = nil) {
         self.host = host
         self.invalidate = invalidate
         Self.followers.add(self)
-        motionObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
-            object: nil, queue: .main
-        ) { [weak self] _ in
-            guard let self, self.shouldReduceMotion else { return }
-            self.cancel(clear: false)
-        }
     }
 
     deinit {
-        timer?.invalidate()
         if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
-        if let motionObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(motionObserver)
-        }
     }
 
-    private var shouldReduceMotion: Bool {
-        reduceMotionForTesting ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    }
-
-    /// A pointer burst replaces only the target. The next tick integrates
-    /// from the last displayed position using the same running clock.
+    /// Update the hovered row background with in-place fade-in / fade-out (no flight).
     func setTarget(_ rect: NSRect?, animated: Bool = true) {
         observeScrolling()
-        let previous = displayedRect
-        let canAnimate = animated && host?.window?.isVisible == true && !shouldReduceMotion
-        guard rect != targetRect else {
-            if !canAnimate { cancel(clear: false) }
-            return
-        }
+        guard rect != targetRect else { return }
         targetRect = rect
-        guard canAnimate, let previous, let rect,
-              distance(from: previous, to: rect) > Self.landingTolerance else {
-            cancel(clear: false)
-            refresh(previous, rect)
-            return
-        }
-        followedRect = previous
-        if timer == nil {
-            lastTick = CACurrentMediaTime()
-            let ticker = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-                self?.advance()
-            }
-            timer = ticker
-            RunLoop.main.add(ticker, forMode: .common)
-        }
+        fadePool.setTarget(rect, animated: animated)
     }
 
     /// A scroll, exit, or disappearing host drops stale document geometry.
-    /// With `clear: false`, the target remains and is displayed immediately.
     func cancel(clear: Bool = true) {
-        let previous = displayedRect
-        timer?.invalidate()
-        timer = nil
-        lastTick = nil
-        followedRect = nil
-        if clear { targetRect = nil }
-        refresh(previous, targetRect)
+        if clear {
+            targetRect = nil
+            fadePool.clear()
+        } else {
+            fadePool.setTarget(targetRect, animated: false)
+        }
+    }
+
+    func alpha(for rect: NSRect) -> CGFloat {
+        fadePool.alpha(for: rect)
     }
 
     private func observeScrolling() {
@@ -104,54 +184,13 @@ final class RowHoverFollower {
         ) { [weak self] _ in
             guard let self else { return }
             self.cancel()
-            // Re-evaluate a stationary pointer after the rows move under it.
-            // Starting from no band makes the new geometry land immediately.
             (self.host as? PointerHoverRefreshing)?.refreshHoverState()
         }
     }
 
-    private func advance() {
-        let time = CACurrentMediaTime()
-        let elapsed = max(0, time - (lastTick ?? time))
-        lastTick = time
-        integrate(elapsed: elapsed)
-    }
-
-    private func integrate(elapsed: TimeInterval) {
-        guard timer != nil, let targetRect, let previous = followedRect,
-              host?.window?.isVisible == true, !shouldReduceMotion else {
-            cancel(clear: host?.window == nil)
-            return
-        }
-        // Exact exponential integration gives a 30ms response even when a
-        // frame runs late. Retargeting never inserts a new slow start.
-        let fraction = CGFloat(-expm1(-max(0, elapsed) / Self.responseTime))
-        let now = NSRect(x: previous.minX + (targetRect.minX - previous.minX) * fraction,
-                         y: previous.minY + (targetRect.minY - previous.minY) * fraction,
-                         width: previous.width + (targetRect.width - previous.width) * fraction,
-                         height: previous.height + (targetRect.height - previous.height) * fraction)
-        followedRect = now
-        refresh(previous, now)
-        if distance(from: now, to: targetRect) <= Self.landingTolerance {
-            cancel(clear: false)
-        }
-    }
-
-    private func distance(from: NSRect, to: NSRect) -> CGFloat {
-        max(max(abs(from.minX - to.minX), abs(from.minY - to.minY)),
-            max(abs(from.width - to.width), abs(from.height - to.height)))
-    }
-
-    private func refresh(_ previous: NSRect?, _ next: NSRect?) {
-        guard let host else { return }
-        let damage: NSRect
-        if let previous {
-            damage = next.map { previous.union($0) } ?? previous
-        } else if let next {
-            damage = next
-        } else {
-            return
-        }
+    private func refreshRects(_ rects: [NSRect]) {
+        guard let host, !rects.isEmpty else { return }
+        let damage = rects.dropFirst().reduce(rects[0]) { $0.union($1) }
         if let invalidate {
             invalidate(damage)
         } else if let table = host as? NSTableView {
@@ -180,14 +219,23 @@ final class RowHoverFollower {
         follower(containing: row) != nil
     }
 
-    /// Return the whole band so the row boundary cannot add rounded seams.
-    static func backgroundShape(in row: FlatRowView) -> NSRect? {
-        guard let follower = follower(containing: row), let host = follower.host,
-              let displayed = follower.displayedRect else { return nil }
-        let shape = row.convert(displayed, from: host)
-        let piece = shape.intersection(row.bounds)
-        return piece.isNull || piece.isEmpty ? nil : shape
+    /// Return the row's current hover shape and fade alpha (0..1) if fading/active.
+    static func backgroundPaint(in row: FlatRowView) -> (rect: NSRect, alpha: CGFloat)? {
+        guard let follower = follower(containing: row), let host = follower.host else { return nil }
+        let rowFrameInHost = row.convert(row.bounds, to: host)
+        for entry in follower.fadePool.entries where entry.alpha > 0.005 {
+            let intersection = entry.rect.intersection(rowFrameInHost)
+            if !intersection.isNull && !intersection.isEmpty {
+                let shape = row.convert(entry.rect, from: host)
+                return (shape, entry.alpha)
+            }
+        }
+        return nil
     }
 
-    func advanceForTesting(elapsed: TimeInterval) { integrate(elapsed: elapsed) }
+    static func backgroundShape(in row: FlatRowView) -> NSRect? {
+        backgroundPaint(in: row)?.rect
+    }
+
+    func advanceForTesting(elapsed: TimeInterval) {}
 }

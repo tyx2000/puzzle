@@ -132,4 +132,18 @@ struct LineIndex {
         }
         return longest
     }
+
+    /// Map a 1-based `(line, utf16Column)` into a valid UTF-16 offset.
+    func offset(forLine line: Int, column: Int, text: NSString) -> Int {
+        guard lineCount > 0 else { return 0 }
+        let clampedLine = min(max(1, line), lineCount)
+        let lineStart = start(ofLine: clampedLine)
+        var end = clampedLine < lineCount ? start(ofLine: clampedLine + 1) - 1 : length
+        if end > lineStart, end <= text.length, text.character(at: end - 1) == 0x0d { end -= 1 }
+        var offset = min(lineStart + max(0, column), end)
+        if offset > lineStart, offset < end, (0xDC00...0xDFFF).contains(text.character(at: offset)) {
+            offset -= 1
+        }
+        return offset
+    }
 }

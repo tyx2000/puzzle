@@ -7,6 +7,7 @@ final class EditorViewController: NSViewController {
     var onOpenSettings: (() -> Void)?
     var onActiveDocumentChanged: ((URL?) -> Void)?
     var onCaretPositionChanged: ((EditorCaretPosition?) -> Void)?
+    var onDocumentMetadataChanged: ((DocumentMetadata?) -> Void)?
     var onTerminalVisibilityChanged: ((Bool) -> Void)?
     var onStepPastDiff: ((URL, _ forward: Bool) -> Void)?
     var onDiffChangeChanged: ((URL, _ index: Int, _ count: Int) -> Void)?
@@ -27,12 +28,6 @@ final class EditorViewController: NSViewController {
     private var welcome: WelcomeView?
     /// A project open and no file: a few faint shortcuts where the text goes.
     let emptyHints = EmptyEditorHintView()
-    /// Settings opens a file, so it belongs with the editor's actions rather
-    /// than with the panel switcher. It sits over the tab strip's reserved
-    /// right edge — in the container, not in the strip, so an empty window
-    /// with no tabs still offers it.
-    private let settingsButton = NSButton()
-    private var settingsButtonTop: NSLayoutConstraint!
     private var tabRowHeight = EditorTabBar.defaultRowHeight
     private var tabLeadingInset: CGFloat = 0
     private var fileHistories: [URL: FileHistoryModel] = [:]
@@ -52,7 +47,6 @@ final class EditorViewController: NSViewController {
 
     func setTabRowHeight(_ height: CGFloat) {
         tabRowHeight = height
-        settingsButtonTop?.constant = (height - 20) / 2
         pane?.setTabRowHeight(height)
     }
 
@@ -96,22 +90,6 @@ final class EditorViewController: NSViewController {
         }
         container.addSubview(terminalDivider)
 
-        settingsButton.image = NSImage(systemSymbolName: "gearshape",
-                                       accessibilityDescription: "Settings")?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
-        settingsButton.isBordered = false
-        settingsButton.bezelStyle = .regularSquare
-        settingsButton.imageScaling = .scaleProportionallyDown
-        settingsButton.contentTintColor = Theme.dimText
-        settingsButton.toolTip = "Settings"
-        settingsButton.setAccessibilityLabel("Settings")
-        settingsButton.target = self
-        settingsButton.action = #selector(settingsAction)
-        settingsButton.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(settingsButton)
-        settingsButtonTop = settingsButton.topAnchor.constraint(
-            equalTo: container.topAnchor, constant: (tabRowHeight - 20) / 2)
-
         NSLayoutConstraint.activate([
             pane.view.topAnchor.constraint(equalTo: container.topAnchor),
             pane.view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
@@ -121,11 +99,6 @@ final class EditorViewController: NSViewController {
             emptyHints.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             emptyHints.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             emptyHints.bottomAnchor.constraint(equalTo: terminalHost.topAnchor),
-            settingsButton.trailingAnchor.constraint(equalTo: container.trailingAnchor,
-                                                     constant: -10),
-            settingsButtonTop,
-            settingsButton.widthAnchor.constraint(equalToConstant: 22),
-            settingsButton.heightAnchor.constraint(equalToConstant: 20),
             terminalHost.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             terminalHost.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             terminalHost.bottomAnchor.constraint(equalTo: container.bottomAnchor),
@@ -143,13 +116,7 @@ final class EditorViewController: NSViewController {
 
     /// Read-only access for the test harnesses.
     var activePaneForTesting: EditorPaneViewController? { pane }
-    func clickSettingsGearForTesting() { settingsAction() }
-    var settingsGearVisibleForTesting: Bool {
-        _ = view
-        return !settingsButton.isHidden && settingsButton.window != nil
-    }
-
-    @objc private func settingsAction() { onOpenSettings?() }
+    func clickSettingsGearForTesting() { onOpenSettings?() }
 
     // MARK: - The pane
 
@@ -254,6 +221,7 @@ final class EditorViewController: NSViewController {
             self.updatePlaceholder()
         }
         pane.onCaretPositionChanged = { [weak self] in self?.onCaretPositionChanged?($0) }
+        pane.onDocumentMetadataChanged = { [weak self] in self?.onDocumentMetadataChanged?($0) }
         pane.onStepPastDiff = { [weak self] url, forward in
             self?.onStepPastDiff?(url, forward)
         }
@@ -512,8 +480,15 @@ final class EditorViewController: NSViewController {
         onActiveDocumentChanged?(pane?.currentURL)
     }
     func save() { pane?.save() }
-    func formatDocument() { pane?.formatDocument() }
-    func triggerCodeCompletion() { pane?.triggerCodeCompletion() }
+    func newUntitledFile() { pane?.newUntitledFile(); updatePlaceholder() }
+    func saveAs() { pane?.saveAs() }
+    @discardableResult func revertCurrentDocument() -> Bool { pane?.revertCurrentDocument() ?? false }
+    func toggleReadOnly() { pane?.toggleReadOnly() }
+    @discardableResult func reopenWithEncoding(_ encoding: String.Encoding) -> Bool {
+        pane?.reopenWithEncoding(encoding) ?? false
+    }
+    func convertLineEnding(to target: Document.LineEnding) { pane?.convertLineEnding(to: target) }
+    func setLanguageSpec(_ spec: SyntaxHighlighter.LanguageSpec?) { pane?.setLanguageSpec(spec) }
     func goToDefinition() { pane?.goToDefinition() }
     func goToMatchingBracket() { pane?.goToMatchingBracket() }
     func goBack() { pane?.goBack() }
@@ -535,6 +510,7 @@ final class EditorViewController: NSViewController {
 
     /// Whether there is a document to act on (⌘L has nothing to do without).
     var hasOpenDocument: Bool { pane?.currentURL != nil }
+    var activeDocument: Document? { pane?.currentDocument }
     var zoomablePreview: PDFPreviewView? { pane?.zoomablePreview }
 
     /// Re-apply font / line-height settings.

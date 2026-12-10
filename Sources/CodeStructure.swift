@@ -312,15 +312,6 @@ enum CodeBlockAnalyzer {
 
 /// TextKit-1 folding is pane-local: null glyphs collapse display without
 /// deleting or attributing the shared document storage.
-struct MarkdownTableRowMetric: Equatable {
-    let range: NSRange
-    let height: CGFloat
-    /// A picture's line rather than a table row: found by the fragment's
-    /// first drawn character, so the blank line above it — which TextKit lays
-    /// out with the picture's hidden source — keeps its own height.
-    var isImage = false
-}
-
 final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
     override func setExtraLineFragmentRect(_ fragmentRect: NSRect, usedRect: NSRect,
                                           textContainer: NSTextContainer) {
@@ -328,25 +319,13 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
         // delegate. Give it the same code row height as its caret and siblings.
         var fragment = fragmentRect
         var used = usedRect
-        if (textContainer.textView as? PuzzleTextView)?.rendersMarkdown != true {
-            fragment.size.height = Theme.lineMetrics().target
-            used.size.height = fragment.height
-        }
+        fragment.size.height = Theme.lineMetrics().target
+        used.size.height = fragment.height
         super.setExtraLineFragmentRect(fragment, usedRect: used, textContainer: textContainer)
     }
 
     private var blocks: [CodeBlock] = []
     private(set) var foldedBlockStarts = Set<Int>()
-    private var markdownSyntaxRanges: [NSRange] = []
-    private var markdownLeadRanges: [NSRange] = []
-    /// A block's lead shown in the text: only while the caret is inside it.
-    private var revealedLeadRange: NSRange?
-    private var markdownCollapsedLineRanges: [NSRange] = []
-    private var markdownGlyphReplacements: [MarkdownGlyphReplacement] = []
-    private var revealedMarkdownRange: NSRange?
-    private var markdownTableRowMetrics: [MarkdownTableRowMetric] = []
-    private(set) var markdownTableMetricsNeedRefresh = false
-
     var foldedBlockIdentities: Set<Int> { foldedBlockStarts }
 
     /// The fold whose opener finishes in this fragment. Its first hidden
@@ -571,7 +550,7 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
         while index < end {
             let character = source.character(at: index)
             if character != 0x0A, character != 0x0D,
-               !isMarkdownSyntaxHidden(at: index), !isMarkdownControlLineCollapsed(at: index) {
+               true {
                 return false
             }
             index += 1
@@ -590,24 +569,6 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
         }
     }
 
-    private static func replacementRegions(_ a: [MarkdownGlyphReplacement],
-                                           _ b: [MarkdownGlyphReplacement]) -> [NSRange] {
-        guard a != b else { return [] }
-        var head = 0
-        while head < a.count, head < b.count, a[head] == b[head] { head += 1 }
-        var tailA = a.count, tailB = b.count
-        while tailA > head, tailB > head, a[tailA - 1] == b[tailB - 1] {
-            tailA -= 1
-            tailB -= 1
-        }
-        return a[head..<tailA].map(\.sourceRange) + b[head..<tailB].map(\.sourceRange)
-    }
-
-    private static func revealRegions(_ old: NSRange?, _ new: NSRange?) -> [NSRange] {
-        guard old != new else { return [] }
-        return [old, new].compactMap { $0 }
-    }
-
     private static func normalizedFolds(_ ranges: [NSRange]) -> [NSRange] {
         var merged: [NSRange] = []
         for range in ranges.sorted(by: { $0.location < $1.location }) where range.length > 0 {
@@ -624,88 +585,18 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
         foldedBlockStarts.contains(block.identity)
     }
 
-    func isCharacterHidden(at location: Int) -> Bool {
-        foldedRanges.contains { NSLocationInRange(location, $0) }
-            || isMarkdownSyntaxHidden(at: location)
-    }
-
-    func isMarkdownControlLineCollapsed(at location: Int) -> Bool {
-        revealedMarkdownRange.map { NSLocationInRange(location, $0) } != true
-            && contains(location, in: markdownCollapsedLineRanges)
-    }
-
-    func updateMarkdownSyntaxRanges(_ ranges: [NSRange],
-                                    leads: [NSRange] = [],
-                                    collapsedLines: [NSRange] = [],
-                                    replacements: [MarkdownGlyphReplacement] = [],
-                                    revealing range: NSRange?,
-                                    revealingLead lead: NSRange? = nil) {
-        guard hiddenStateIsStale
-                || ranges != markdownSyntaxRanges
-                || leads != markdownLeadRanges
-                || collapsedLines != markdownCollapsedLineRanges
-                || replacements != markdownGlyphReplacements
-                || range != revealedMarkdownRange
-                || lead != revealedLeadRange else { return }
-        let changed = Self.changedRegions(markdownSyntaxRanges, ranges)
-            + Self.changedRegions(markdownLeadRanges, leads)
-            + Self.changedRegions(markdownCollapsedLineRanges, collapsedLines)
-            + Self.replacementRegions(markdownGlyphReplacements, replacements)
-            + Self.revealRegions(revealedMarkdownRange, range)
-            + Self.revealRegions(revealedLeadRange, lead)
-        markdownSyntaxRanges = ranges
-        markdownLeadRanges = leads
-        markdownCollapsedLineRanges = collapsedLines
-        markdownGlyphReplacements = replacements
-        revealedMarkdownRange = range
-        revealedLeadRange = lead
-        invalidateHiddenState(changed)
-    }
-
-    /// Show the source of `range` — the line being edited, or a line that
-    /// draws nothing otherwise — and of `lead`, a block's lead the caret is
-    /// inside. Answers whether anything changed.
-    @discardableResult
-    func revealMarkdownSyntax(in range: NSRange?, lead: NSRange? = nil) -> Bool {
-        guard range != revealedMarkdownRange || lead != revealedLeadRange else { return false }
-        let changed = Self.revealRegions(revealedMarkdownRange, range)
-            + Self.revealRegions(revealedLeadRange, lead)
-        revealedMarkdownRange = range
-        revealedLeadRange = lead
-        invalidateHiddenState(changed)
-        return true
-    }
-
-    func updateMarkdownTableRowMetrics(_ metrics: [MarkdownTableRowMetric]) {
-        markdownTableMetricsNeedRefresh = false
-        guard metrics != markdownTableRowMetrics else { return }
-        let old = markdownTableRowMetrics
-        markdownTableRowMetrics = metrics
-        var head = 0
-        while head < old.count, head < metrics.count, old[head] == metrics[head] { head += 1 }
-        var tailOld = old.count, tailNew = metrics.count
-        while tailOld > head, tailNew > head, old[tailOld - 1] == metrics[tailNew - 1] {
-            tailOld -= 1
-            tailNew -= 1
-        }
-        invalidate(lines: old[head..<tailOld].map(\.range) + metrics[head..<tailNew].map(\.range),
-                   glyphs: false)
-    }
-
-    func markdownTableRowHeightForTesting(at location: Int) -> CGFloat? {
-        markdownTableRowMetrics.first { NSLocationInRange(location, $0.range) }?.height
-    }
-
     func restoreFoldedBlockIdentities(_ identities: Set<Int>) {
-        let available = Set(blocks.map(\.identity))
-        foldedBlockStarts = identities.intersection(available)
+        let valid = Set(blocks.map(\.identity))
+        let next = identities.intersection(valid)
+        guard next != foldedBlockStarts else { return }
+        foldedBlockStarts = next
         invalidateFoldedGlyphs()
     }
 
-    /// A folded block is remembered by the character offset of its opener, and
-    /// every edit before it moves that offset. Shift the remembered offsets by
-    /// the same delta here, or the fold silently opens on the next reanalysis —
-    /// and can re-attach to whatever block now starts at the old offset.
+    func isCharacterHidden(at location: Int) -> Bool {
+        foldedRanges.contains { NSLocationInRange(location, $0) }
+    }
+
     override func processEditing(for textStorage: NSTextStorage,
                                  edited editMask: NSTextStorageEditActions,
                                  range newCharRange: NSRange,
@@ -721,27 +612,6 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
                               length: max(0, newCharRange.length - delta))
             (textContainers.first?.textView as? PuzzleTextView)?
                 .scopeTextReplaced(in: textStorage, range: old, delta: delta)
-            markdownSyntaxRanges = Self.shifted(markdownSyntaxRanges, replacing: old, delta: delta)
-            markdownLeadRanges = Self.shifted(markdownLeadRanges, replacing: old, delta: delta)
-            markdownCollapsedLineRanges = Self.shifted(markdownCollapsedLineRanges,
-                                                       replacing: old, delta: delta)
-            markdownGlyphReplacements = markdownGlyphReplacements.compactMap { replacement in
-                Self.moved(replacement.sourceRange, replacing: old, delta: delta).map {
-                    MarkdownGlyphReplacement(sourceRange: $0, character: replacement.character)
-                }
-            }
-            revealedMarkdownRange = Self.shifted(revealedMarkdownRange, replacing: old, delta: delta)
-            revealedLeadRange = Self.shifted(revealedLeadRange, replacing: old, delta: delta)
-            let previousMetricCount = markdownTableRowMetrics.count
-            markdownTableRowMetrics = markdownTableRowMetrics.compactMap { metric in
-                Self.moved(metric.range, replacing: old, delta: delta).map {
-                    MarkdownTableRowMetric(range: $0, height: metric.height,
-                                           isImage: metric.isImage)
-                }
-            }
-            if markdownTableRowMetrics.count != previousMetricCount {
-                markdownTableMetricsNeedRefresh = true
-            }
             appliedFoldedRanges = Self.shifted(appliedFoldedRanges, replacing: old, delta: delta)
         }
         super.processEditing(for: textStorage, edited: editMask, range: newCharRange,
@@ -804,34 +674,17 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
     ) -> Int {
         glyphsGeneratedForTesting += glyphRange.length
         let folded = foldedRanges
-        guard !folded.isEmpty || !markdownSyntaxRanges.isEmpty || !markdownLeadRanges.isEmpty
-                || !markdownGlyphReplacements.isEmpty else { return 0 }
-        var modifiedGlyphs = Array(
+        guard !folded.isEmpty else { return 0 }
+        let modifiedGlyphs = Array(
             UnsafeBufferPointer(start: glyphs, count: glyphRange.length))
         var modified = Array(
             UnsafeBufferPointer(start: props, count: glyphRange.length))
         var changed = false
         for offset in 0..<glyphRange.length {
             let character = charIndexes[offset]
-            let foldedCharacter = folded.contains { NSLocationInRange(character, $0) }
-            let markdownCharacter = isMarkdownSyntaxHidden(at: character)
-            if foldedCharacter || markdownCharacter {
+            if folded.contains(where: { NSLocationInRange(character, $0) }) {
                 modified[offset].insert(.null)
                 changed = true
-            } else if revealedMarkdownRange.map({ NSLocationInRange(character, $0) }) != true,
-                      let replacement = markdownReplacement(containing: character) {
-                if character == replacement.sourceRange.location {
-                    var unicode = UniChar(replacement.character)
-                    var glyph: CGGlyph = 0
-                    if CTFontGetGlyphsForCharacters(aFont, &unicode, &glyph, 1), glyph != 0 {
-                        modifiedGlyphs[offset] = glyph
-                        modified[offset].remove(.null)
-                        changed = true
-                    }
-                } else {
-                    modified[offset].insert(.null)
-                    changed = true
-                }
             }
         }
         guard changed else { return 0 }
@@ -844,43 +697,6 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
         return glyphRange.length
     }
 
-    /// Markdown ranges are sorted and non-overlapping, so lookup stays
-    /// logarithmic even in long documentation files.
-    private func contains(_ location: Int, in ranges: [NSRange]) -> Bool {
-        var lower = 0
-        var upper = ranges.count
-        while lower < upper {
-            let middle = (lower + upper) / 2
-            let range = ranges[middle]
-            if location < range.location {
-                upper = middle
-            } else if location >= NSMaxRange(range) {
-                lower = middle + 1
-            } else {
-                return true
-            }
-        }
-        return false
-    }
-
-    private func markdownReplacement(containing location: Int)
-        -> MarkdownGlyphReplacement? {
-        var lower = 0
-        var upper = markdownGlyphReplacements.count
-        while lower < upper {
-            let middle = (lower + upper) / 2
-            let replacement = markdownGlyphReplacements[middle]
-            if location < replacement.sourceRange.location {
-                upper = middle
-            } else if location >= NSMaxRange(replacement.sourceRange) {
-                lower = middle + 1
-            } else {
-                return replacement
-            }
-        }
-        return nil
-    }
-
     func layoutManager(
         _ layoutManager: NSLayoutManager,
         shouldSetLineFragmentRect lineFragmentRect: UnsafeMutablePointer<NSRect>,
@@ -889,57 +705,6 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
         in textContainer: NSTextContainer,
         forGlyphRange glyphRange: NSRange
     ) -> Bool {
-        let skipMarkdown = (textContainer.textView as? PuzzleTextView)?.rendersMarkdown == false
-            && markdownCollapsedLineRanges.isEmpty
-            && markdownTableRowMetrics.isEmpty
-        if !skipMarkdown, glyphRange.length > 0 {
-            let firstCharacter = characterIndexForGlyph(at: glyphRange.location)
-            let lastCharacter = characterIndexForGlyph(
-                at: NSMaxRange(glyphRange) - 1)
-            let characterRange = NSRange(
-                location: min(firstCharacter, lastCharacter),
-                length: abs(lastCharacter - firstCharacter) + 1)
-            // A null-glyph Markdown control line can be coalesced into the same
-            // TextKit fragment as the preceding line terminator. Intersection
-            // testing therefore compresses the preceding visible content line
-            // to 1pt, most visibly on the final row of a fenced code block.
-            // Classify the fragment by its first non-newline source character.
-            let representative = firstContentCharacter(in: characterRange)
-            let isRevealed = revealedMarkdownRange.map {
-                NSLocationInRange(representative, $0)
-            } == true
-            if !isRevealed && contains(representative,
-                                       in: markdownCollapsedLineRanges) {
-                lineFragmentRect.pointee.size.height = 1
-                lineFragmentUsedRect.pointee.size.height = 1
-                baselineOffset.pointee = 0
-                return true
-            }
-            if !isRevealed,
-               let metric = markdownTableRowMetrics.first(where: {
-                   !$0.isImage && NSLocationInRange(representative, $0.range)
-               }) ?? markdownImageMetric(forCharacters: characterRange) {
-                // Heights arrive measured, including the deliberate 1pt one
-                // that swallows a rendered table's trailing terminator.
-                let height = metric.height
-                lineFragmentRect.pointee.size.height = height
-                lineFragmentUsedRect.pointee.size.height = height
-                baselineOffset.pointee = height < Theme.lineMetrics().target
-                    ? 0
-                    : (height - Theme.lineMetrics().natural) / 2
-                        + Theme.editorFont().ascender
-                return true
-            }
-        }
-        // Rendered Markdown sizes each line for what it holds — a heading, a
-        // line of prose, the gap a blank line stands for, a row of code —
-        // rather than giving every line the code row.
-        if !skipMarkdown, glyphRange.length > 0, let placed = markdownLineBox(forGlyphRange: glyphRange) {
-            lineFragmentRect.pointee.size.height = placed.height
-            lineFragmentUsedRect.pointee.size.height = placed.height
-            baselineOffset.pointee = placed.layout.baselineOffset(spaceAbove: placed.spaceAbove)
-            return true
-        }
         let metrics = Theme.lineMetrics()
         lineFragmentRect.pointee.size.height = metrics.target
         lineFragmentUsedRect.pointee.size.height = metrics.target
@@ -956,140 +721,5 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
         return true
     }
 
-    /// The layout of the rendered-Markdown line a fragment belongs to, and the
-    /// space above it — given only to the first fragment of its line, never to
-    /// the lines a long one wraps onto. Nil outside rendered Markdown.
-    ///
-    /// A fragment is the line its first *drawn* character is on. Characters
-    /// hidden at the start of a line — a heading's `#`, a list's `-` — have
-    /// no place of their own, and TextKit lays them out with the line before:
-    /// read by its first character, the blank line above a heading took the
-    /// heading's height and the heading lost the room above it.
-    private func markdownLineBox(forGlyphRange glyphRange: NSRange)
-        -> (layout: MarkdownLineLayout, spaceAbove: CGFloat, height: CGFloat)? {
-        guard let storage = textStorage, storage.length > 0 else { return nil }
-        let source = storage.string as NSString
-        let first = characterIndexForGlyph(at: glyphRange.location)
-        let last = characterIndexForGlyph(at: NSMaxRange(glyphRange) - 1)
-        let characters = NSRange(location: min(first, last),
-                                 length: abs(last - first) + 1)
-        var representative = min(characters.location, source.length - 1)
-        for index in characters.location..<min(NSMaxRange(characters), source.length) {
-            let character = source.character(at: index)
-            if character == 0x0A || character == 0x0D { continue }
-            if !isMarkdownSyntaxHidden(at: index) {
-                representative = index
-                break
-            }
-        }
-        guard var layout = storage.attribute(.markdownLineLayout, at: representative,
-                                             effectiveRange: nil) as? MarkdownLineLayout
-        else { return nil }
-        if let revealed = layout.whenRevealed,
-           revealedMarkdownRange.map({ NSLocationInRange(representative, $0) }) == true {
-            layout = revealed
-        }
-        // The room above a line is its first fragment's: the first one that
-        // draws anything of the line, whatever hidden characters lead it.
-        let lineStart = source.lineRange(
-            for: NSRange(location: representative, length: 0)).location
-        var isFirst = true
-        var index = lineStart
-        while index < representative {
-            if !isMarkdownSyntaxHidden(at: index) {
-                isFirst = false
-                break
-            }
-            index += 1
-        }
-        let spaceAbove = isFirst ? layout.spaceBefore : 0
-        return (layout, spaceAbove, layout.lineHeight + spaceAbove)
-    }
 
-    /// Hidden as Markdown syntax — the lookup the line sizing can afford for
-    /// every fragment, without the folds `isCharacterHidden` also checks. A
-    /// block's lead is hidden even on the line being edited; it shows only
-    /// while the caret is inside it.
-    private func isMarkdownSyntaxHidden(at location: Int) -> Bool {
-        if contains(location, in: markdownLeadRanges) {
-            return revealedLeadRange.map { NSLocationInRange(location, $0) } != true
-        }
-        return revealedMarkdownRange.map { NSLocationInRange(location, $0) } != true
-            && contains(location, in: markdownSyntaxRanges)
-    }
-
-    /// Inline syntax that is hidden — a `**`, a link's `](…)` — as opposed to
-    /// a block's lead. The caret steps over it, and Delete never removes it
-    /// unseen.
-    func isMarkdownInlineSyntaxHidden(at location: Int) -> Bool {
-        !contains(location, in: markdownLeadRanges) && isMarkdownSyntaxHidden(at: location)
-    }
-
-    /// A block's lead that is hidden — a heading's `## `, a list's `- `.
-    func isMarkdownLeadHidden(at location: Int) -> Bool {
-        contains(location, in: markdownLeadRanges) && isMarkdownSyntaxHidden(at: location)
-    }
-
-    /// The lead that ends at `location`, where the block's text starts.
-    func markdownLeadRange(endingAt location: Int) -> NSRange? {
-        markdownLeadRanges.first { NSMaxRange($0) == location }
-    }
-
-    /// An entity drawn as the one character it stands for — `&amp;` as `&` —
-    /// which the caret and Delete take whole.
-    func markdownDrawnReplacement(containing location: Int) -> NSRange? {
-        guard revealedMarkdownRange.map({ NSLocationInRange(location, $0) }) != true,
-              let replacement = markdownReplacement(containing: location) else { return nil }
-        return replacement.sourceRange
-    }
-
-    /// Where the text of the rendered-Markdown line holding `glyph` sits in
-    /// its fragment: below the space a heading keeps above it, and as tall as
-    /// the line — what the caret is drawn against. Nil outside rendered
-    /// Markdown, and for the collapsed and measured lines that hold no text.
-    func markdownTextBox(forGlyphAt glyph: Int) -> (fragment: NSRect, text: NSRect)? {
-        guard glyph < numberOfGlyphs else { return nil }
-        var fragmentGlyphs = NSRange()
-        let fragment = lineFragmentRect(forGlyphAt: glyph, effectiveRange: &fragmentGlyphs)
-        guard fragmentGlyphs.length > 0,
-              let placed = markdownLineBox(forGlyphRange: fragmentGlyphs),
-              abs(fragment.height - placed.height) < 0.5 else { return nil }
-        return (fragment, NSRect(x: fragment.minX, y: fragment.minY + placed.spaceAbove,
-                                 width: fragment.width, height: placed.layout.lineHeight))
-    }
-
-    /// A picture's metric, by the fragment's first drawn character — or by
-    /// its first character when it draws none, as the picture's own line does.
-    private func markdownImageMetric(forCharacters range: NSRange) -> MarkdownTableRowMetric? {
-        guard markdownTableRowMetrics.contains(where: \.isImage),
-              let storage = textStorage, storage.length > 0 else { return nil }
-        let source = storage.string as NSString
-        var drawn = min(range.location, source.length - 1)
-        for index in range.location..<min(NSMaxRange(range), source.length) {
-            let character = source.character(at: index)
-            if character == 0x0A || character == 0x0D { continue }
-            if !isMarkdownSyntaxHidden(at: index) {
-                drawn = index
-                break
-            }
-        }
-        return markdownTableRowMetrics.first {
-            $0.isImage && NSLocationInRange(drawn, $0.range)
-        }
-    }
-
-    private func firstContentCharacter(in range: NSRange) -> Int {
-        guard let storage = textStorage, storage.length > 0 else {
-            return range.location
-        }
-        let source = storage.string as NSString
-        let end = min(NSMaxRange(range), source.length)
-        var location = min(range.location, max(0, source.length - 1))
-        while location < end {
-            let character = source.character(at: location)
-            if character != 0x0A && character != 0x0D { return location }
-            location += 1
-        }
-        return min(range.location, max(0, source.length - 1))
-    }
 }

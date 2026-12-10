@@ -79,7 +79,6 @@ final class HighlightService {
         if doc.isVirtual {
             doc.noteSyntaxTree(built: false)
             doc.updateJSXTagMatches([])
-            doc.updateMarkdownPresentation(MarkdownPresentation())
             let painted = DiffHighlighter.applyWithLineNumbers(to: storage)
             doc.diffBands = painted.bands
             doc.diffLineNumbers = painted.lineNumbers
@@ -95,7 +94,8 @@ final class HighlightService {
             return
         }
         if spec.name == "markdown" {
-            paintMarkdown(doc)
+            // Markdown opens in the read-only MarkdownPreviewView; no buffer styling needed.
+            doc.markHighlighted(NSRange(location: 0, length: storage.length))
             return
         }
         // Its first parse is on its way, and paints when it arrives.
@@ -132,7 +132,6 @@ final class HighlightService {
         }
         doc.cacheBracketPairs { hl.enclosingBracketPairs(in: storage) }
         doc.updateJSXTagMatches(parsed.tagMatches)
-        doc.updateMarkdownPresentation(MarkdownPresentation())
         doc.noteSyntaxTree(built: true, restored: bracketTreeRequests.remove(doc.url) != nil)
 
         let ranges = rangesToPaint(doc)
@@ -142,12 +141,25 @@ final class HighlightService {
             Self.apply(hl.colours(in: ranges), over: ranges, to: storage)
             ranges.forEach { doc.markHighlighted($0) }
         }
-        if !doc.unhighlighted.isEmpty {
+        let hasVisibleWindow = !visibleText(of: doc).isEmpty
+        if !doc.unhighlighted.isEmpty, (!hasVisibleWindow || storage.length <= Self.passLength) {
             treeIdleTimers[lang.name]?.cancel()
             treeIdleTimers.removeValue(forKey: lang.name)
             schedulePaint(doc, after: Self.passInterval)
         } else {
             scheduleParseTreeIdleRelease(for: lang.name)
+        }
+    }
+
+    /// Viewport-only on-demand highlighting when the user scrolls a large file.
+    func highlightVisible(_ doc: Document) {
+        guard !doc.unhighlighted.isEmpty,
+              !doc.isUnsupported, !doc.isVirtual, !doc.isPreviewOnly,
+              doc.languageSpec != nil else { return }
+        let visible = visibleText(of: doc)
+        guard !visible.isEmpty, !doc.unhighlighted.intersection(visible).isEmpty else { return }
+        if pending[doc.url] == nil && detachedParses[doc.url] == nil {
+            schedulePaint(doc, after: 0)
         }
     }
 
@@ -166,54 +178,8 @@ final class HighlightService {
         }
         doc.noteSyntaxTree(built: false, restored: indexed)
         doc.updateJSXTagMatches([])
-        doc.updateMarkdownPresentation(MarkdownPresentation())
         // Should it become code that is coloured, all of it is to be.
         doc.markUnhighlighted()
-    }
-
-    private func paintMarkdown(_ doc: Document) {
-        let storage = doc.storage
-        let full = NSRange(location: 0, length: storage.length)
-        let plain = Theme.textAttributes(color: Theme.foreground)
-        let text = storage.string
-        // The same limit, applied before the grammar runs at all: the syntax
-        // highlighter parses Markdown with the very scanner that asserts, so
-        // guarding only the live styler would leave the abort in place one
-        // call earlier. Such a file is shown as plain text.
-        guard text.utf8.count <= Self.markdownMaximumBytes,
-              MarkdownSyntaxTree.containerDepth(of: text)
-                <= MarkdownSyntaxTree.maxContainerDepth else {
-            paintPlain(doc)
-            return
-        }
-        // Painted on a copy, then written back only where it differs. Painting
-        // the buffer itself rewrote every character's attributes on every
-        // keystroke, and TextKit regenerated the glyphs and layout of the
-        // whole document for it — the most of a second a keystroke took in a
-        // long Markdown file. A copy no layout manager holds costs nothing to
-        // paint.
-        let painted = NSTextStorage(string: text)
-        painted.setAttributes(plain, range: full)
-        let tags: [JSXTagMatch]
-        if let spec = doc.languageSpec,
-           let lang = SyntaxHighlighter.definition(for: spec),
-           let hl = highlighter(for: lang) {
-            tags = hl.highlight(text: text, storage: painted, fullRange: full,
-                                parseOwner: storage)
-            scheduleParseTreeIdleRelease(for: lang.name)
-        } else {
-            tags = []
-        }
-        let presentation = MarkdownLiveStyler.apply(text: text, to: painted, documentURL: doc.url)
-        Self.copyAttributes(from: painted, to: storage)
-        // Character edits shift or remove pane-local hidden ranges and metrics,
-        // even when the newly parsed presentation is equal to the old one.
-        doc.updateMarkdownPresentation(presentation, synchronize: true)
-        doc.updateJSXTagMatches(tags)
-        // Markdown's brackets are prose and code blocks alike: scanned.
-        let indexed = doc.cacheBracketPairs { BracketMatcher.enclosingPairs(in: storage.mutableString) }
-        doc.noteSyntaxTree(built: false, restored: indexed)
-        doc.markHighlighted(full)
     }
 
     /// What this pass colours, as whole lines: everything waiting, if that is
@@ -227,12 +193,11 @@ final class HighlightService {
             chosen = waiting
         } else {
             let visible = visibleText(of: doc)
-            chosen = waiting.intersection(visible)
-            var room = Self.passLength - chosen.count
-            let rest = waiting.subtracting(chosen)
-            let from = visible.first ?? 0
-            for part in [from..<Int.max, 0..<from] {
-                for range in rest.rangeView(of: part) where room > 0 {
+            if !visible.isEmpty {
+                chosen = waiting.intersection(visible)
+            } else {
+                var room = Self.passLength
+                for range in waiting.rangeView where room > 0 {
                     let take = range.lowerBound..<min(range.upperBound, range.lowerBound + room)
                     chosen.insert(integersIn: take)
                     room -= take.count
@@ -252,6 +217,9 @@ final class HighlightService {
     /// The characters `doc` shows in each window it is on screen in.
     private func visibleText(of doc: Document) -> IndexSet {
         var visible = IndexSet()
+        let length = doc.storage.length
+        guard length > 0 else { return visible }
+        let rowHeight = max(1, Theme.lineMetrics().target)
         for manager in doc.storage.layoutManagers {
             for container in manager.textContainers {
                 guard let view = container.textView, view.window != nil else { continue }
@@ -259,10 +227,29 @@ final class HighlightService {
                                                      dy: -view.textContainerOrigin.y)
                 let glyphs = manager.glyphRange(forBoundingRectWithoutAdditionalLayout: rect,
                                                 in: container)
-                let characters = manager.characterRange(forGlyphRange: glyphs,
+                var characters = manager.characterRange(forGlyphRange: glyphs,
                                                         actualGlyphRange: nil)
+                if characters.length == 0 {
+                    // Non-contiguous layout may not have laid out a jumped-to region yet.
+                    // Estimate the visible character span from line height + LineIndex.
+                    let index = doc.lineIndex
+                    if index.lineCount > 0 {
+                        let firstLine = min(max(1, Int(floor(max(0, rect.minY) / rowHeight)) + 1), index.lineCount)
+                        let lastLine = min(max(firstLine, Int(ceil(max(0, rect.maxY) / rowHeight)) + 1), index.lineCount)
+                        let start = index.start(ofLine: firstLine)
+                        let end = lastLine < index.lineCount ? index.start(ofLine: lastLine + 1) : length
+                        if end > start {
+                            characters = NSRange(location: start, length: end - start)
+                        }
+                    }
+                }
                 if characters.length > 0 {
-                    visible.insert(integersIn: characters.location..<NSMaxRange(characters))
+                    let margin = 4096
+                    let lo = max(0, characters.location - margin)
+                    let hi = min(length, NSMaxRange(characters) + margin)
+                    if hi > lo {
+                        visible.insert(integersIn: lo..<hi)
+                    }
                 }
             }
         }

@@ -202,7 +202,7 @@ final class SyntaxHighlighter {
     /// Code longer than this is shown as plain text. Highlighting colours what
     /// an edit changed rather than the whole text, so the limit is what one
     /// parse of the whole may cost, not one pass.
-    static let maximumBytes = 2_000_000
+    static let maximumBytes = 4_000_000
 
     func discardParseTree() {
         if let previousTree { ts_tree_delete(previousTree) }

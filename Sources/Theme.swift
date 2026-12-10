@@ -32,12 +32,20 @@ enum Theme {
     }
     /// Paint the union once so an active row and a passing hover band never
     /// darken each other, including over alternating list-row backgrounds.
-    static func drawRowHighlights(in rects: [NSRect]) {
+    static func drawRowHighlights(in rects: [NSRect], alpha: CGFloat = 1) {
+        guard !rects.isEmpty, alpha > 0.005 else { return }
         let path = rowHighlightPath(in: rects)
-        editorBackground.setFill()
-        path.fill()
-        rowHighlightTint.setFill()
-        path.fill()
+        if alpha >= 0.995 {
+            editorBackground.setFill()
+            path.fill()
+            rowHighlightTint.setFill()
+            path.fill()
+        } else {
+            editorBackground.withAlphaComponent(editorBackground.alphaComponent * alpha).setFill()
+            path.fill()
+            rowHighlightTint.withAlphaComponent(rowHighlightTint.alphaComponent * alpha).setFill()
+            path.fill()
+        }
     }
     /// The palette being painted: the one settings.json named at launch, or
     /// the one `apply(_:)` switched to since.
@@ -322,7 +330,6 @@ enum Theme {
         // bounds the cache if future settings add configurable symbol sizes.
         cachedSymbols.removeAll()
         SidebarCellDrawing.invalidateCaches()
-        MarkdownLiveStyler.invalidateCaches()
     }
 
     static func paragraphStyle() -> NSParagraphStyle {
@@ -531,14 +538,29 @@ class FlatRowView: NSTableRowView {
         return (showsFrame && !holdsFrameBack) || showsPersistentSelection ? bounds : nil
     }
 
-    private var backgroundShapes: [NSRect] {
+    private var backgroundShapesAndAlpha: (shapes: [NSRect], alpha: CGFloat) {
         var shapes = [NSRect]()
-        if let selected = selectedBackgroundShape { shapes.append(selected) }
-        let hovered = RowHoverFollower.controlsBackground(in: self)
-            ? RowHoverFollower.backgroundShape(in: self)
-            : (isHoverHighlighted ? bounds : nil)
+        let hasSelected: Bool
+        if let selected = selectedBackgroundShape {
+            shapes.append(selected)
+            hasSelected = true
+        } else {
+            hasSelected = false
+        }
+        var hoverAlpha: CGFloat = 1
+        let hovered: NSRect?
+        if RowHoverFollower.controlsBackground(in: self) {
+            if let paint = RowHoverFollower.backgroundPaint(in: self) {
+                hovered = paint.rect
+                hoverAlpha = paint.alpha
+            } else {
+                hovered = nil
+            }
+        } else {
+            hovered = isHoverHighlighted ? bounds : nil
+        }
         if let hovered, !shapes.contains(hovered) { shapes.append(hovered) }
-        return shapes
+        return (shapes, hasSelected ? 1 : hoverAlpha)
     }
 
     override var isSelected: Bool {
@@ -571,7 +593,7 @@ class FlatRowView: NSTableRowView {
     /// piece of the shared moving band that crosses it, so no overlay has to
     /// tint the text to travel between lists.
     private func updateSelectionBackground() {
-        let shapes = backgroundShapes
+        let (shapes, alpha) = backgroundShapesAndAlpha
         let rect = shapes.map { $0.intersection(bounds) }
             .filter { !$0.isEmpty && !$0.isNull }
             .reduce(nil as NSRect?) { combined, piece in
@@ -583,7 +605,7 @@ class FlatRowView: NSTableRowView {
             for part in [background, tint] {
                 part.actions = ["frame": NSNull(), "bounds": NSNull(), "position": NSNull(),
                                 "hidden": NSNull(), "backgroundColor": NSNull(),
-                                "cornerRadius": NSNull(), "mask": NSNull()]
+                                "cornerRadius": NSNull(), "mask": NSNull(), "opacity": NSNull()]
             }
             background.zPosition = -1
             background.masksToBounds = true
@@ -592,7 +614,8 @@ class FlatRowView: NSTableRowView {
             selectionBackground = background
             selectionTint = tint
         }
-        selectionBackground?.isHidden = rect == nil
+        selectionBackground?.isHidden = rect == nil || alpha <= 0.005
+        selectionBackground?.opacity = Float(alpha)
         if let rect {
             selectionBackground?.frame = rect
             selectionBackground?.backgroundColor = Theme.editorBackground.cgColor
@@ -635,7 +658,8 @@ class FlatRowView: NSTableRowView {
         ground.setFill()
         bounds.fill()
         NSBezierPath(rect: bounds).addClip()
-        Theme.drawRowHighlights(in: backgroundShapes)
+        let (shapes, alpha) = backgroundShapesAndAlpha
+        Theme.drawRowHighlights(in: shapes, alpha: alpha)
     }
 
     /// Selection is already part of the shared background surface.

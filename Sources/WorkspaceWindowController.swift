@@ -129,9 +129,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
             guard let self, self.projects.indices.contains(index) else { return }
             self.pullProject(self.projects[index])
         }
-        sidebar.onReorderProjectRows = { [weak self] from, to in
-            self?.moveProject(from: from, to: to)
-        }
         sidebar.onCloseProjectRow = { [weak self] index in
             guard let self, self.projects.indices.contains(index) else { return }
             self.closeProject(self.projects[index])
@@ -139,7 +136,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         onProjectsChanged = { [weak self] in self?.refreshProjectTabs() }
         sidebar.fileTree.onOpenFile = { [weak self] url in self?.editor.open(url: url) }
         sidebar.fileTree.onGitHistory = { [weak self] url in self?.showFileHistory(for: url) }
-        sidebar.fileTree.onOpenInTerminal = { url in Self.openTerminal(at: url) }
         sidebar.fileTree.onFileSystemChanged = { [weak self] in
             self?.sidebar.refreshGitPanelIfLoaded()
             self?.refreshGit(requireFollowUp: true)
@@ -197,19 +193,37 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         sidebar.projectTitle.onBranchClick = { [weak self] in self?.sidebar.showGit() }
         let status = root.statusBar
         for (button, action) in [(status.openButton, #selector(openFolder(_:))),
-                                 (status.recentButton, #selector(showRecentProjects(_:))),
-                                 (status.windowButton, #selector(openNewWindow(_:))),
                                  (status.searchButton, #selector(toggleProjectSearch(_:))),
                                  (status.terminalButton, #selector(toggleProjectTerminal(_:)))] {
             button.target = self
             button.action = action
         }
-        status.terminalButton.contextMenu = { [weak self] in self?.externalTerminalMenu() }
         sidebar.onPanelChanged = { [weak status] panel in
             status?.searchButton.isOn = panel == .search
             status?.searchButton.setAccessibilityHelp(panel == .search ? "Back to Projects" : "Search Project")
         }
-        editor.onCaretPositionChanged = { [weak status] position in status?.showCaret(position) }
+        editor.onCaretPositionChanged = { [weak status] position in
+            status?.showCaret(position)
+            status?.showSymbol(position?.currentSymbol)
+        }
+        editor.onDocumentMetadataChanged = { [weak status] meta in status?.showMetadata(meta) }
+        status.gitBranchButton.target = self
+        status.gitBranchButton.action = #selector(showGit(_:))
+        status.filePathButton.target = self
+        status.filePathButton.action = #selector(revealActiveFileInTree(_:))
+        status.filePathButton.contextMenu = { [weak self] in self?.statusBarFilePathMenu() }
+        status.symbolButton.target = self
+        status.symbolButton.action = #selector(goToSymbol(_:))
+        status.wrapButton.target = self
+        status.wrapButton.action = #selector(toggleCodeWrapping(_:))
+        status.readOnlyButton.target = self
+        status.readOnlyButton.action = #selector(toggleReadOnly(_:))
+        status.encodingButton.target = self
+        status.encodingButton.action = #selector(showEncodingMenu(_:))
+        status.lineEndingButton.target = self
+        status.lineEndingButton.action = #selector(toggleLineEnding(_:))
+        status.languageButton.target = self
+        status.languageButton.action = #selector(showLanguageMenu(_:))
         editor.onTerminalVisibilityChanged = { [weak status] visible in status?.terminalButton.isOn = visible }
         editor.onOpenFolder = { [weak self] in self?.openFolder(nil) }
         editor.onWelcomeVisibilityChanged = { [weak self] _ in
@@ -231,12 +245,18 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         // The open tab's row is framed in the sidebar: the file's in the
         // tree, a diff's in the list it was opened from.
         editor.onActiveDocumentChanged = { [weak self] url in
-            guard let self, let url else { return }
+            guard let self else { return }
+            guard let url else {
+                self.root.statusBar.showFilePath(nil)
+                self.root.statusBar.showSymbol(nil)
+                return
+            }
             if self.diffStepPrefetches.values.contains(where: { $0.fromURL != url }) {
                 self.invalidateDiffPrefetches()
             }
             self.sidebar.showOpenTab(url, as: Self.openTab(for: url))
             self.refreshWindowTitle(activeFile: url)
+            self.updateStatusBarFilePath(for: url)
         }
     }
 
@@ -247,6 +267,92 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
     /// go: hovering a window in the switcher should say which project it holds,
     /// not which file happened to be open in it. A window opened on a single
     /// file has only that file to be named after.
+    private func updateStatusBarFilePath(for url: URL) {
+        let existingName = DocumentStore.shared.cachedDocument(for: url)?.displayName
+        let resolved = Self.statusBarFilePath(for: url, projectURL: projectURL, existingDisplayName: existingName)
+        root.statusBar.showFilePath(resolved.display, fullPath: resolved.fullPath)
+    }
+
+    static func statusBarFilePath(for url: URL, projectURL: URL?,
+                                  existingDisplayName: String? = nil) -> (display: String, fullPath: String?) {
+        if url.scheme == DocumentStore.diffScheme {
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let path = components?.queryItems?.first(where: { $0.name == "path" })?.value
+            let commit = components?.queryItems?.first(where: { $0.name == "commit" })?.value
+            let fullPath: String? = {
+                guard let path, !path.isEmpty else { return nil }
+                let directory = URL(fileURLWithPath: (url.path as NSString).deletingLastPathComponent)
+                return directory.appendingPathComponent(path).path
+            }()
+            if let path, !path.isEmpty {
+                let name = (path as NSString).lastPathComponent
+                if let commit, !commit.isEmpty {
+                    return ("\(name) @ \(commit)", fullPath)
+                }
+                return ("\(name) (diff)", fullPath)
+            }
+            if let existingDisplayName, !existingDisplayName.isEmpty {
+                return (existingDisplayName, fullPath)
+            }
+            return (DocumentStore.diffName(for: url), fullPath)
+        }
+        if url.scheme == DocumentStore.untitledScheme {
+            let name = (existingDisplayName?.isEmpty == false) ? existingDisplayName! : "Untitled"
+            return (name, nil)
+        }
+        guard url.isFileURL else {
+            let name = (existingDisplayName?.isEmpty == false) ? existingDisplayName! : url.lastPathComponent
+            return (name, nil)
+        }
+        if let rootURL = projectURL {
+            let rootPath = rootURL.standardizedFileURL.path
+            let filePath = url.standardizedFileURL.path
+            let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+            if filePath.hasPrefix(prefix) {
+                return (String(filePath.dropFirst(prefix.count)), url.path)
+            }
+        }
+        return (url.lastPathComponent, url.path)
+    }
+
+    @objc private func revealActiveFileInTree(_ sender: Any?) {
+        guard let url = editor.currentURL,
+              url.isFileURL || url.scheme == DocumentStore.diffScheme else { return }
+        root.showSidebar()
+        sidebar.showFiles()
+        sidebar.showOpenTab(url, as: Self.openTab(for: url))
+    }
+
+    private func statusBarFilePathMenu() -> NSMenu? {
+        guard let url = editor.currentURL, url.isFileURL else { return nil }
+        let menu = NSMenu()
+        let copyRel = NSMenuItem(title: "Copy Relative Path", action: #selector(copyActiveRelativePath(_:)), keyEquivalent: "")
+        copyRel.target = self
+        let copyAbs = NSMenuItem(title: "Copy Full Path", action: #selector(copyActiveAbsolutePath(_:)), keyEquivalent: "")
+        copyAbs.target = self
+        let reveal = NSMenuItem(title: "Reveal in File Tree", action: #selector(revealActiveFileInTree(_:)), keyEquivalent: "")
+        reveal.target = self
+        menu.items = [copyRel, copyAbs, .separator(), reveal]
+        return menu
+    }
+
+    @objc private func copyActiveRelativePath(_ sender: Any?) {
+        guard let url = editor.currentURL else { return }
+        let existingName = DocumentStore.shared.cachedDocument(for: url)?.displayName
+        let resolved = Self.statusBarFilePath(for: url, projectURL: projectURL, existingDisplayName: existingName)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(resolved.display, forType: .string)
+    }
+
+    @objc private func copyActiveAbsolutePath(_ sender: Any?) {
+        guard let url = editor.currentURL else { return }
+        let existingName = DocumentStore.shared.cachedDocument(for: url)?.displayName
+        let resolved = Self.statusBarFilePath(for: url, projectURL: projectURL, existingDisplayName: existingName)
+        guard let fullPath = resolved.fullPath else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(fullPath, forType: .string)
+    }
+
     private func refreshWindowTitle(activeFile: URL?) {
         let name = projectURL?.lastPathComponent
             ?? activeFile?.lastPathComponent
@@ -577,10 +683,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
             guard let self, self.projectURL == url else { return }
             let reloaded = DocumentStore.shared.reloadExternalChanges(
                 at: paths, observedAt: date)
-            // New/deleted files are not cached Documents, but still need an
-            // immediate tree refresh. Previously this happened only when an
-            // already-open buffer was reloaded, while Git Changes refreshed
-            // independently and appeared ahead of the tree.
             self.sidebar.fileTree.refresh(changedURLs: paths)
             self.sidebar.refreshGitPanelIfLoaded()
             self.refreshGit(requireFollowUp: true)
@@ -1115,7 +1217,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
     /// What follows a file reaching disk, whether a tab or a replace wrote it.
     private func fileWasWritten(_ url: URL) {
         invalidateDiffPrefetches()
-        // The file changed on disk, so its cached blame is stale.
         editor.invalidateBlame(for: url)
         // Saving settings.json applies the new display config immediately.
         if url.standardizedFileURL == Settings.fileURL.standardizedFileURL {
@@ -1148,8 +1249,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
     private func gitChanged() {
         invalidateDiffPrefetches()
         refreshGit(requireFollowUp: true)
-        // Committing rewrites authorship for the committed lines, and clears
-        // the gutter marks for everything it took.
         editor.invalidateBlame()
         editor.refreshGitLineChanges()
     }
@@ -1343,6 +1442,9 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
                     self.sidebar.setProjectTitle(
                         project: projectURL.lastPathComponent,
                         branch: status.isRepo ? status.branch : "")
+                    self.root.statusBar.showGitStatus(
+                        branch: status.isRepo ? status.branch : nil,
+                        changes: status.isRepo ? status.entries.count : 0)
                     // The row beside the tree says the same thing the title
                     // strip does, and hears it at the same moment.
                     self.noteSummary(branch: status.isRepo ? status.branch : "",
@@ -1379,10 +1481,9 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         return panel
     }()
     var recentProjectsPanelForTesting: RecentProjectsPanel { recentProjectsPanel }
-    /// Send the Recent Projects button's action with the test window's focus intact.
+    /// Open the Recent Projects panel with the test window's focus intact.
     func showRecentProjectsForTesting() {
-        let button = root.statusBar.recentButton
-        if let action = button.action { NSApp.sendAction(action, to: button.target, from: button) }
+        showRecentProjects(nil)
     }
 
     /// The panel goes away only for a window that holds no projects at all —
@@ -1397,11 +1498,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         root.setSidebarHidden(editor.showsWelcome && projects.isEmpty)
     }
 
-    @objc func openProjectInTerminal(_ sender: Any?) {
-        guard let projectURL else { return }
-        Self.openTerminal(at: projectURL)
-    }
-
     @objc func toggleProjectTerminal(_ sender: Any?) { editor.toggleTerminal() }
 
     @objc private func openNewWindow(_ sender: Any?) { (NSApp.delegate as? AppDelegate)?.newWindow(sender) }
@@ -1413,114 +1509,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         } else {
             findInFolder(sender)
         }
-    }
-
-    private func externalTerminalMenu() -> NSMenu {
-        let menu = NSMenu()
-        let heading = NSMenuItem(title: "External Terminal", action: nil, keyEquivalent: "")
-        heading.isEnabled = false
-        menu.addItem(heading)
-        let current = TerminalPreference.current()?.bundleID
-        for app in TerminalPreference.installed() {
-            let item = NSMenuItem(title: app.name, action: #selector(externalTerminalChosen(_:)),
-                                  keyEquivalent: "")
-            item.target = self
-            item.representedObject = app.bundleID
-            item.state = app.bundleID == current ? .on : .off
-            let icon = NSWorkspace.shared.icon(forFile: app.url.path)
-            icon.size = NSSize(width: 16, height: 16)
-            item.image = icon
-            menu.addItem(item)
-        }
-        return menu
-    }
-
-    @objc private func externalTerminalChosen(_ sender: NSMenuItem) {
-        if let bundleID = sender.representedObject as? String { TerminalPreference.choose(bundleID) }
-    }
-
-    /// Open an external terminal window at `directory`, as chosen in the
-    /// status bar's Terminal context menu.
-    ///
-    /// iTerm is asked by script for a window of its own: a folder opened
-    /// through `NSWorkspace` lets it reuse whatever window it already has. The
-    /// plain open stays as the fallback, for automation not permitted.
-    static func openTerminal(at directory: URL) {
-        guard let terminal = TerminalPreference.current() else { return }
-        func openFolder() {
-            NSWorkspace.shared.open([directory], withApplicationAt: terminal.url,
-                                    configuration: NSWorkspace.OpenConfiguration(),
-                                    completionHandler: nil)
-        }
-        // Every other terminal opens a shell in a folder handed to it.
-        guard terminal.bundleID == TerminalPreference.iTermID else {
-            openFolder()
-            return
-        }
-        let command = "cd " + shellQuoted(directory.path)
-        // Launching iTerm already opens a window; asking for another on top of
-        // that is what produced two. Only create one when it was running.
-        let reuseLaunchWindow = !isITermRunning
-        DispatchQueue.global(qos: .userInitiated).async {
-            guard !runITermScript(command: command,
-                                  reusingLaunchWindow: reuseLaunchWindow) else { return }
-            DispatchQueue.main.async { openFolder() }
-        }
-    }
-
-    static var isITermRunning: Bool {
-        !NSRunningApplication.runningApplications(
-            withBundleIdentifier: TerminalPreference.iTermID).isEmpty
-    }
-
-    /// Runs off the main thread: the reuse path waits for the launch window, and
-    /// AppleScript execution blocks its caller.
-    @discardableResult
-    static func runITermScript(command: String, reusingLaunchWindow: Bool) -> Bool {
-        guard NSWorkspace.shared.urlForApplication(
-                withBundleIdentifier: "com.googlecode.iterm2") != nil else { return false }
-        var error: NSDictionary?
-        NSAppleScript(source: iTermScript(command: command,
-                                          reusingLaunchWindow: reusingLaunchWindow))?
-            .executeAndReturnError(&error)
-        return error == nil
-    }
-
-    /// `reusingLaunchWindow` means iTerm is not running yet: the window its
-    /// launch opens is the one to use, so wait for it instead of adding a second.
-    static func iTermScript(command: String, reusingLaunchWindow: Bool) -> String {
-        let reuse = """
-              repeat 50 times
-                if (count of windows) > 0 then exit repeat
-                delay 0.1
-              end repeat
-              if (count of windows) > 0 then set targetWindow to current window
-            """
-        return """
-            tell application "iTerm"
-              activate
-              set targetWindow to missing value
-            \(reusingLaunchWindow ? reuse : "")
-              if targetWindow is missing value then
-                set targetWindow to (create window with default profile)
-              end if
-              tell current session of targetWindow
-                write text "\(appleScriptQuoted(command))"
-              end tell
-            end tell
-            """
-    }
-
-    /// Single-quote for the shell: everything inside is literal, and an embedded
-    /// quote is closed, escaped and reopened.
-    static func shellQuoted(_ path: String) -> String {
-        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    /// Escape for an AppleScript string literal.
-    static func appleScriptQuoted(_ text: String) -> String {
-        text.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
     // MARK: - Quick Open / Go to Line
@@ -1595,6 +1583,37 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         }
         panel.setQuery("")
         panel.setItems([])
+        panel.onDismiss = nil
+        panel.present(over: window)
+    }
+
+    @objc func goToSymbol(_ sender: Any?) {
+        guard let window, let doc = editor.activeDocument, !doc.isPreviewOnly else { return }
+        finishQuickOpen()
+        let symbols = SymbolOutline.extract(from: doc.text, languageSpec: doc.languageSpec)
+        let panel = ensurePalette()
+        panel.configure(placeholder: "Go to symbol in file",
+                        hint: "Type to filter · ↑↓ to choose · ↩ to jump · esc to dismiss")
+        func makeItems(_ list: [SymbolOutline.Symbol]) -> [PalettePanel.Item] {
+            list.map { sym in
+                let encoded = URL(string: "puzzle-symbol://\(sym.line):\(sym.column)")
+                return PalettePanel.Item(title: "\(sym.kind)  \(sym.name)",
+                                         detail: "Line \(sym.line)",
+                                         value: encoded)
+            }
+        }
+        panel.onQueryChanged = { [weak panel] query in
+            panel?.setItems(makeItems(SymbolOutline.filter(symbols, query: query)))
+        }
+        panel.onAccept = { [weak self, weak panel] item in
+            guard let self, let panel, let url = item?.value,
+                  let host = url.host, let line = Int(host) else { return }
+            let col = url.port ?? 1
+            panel.dismiss()
+            self.editor.jumpToLine(line, column: col)
+        }
+        panel.setQuery("")
+        panel.setItems(makeItems(symbols))
         panel.onDismiss = nil
         panel.present(over: window)
     }
@@ -1682,16 +1701,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// Reorder the strip. Which project is showing does not change: the order
-    /// is a convenience, not a switch.
-    func moveProject(from: Int, to: Int) {
-        guard projects.indices.contains(from), from != to else { return }
-        let destination = max(0, min(to, projects.count - 1))
-        let moved = projects.remove(at: from)
-        projects.insert(moved, at: destination)
-        refreshProjectTabs()
-    }
-
     /// Take a project out of this window.
     ///
     /// Closing the one being shown moves to a neighbour — the tabs of the
@@ -1767,6 +1776,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         sidebar.clearChanges(for: nil)
         sidebar.setDirectory(nil)
         sidebar.setProjectTitle(project: "", branch: "")
+        root.statusBar.showGitStatus(branch: nil, changes: 0)
         root.statusBar.setProjectAvailable(false)
         // Bumping the generation discards a refresh that is already in flight,
         // which would otherwise arrive and speak for a project that is no
@@ -1875,9 +1885,66 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    @objc func newFile(_ sender: Any?) { editor.newUntitledFile() }
     @objc func saveDocument(_ sender: Any?) { editor.save() }
-    @objc func formatDocument(_ sender: Any?) { editor.formatDocument() }
-    @objc func triggerCodeCompletion(_ sender: Any?) { editor.triggerCodeCompletion() }
+    @objc func saveDocumentAs(_ sender: Any?) { editor.saveAs() }
+    @objc func revertDocument(_ sender: Any?) {
+        if !editor.revertCurrentDocument() { NSSound.beep() }
+    }
+    @objc func toggleReadOnly(_ sender: Any?) { editor.toggleReadOnly() }
+
+    @objc private func toggleLineEnding(_ sender: Any?) {
+        guard let doc = editor.activeDocument, !doc.isReadOnly else { return }
+        editor.convertLineEnding(to: doc.lineEnding == .lf ? .crlf : .lf)
+    }
+
+    @objc private func showEncodingMenu(_ sender: NSView) {
+        let menu = NSMenu()
+        let gbk = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        let options: [(String, String.Encoding)] = [
+            ("UTF-8", .utf8),
+            ("GB18030 / GBK", gbk),
+            ("ISO-8859-1 (Latin-1)", .isoLatin1),
+            ("UTF-16", .utf16),
+        ]
+        for (title, enc) in options {
+            let item = NSMenuItem(title: "Reopen as \(title)", action: #selector(encodingChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = NSNumber(value: enc.rawValue)
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    @objc private func encodingChosen(_ sender: NSMenuItem) {
+        guard let raw = (sender.representedObject as? NSNumber)?.uintValue else { return }
+        if !editor.reopenWithEncoding(String.Encoding(rawValue: raw)) { NSSound.beep() }
+    }
+
+    @objc private func showLanguageMenu(_ sender: NSView) {
+        let menu = NSMenu()
+        let plain = NSMenuItem(title: "Plain Text", action: #selector(languageChosen(_:)), keyEquivalent: "")
+        plain.target = self
+        plain.representedObject = ""
+        plain.state = editor.activeDocument?.languageSpec == nil ? .on : .off
+        menu.addItem(plain)
+        menu.addItem(.separator())
+        for spec in SyntaxHighlighter.specs where spec.name != "markdown" {
+            let item = NSMenuItem(title: spec.display, action: #selector(languageChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = spec.name
+            item.state = editor.activeDocument?.languageSpec?.name == spec.name ? .on : .off
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    @objc private func languageChosen(_ sender: NSMenuItem) {
+        let name = sender.representedObject as? String ?? ""
+        let spec = name.isEmpty ? nil : SyntaxHighlighter.specs.first { $0.name == name }
+        editor.setLanguageSpec(spec)
+    }
     @objc func goToDefinition(_ sender: Any?) { editor.goToDefinition() }
     @objc func goToMatchingBracket(_ sender: Any?) { editor.goToMatchingBracket() }
     @objc func goBack(_ sender: Any?) { editor.goBack() }
@@ -1922,9 +1989,9 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         root.showSidebar(); sidebar.showGit(); root.preserveSidebarWidth()
     }
 
-    /// Open settings.json in this window's editor (creating it if needed).
+    /// Open the GUI Settings window.
     func openSettings() {
-        editor.open(url: Settings.shared.ensureFileExists())
+        SettingsWindowController.shared.show(relativeTo: window)
     }
 }
 
@@ -1948,11 +2015,19 @@ extension WorkspaceWindowController: NSMenuItemValidation {
             return !editor.isTerminalFocused && editor.canGoBack
         case #selector(goForward(_:)):
             return !editor.isTerminalFocused && editor.canGoForward
-        case #selector(formatDocument(_:)), #selector(triggerCodeCompletion(_:)),
-             #selector(goToDefinition(_:)), #selector(goToMatchingBracket(_:)):
+        case #selector(goToDefinition(_:)), #selector(goToMatchingBracket(_:)),
+             #selector(goToSymbol(_:)):
             return !isNonEditorTextInputFocused && editor.hasVisibleTextEditor
-        case #selector(openProjectInTerminal(_:)):
-            return projectURL != nil
+        case #selector(toggleReadOnly(_:)):
+            let doc = editor.activeDocument
+            menuItem.state = doc?.isUserReadOnly == true ? .on : .off
+            return doc != nil && doc?.isPreviewOnly == false && doc?.isUnsupported == false && doc?.isVirtual == false
+        case #selector(saveDocumentAs(_:)):
+            let doc = editor.activeDocument
+            return doc != nil && doc?.isPreviewOnly == false && doc?.isUnsupported == false && doc?.isVirtual == false
+        case #selector(revertDocument(_:)):
+            let doc = editor.activeDocument
+            return doc != nil && doc?.url.isFileURL == true && doc?.isPreviewOnly == false && doc?.isVirtual == false
         // The start page has no sidebar to put away.
         case #selector(toggleSidebar(_:)):
             return root.canToggleSidebar

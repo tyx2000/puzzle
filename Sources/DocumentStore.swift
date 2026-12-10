@@ -11,6 +11,19 @@ final class DocumentStore {
     private var order: [URL] = []
 
     static let diffScheme = "puzzle-diff"
+    static let untitledScheme = "puzzle-untitled"
+    private var nextUntitledNumber = 1
+
+    func makeUntitledDocument() -> Document {
+        let number = nextUntitledNumber
+        nextUntitledNumber += 1
+        let url = URL(string: "\(Self.untitledScheme)://buffer/\(number)")!
+        let title = number == 1 ? "Untitled" : "Untitled \(number)"
+        let doc = Document(untitledURL: url, displayName: title)
+        docs[url] = doc
+        touch(url)
+        return doc
+    }
 
     /// How many file buffers to keep in memory at once.
     ///
@@ -201,7 +214,7 @@ final class DocumentStore {
             guard docs.count > maxCachedDocuments || cachedBytes > maxCachedBytes else { break }
             guard url != protectedURL else { continue }
             guard let doc = docs[url] else { continue }
-            guard !doc.isModified else { continue }
+            guard !doc.isModified, !doc.isUntitled else { continue }
             guard !doc.isVirtual || isRegenerable(url) else { continue }
             guard doc.storage.layoutManagers.isEmpty else { continue }
             HighlightService.shared.cancelPending(for: url)
@@ -307,7 +320,7 @@ final class DocumentStore {
     /// retain their URLs and transparently reload these documents when selected.
     func releaseTransientMemory() {
         for (url, doc) in docs {
-            guard !doc.isModified, doc.storage.layoutManagers.isEmpty,
+            guard !doc.isModified, !doc.isUntitled, doc.storage.layoutManagers.isEmpty,
                   !doc.isVirtual || isRegenerable(url) else { continue }
             HighlightService.shared.cancelPending(for: url)
             docs.removeValue(forKey: url)

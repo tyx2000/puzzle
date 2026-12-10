@@ -30,7 +30,6 @@ final class SidebarViewController: NSViewController {
     /// A project row was chosen, or its ✕ was clicked.
     var onSelectProjectRow: ((Int) -> Void)?
     var onCloseProjectRow: ((Int) -> Void)?
-    var onReorderProjectRows: ((Int, Int) -> Void)?
     /// The Git mark on a project row was clicked: pull that project.
     var onPullProjectRow: ((Int) -> Void)?
     // Search and Git each own an outline/table view, scroll view, controls and
@@ -138,9 +137,6 @@ final class SidebarViewController: NSViewController {
         // Git panel's own History tab.
         projectsPanel.history.onOpenCommitDiff = { [weak self] commit, file, directory in
             self?.onGitCommitDiff?(commit, file, directory)
-        }
-        projectsPanel.onReorder = { [weak self] from, to in
-            self?.onReorderProjectRows?(from, to)
         }
         mount(projectsPanel)
         showFiles()
@@ -315,6 +311,7 @@ final class SidebarViewController: NSViewController {
         fileTree.refreshAppearance()
         searchController?.refreshFonts()
         gitController?.refreshFonts()
+        projectsPanel.refreshAppearance()
         projectsPanel.changes.refreshFonts()
         projectsPanel.history.refreshFonts()
     }
@@ -328,7 +325,11 @@ final class SidebarViewController: NSViewController {
 
     private func reveal(_ vc: NSViewController) {
         for other in mountedControllers {
-            other.view.isHidden = (other !== vc)
+            let hiding = (other !== vc)
+            if hiding, other === projectsPanel {
+                projectsPanel.resetHover()
+            }
+            other.view.isHidden = hiding
         }
     }
 
