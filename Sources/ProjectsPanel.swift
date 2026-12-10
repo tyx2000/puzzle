@@ -558,7 +558,16 @@ final class ProjectTabBar: NSView {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    func reload(items: [TabItem]) {
+    func reload(items: [TabItem], animated: Bool = false) {
+        let shouldAnimate = animated && window?.isVisible == true
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && bounds.width > 1
+        var previousFrames: [String: NSRect] = [:]
+        if shouldAnimate {
+            for (i, item) in self.items.enumerated() where pills.indices.contains(i) {
+                previousFrames[item.path] = pills[i].frame
+            }
+        }
         let identityChanged = items.map(\.path) != self.items.map(\.path)
         self.items = items
         while pills.count > items.count {
@@ -581,7 +590,49 @@ final class ProjectTabBar: NSView {
         }
         needsLayout = true
         layoutPills()
+        if shouldAnimate, identityChanged {
+            animatePillReflow(from: previousFrames)
+        }
         needsDisplay = true
+    }
+
+    private func animatePillReflow(from previousFrames: [String: NSRect]) {
+        let timing = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
+        let duration: CFTimeInterval = 0.20
+        for (i, item) in items.enumerated() where pills.indices.contains(i) {
+            let pill = pills[i]
+            pill.wantsLayer = true
+            guard let layer = pill.layer else { continue }
+            layer.removeAnimation(forKey: "projectTabReflow")
+            layer.removeAnimation(forKey: "projectTabFade")
+            if let oldFrame = previousFrames[item.path] {
+                let dx = oldFrame.minX - pill.frame.minX
+                let dy = oldFrame.minY - pill.frame.minY
+                if abs(dx) > 0.5 || abs(dy) > 0.5 {
+                    let move = CABasicAnimation(keyPath: "transform")
+                    move.fromValue = CATransform3DMakeTranslation(dx, dy, 0)
+                    move.toValue = CATransform3DIdentity
+                    move.duration = duration
+                    move.timingFunction = timing
+                    layer.add(move, forKey: "projectTabReflow")
+                }
+            } else {
+                // Returned from collapsed active project: subtle rise + fade in.
+                let rise = CABasicAnimation(keyPath: "transform")
+                rise.fromValue = CATransform3DMakeTranslation(0, 6, 0)
+                rise.toValue = CATransform3DIdentity
+                rise.duration = duration
+                rise.timingFunction = timing
+                layer.add(rise, forKey: "projectTabReflow")
+
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0.0
+                fade.toValue = 1.0
+                fade.duration = duration
+                fade.timingFunction = timing
+                layer.add(fade, forKey: "projectTabFade")
+            }
+        }
     }
 
     func resetHover() {
@@ -1318,6 +1369,30 @@ final class ProjectsPanelViewController: NSViewController {
     private var projects: [(name: String, branch: String, user: String,
                             changes: Int, path: String)] = []
     private var activeIndex: Int?
+    private var activeProjectPath: String?
+    private var hasConfiguredOnce = false
+    private var transitionGeneration = 0
+    private var closingOverlay: NSView?
+
+    /// Duration of project open/collapse transitions.
+    static let transitionDuration: CFTimeInterval = 0.20
+    private(set) var lastTransitionForTesting: String?
+
+    /// Non-interactive bitmap snapshot overlay used for smooth collapse fade-out.
+    private final class CollapseSnapshotView: NSView {
+        private let image: CGImage
+        init(image: CGImage, frame: NSRect) {
+            self.image = image
+            super.init(frame: frame)
+            wantsLayer = true
+            setAccessibilityElement(false)
+        }
+        required init?(coder: NSCoder) { fatalError("not used") }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func draw(_ dirtyRect: NSRect) {
+            NSGraphicsContext.current?.cgContext.draw(image, in: bounds)
+        }
+    }
 
     init(fileTree: FileTreeViewController) {
         self.fileTree = fileTree
@@ -1327,6 +1402,7 @@ final class ProjectsPanelViewController: NSViewController {
 
     override func viewDidDisappear() {
         super.viewDidDisappear()
+        clearClosingOverlay()
         resetHover()
     }
 
@@ -1418,9 +1494,23 @@ final class ProjectsPanelViewController: NSViewController {
                                changes: Int, path: String)],
                    active: Int?) {
         _ = view
+        let previousActivePath = activeProjectPath
         self.projects = projects
         let validActive = active.flatMap { projects.indices.contains($0) ? $0 : nil }
+        let nextActivePath = validActive.map { projects[$0].path }
+        let activeChanged = hasConfiguredOnce && previousActivePath != nextActivePath
+        let canAnimate = activeChanged && view.window?.isVisible == true
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        // Capture a snapshot of the outgoing expanded area before tearing it down on collapse.
+        var collapseSnapshot: (image: CGImage, frame: NSRect)?
+        if canAnimate, previousActivePath != nil, nextActivePath == nil {
+            collapseSnapshot = captureExpandedSnapshot()
+        }
+
         self.activeIndex = validActive
+        self.activeProjectPath = nextActivePath
+        self.hasConfiguredOnce = true
 
         var tabItems: [ProjectTabBar.TabItem] = []
         for (index, project) in projects.enumerated() where index != validActive {
@@ -1431,7 +1521,7 @@ final class ProjectsPanelViewController: NSViewController {
                 changes: project.changes,
                 path: project.path))
         }
-        projectTabBar.reload(items: tabItems)
+        projectTabBar.reload(items: tabItems, animated: canAnimate)
 
         if let validActive {
             let project = projects[validActive]
@@ -1459,6 +1549,102 @@ final class ProjectsPanelViewController: NSViewController {
         // right column with, and nothing to put in it.
         showRegions(forRepository: validActive.map { !projects[$0].branch.isEmpty })
         layOut(hasTabs: !tabItems.isEmpty, hasActive: validActive != nil)
+
+        if activeChanged {
+            if nextActivePath != nil {
+                clearClosingOverlay()
+                lastTransitionForTesting = canAnimate ? "open" : "open-instant"
+                if canAnimate { animateOpenExpanded() }
+            } else {
+                lastTransitionForTesting = canAnimate ? "collapse" : "collapse-instant"
+                if let collapseSnapshot {
+                    animateCollapseOverlay(image: collapseSnapshot.image, frame: collapseSnapshot.frame)
+                }
+            }
+        }
+    }
+
+    private func captureExpandedSnapshot() -> (image: CGImage, frame: NSRect)? {
+        guard stack.arrangedSubviews.contains(activeRow) else { return nil }
+        let rowFrame = activeRow.convert(activeRow.bounds, to: view)
+        let colFrame = columns.convert(columns.bounds, to: view)
+        let union = rowFrame.union(colFrame).intersection(view.bounds)
+        guard union.width > 1, union.height > 1,
+              let rep = view.bitmapImageRepForCachingDisplay(in: union) else { return nil }
+        view.cacheDisplay(in: union, to: rep)
+        guard let image = rep.cgImage else { return nil }
+        return (image, union)
+    }
+
+    private func clearClosingOverlay() {
+        transitionGeneration += 1
+        closingOverlay?.layer?.removeAllAnimations()
+        closingOverlay?.removeFromSuperview()
+        closingOverlay = nil
+    }
+
+    private func animateOpenExpanded() {
+        let timing = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
+        let duration = Self.transitionDuration
+        for (target, offsetY) in [(activeRow as NSView, CGFloat(6)), (columns as NSView, CGFloat(10))] {
+            target.wantsLayer = true
+            guard let layer = target.layer else { continue }
+            layer.removeAnimation(forKey: "projectOpenFade")
+            layer.removeAnimation(forKey: "projectOpenSlide")
+
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.0
+            fade.toValue = 1.0
+            fade.duration = duration
+            fade.timingFunction = timing
+            layer.add(fade, forKey: "projectOpenFade")
+
+            let slide = CABasicAnimation(keyPath: "transform")
+            // Non-flipped stack: +Y shifts slightly upward toward the tab bar, then settles down into place.
+            slide.fromValue = CATransform3DMakeTranslation(0, offsetY, 0)
+            slide.toValue = CATransform3DIdentity
+            slide.duration = duration
+            slide.timingFunction = timing
+            layer.add(slide, forKey: "projectOpenSlide")
+        }
+    }
+
+    private func animateCollapseOverlay(image: CGImage, frame: NSRect) {
+        clearClosingOverlay()
+        let generation = transitionGeneration
+        let overlay = CollapseSnapshotView(image: image, frame: frame)
+        view.addSubview(overlay, positioned: .above, relativeTo: stack)
+        closingOverlay = overlay
+
+        let timing = CAMediaTimingFunction(controlPoints: 0.4, 0, 1, 1)
+        let duration = Self.transitionDuration * 0.9
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self, weak overlay] in
+            guard let self, self.transitionGeneration == generation else { return }
+            overlay?.removeFromSuperview()
+            if self.closingOverlay === overlay { self.closingOverlay = nil }
+        }
+        if let layer = overlay.layer {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 1.0
+            fade.toValue = 0.0
+            fade.duration = duration
+            fade.timingFunction = timing
+            fade.fillMode = .forwards
+            fade.isRemovedOnCompletion = false
+            layer.add(fade, forKey: "projectCollapseFade")
+
+            let slide = CABasicAnimation(keyPath: "transform")
+            // Non-flipped root: +Y lifts gently upward toward the tab bar as it fades out.
+            slide.fromValue = CATransform3DIdentity
+            slide.toValue = CATransform3DMakeTranslation(0, 10, 0)
+            slide.duration = duration
+            slide.timingFunction = timing
+            slide.fillMode = .forwards
+            slide.isRemovedOnCompletion = false
+            layer.add(slide, forKey: "projectCollapseSlide")
+        }
+        CATransaction.commit()
     }
 
     private func layOut(hasTabs: Bool, hasActive: Bool) {

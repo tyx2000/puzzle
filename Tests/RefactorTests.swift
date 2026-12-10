@@ -406,6 +406,8 @@ struct RefactorTests {
         // 1. All inactive: shown in wrapping horizontal ProjectTabBar, no activeRow below.
         panel.configure(projects: sampleProjects, active: nil)
         panel.view.layoutSubtreeIfNeeded()
+        try expect(panel.lastTransitionForTesting == nil,
+                   "Initial configure must not trigger open/collapse transition")
         try expect(panel.isTabBarShownForTesting, "Tab bar must be visible when inactive projects exist")
         try expect(panel.activeRowForTesting == nil, "No active row should be shown when active is nil")
         try expect(panel.tabBarForTesting.projectIndicesForTesting == [0, 1, 2],
@@ -421,6 +423,8 @@ struct RefactorTests {
         // 2. Activate project 1: removed from tabs, expanded below with activeRow + Git columns.
         panel.configure(projects: sampleProjects, active: 1)
         panel.view.layoutSubtreeIfNeeded()
+        try expect(panel.lastTransitionForTesting == "open-instant",
+                   "Opening a project offscreen should record open-instant transition, got \(String(describing: panel.lastTransitionForTesting))")
         try expect(panel.isTabBarShownForTesting, "Tab bar remains visible for remaining inactive projects")
         try expect(panel.tabBarForTesting.projectIndicesForTesting == [0, 2],
                    "Active project (index 1) must be removed from top tabs")
@@ -451,6 +455,8 @@ struct RefactorTests {
         // 5. Collapsing back (active = nil) returns project 1 into the top tabs.
         panel.configure(projects: sampleProjects, active: nil)
         panel.view.layoutSubtreeIfNeeded()
+        try expect(panel.lastTransitionForTesting == "collapse-instant",
+                   "Collapsing a project offscreen should record collapse-instant transition, got \(String(describing: panel.lastTransitionForTesting))")
         try expect(panel.tabBarForTesting.projectIndicesForTesting == [0, 1, 2],
                    "Collapsed project must return to top tabs")
         try expect(panel.activeRowForTesting == nil,
