@@ -485,10 +485,12 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     private func drawFoldRangeMarkers(in rect: NSRect) {
         let markers = foldRangeMarkers(in: rect)
         guard !markers.isEmpty else { return }
-        Theme.foldRangeBadgeFill.setFill()
+        let fill = Theme.foldRangeBadgeFill
         let ink = Theme.foldRangeBadgeInk
         for marker in markers {
             let box = marker.bounds
+            // Drawing the previous title leaves its ink as the current fill.
+            fill.setFill()
             Theme.rowHighlightPath(in: box).fill()
             let size = marker.label.textSize
             (marker.label.title as NSString).draw(

@@ -20,6 +20,7 @@ struct RefactorTests {
     static func main() {
         _ = NSApplication.shared
         do {
+            try testFoldRangeBadgesKeepTheirInkVisible()
             try testHoverNoFlight()
             try testReadOnlyMarkdownPreview()
             try testLargeFilePagedViewer()
@@ -27,11 +28,71 @@ struct RefactorTests {
             try testReadOnlyAutoSaveAndDocumentControls()
             try testMenubarStatusBarAndSettingsGUI()
             try testProjectTabBarAndActivePanel()
-            print("ALL 7 REFACTOR TEST SUITES PASSED")
+            print("ALL 8 REFACTOR TEST SUITES PASSED")
         } catch {
             fputs("TEST FAILED: \(error)\n", stderr)
             exit(1)
         }
+    }
+
+    static func testFoldRangeBadgesKeepTheirInkVisible() throws {
+        let source = """
+        int first(void) {
+            return 0;
+        }
+        int second(int a, int b, int c, int d, int e, int f, int g, uint16_t expected_value) {
+            return expected_value;
+        }
+        """
+        let storage = NSTextStorage(string: source, attributes: Theme.textAttributes(color: Theme.foreground))
+        let layout = FoldingLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 290, height: 220))
+        container.widthTracksTextView = false
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        let bounds = NSRect(x: 0, y: 0, width: 400, height: 220)
+        let text = PuzzleTextView(frame: bounds, textContainer: container)
+        text.updateCodeBlocks(CodeBlockAnalyzer.analyze(source, language: "c"), resetFolds: true)
+        text.foldAllCodeBlocks(nil)
+        layout.ensureLayout(for: container)
+        let markers = text.foldRangeMarkers(in: bounds)
+        try expect(markers.map { $0.label.title } == ["2～3", "5～6"],
+                   "Expected a badge for each folded range, including the wrapped opener")
+
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(bounds.width),
+                                            pixelsHigh: Int(bounds.height), bitsPerSample: 8,
+                                            samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap)?.cgContext,
+              let fill = Theme.foldRangeBadgeFill.usingColorSpace(.sRGB),
+              let ink = Theme.foldRangeBadgeInk.usingColorSpace(.sRGB) else {
+            throw Failure(description: "Could not prepare the fold badge bitmap")
+        }
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        context.translateBy(x: 0, y: bounds.height)
+        context.scaleBy(x: 1, y: -1)
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+        text.draw(bounds)
+
+        func pixelMatches(_ x: Int, _ y: Int, color: NSColor) -> Bool {
+            guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+            return abs(pixel.redComponent - color.redComponent) < 0.06
+                && abs(pixel.greenComponent - color.greenComponent) < 0.06
+                && abs(pixel.blueComponent - color.blueComponent) < 0.06
+        }
+        for marker in markers {
+            let box = marker.bounds
+            try expect(pixelMatches(Int(box.minX) + 4, Int(box.midY), color: fill),
+                       "Fold badge \(marker.label.title) was filled with the wrong color")
+            let showsInk = (Int(box.minY) + 3..<Int(box.maxY) - 3).contains { y in
+                (Int(box.minX) + 7..<Int(box.maxX) - 7).contains { x in
+                    pixelMatches(x, y, color: ink)
+                }
+            }
+            try expect(showsInk, "Fold badge \(marker.label.title) did not render its line numbers")
+        }
+        print("  [PASS] testFoldRangeBadgesKeepTheirInkVisible")
     }
 
     static func testHoverNoFlight() throws {
