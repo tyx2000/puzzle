@@ -581,6 +581,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let viewMenuItem = NSMenuItem()
         mainMenu.addItem(viewMenuItem)
         let viewMenu = NSMenu(title: "View")
+        command("Split Editor Right", #selector(WorkspaceWindowController.splitEditorRight(_:)),
+                "\\", [.command], in: viewMenu)
+        command("Focus Previous Editor Column", #selector(WorkspaceWindowController.focusPreviousColumn(_:)),
+                "\u{F702}", [.command, .option, .shift], in: viewMenu)
+        command("Focus Next Editor Column", #selector(WorkspaceWindowController.focusNextColumn(_:)),
+                "\u{F703}", [.command, .option, .shift], in: viewMenu)
+        command("Merge Editor Column", #selector(WorkspaceWindowController.mergeEditorColumn(_:)), in: viewMenu)
+        viewMenu.addItem(.separator())
         command("Soft Wrap Code", #selector(WorkspaceWindowController.toggleCodeWrapping(_:)),
                 "z", [.option], in: viewMenu)
         let foldingItem = NSMenuItem(title: "Code Folding", action: nil, keyEquivalent: "")

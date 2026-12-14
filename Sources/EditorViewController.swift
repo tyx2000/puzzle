@@ -1,8 +1,7 @@
 import AppKit
 
-/// Container for the editor's single pane and the welcome screen behind it.
-/// The pane owns the tab strip; buffers come from DocumentStore.
-final class EditorViewController: NSViewController {
+/// Each editor column owns its tabs and layout. DocumentStore owns the buffers.
+final class EditorViewController: NSViewController, NSSplitViewDelegate {
     var onDocumentSaved: ((URL) -> Void)?
     var onOpenSettings: (() -> Void)?
     var onActiveDocumentChanged: ((URL?) -> Void)?
@@ -22,6 +21,14 @@ final class EditorViewController: NSViewController {
     var onOpenChecked: (([URL]) -> Void)?
 
     private var pane: EditorPaneViewController!
+    private var panes: [EditorPaneViewController] = []
+    private let editorSplit = PuzzleSplitView()
+    private static let minimumColumnWidth: CGFloat = 240
+    private var updatingColumns = false
+    private var mouseDownMonitor: Any?
+    private var columnDividers: [SplitDividerHandleView] = []
+    private var columnDividerConstraints: [NSLayoutConstraint] = []
+    private var columnDragStartPosition: CGFloat = 0
     /// Made when it is shown and let go when it is not: a window with a
     /// project never shows it, yet kept a page of rows that it rebuilt on
     /// every change to the recent projects.
@@ -43,18 +50,18 @@ final class EditorViewController: NSViewController {
     private(set) var activeTerminal: ProjectTerminalView?
 
     var currentURL: URL? { pane?.currentURL }
-    var openURLs: [URL] { pane?.openURLs ?? [] }
+    var openURLs: [URL] { panes.flatMap(\.openURLs) }
 
     func setTabRowHeight(_ height: CGFloat) {
         tabRowHeight = height
-        pane?.setTabRowHeight(height)
+        panes.forEach { $0.setTabRowHeight(height) }
     }
 
     /// Where the first tab starts: after the traffic lights and the sidebar's
     /// toggle while the sidebar is away, which leaves the editor under them.
     func setTabLeadingInset(_ inset: CGFloat) {
         tabLeadingInset = inset
-        pane?.setTabLeadingInset(inset)
+        updateColumnInsets()
     }
 
     override func loadView() {
@@ -67,9 +74,11 @@ final class EditorViewController: NSViewController {
         terminalHeight = terminalHost.heightAnchor.constraint(equalToConstant: 0)
         terminalHeight.priority = .defaultHigh
 
-        let pane = makePane()
-        pane.view.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(pane.view)
+        editorSplit.isVertical = true
+        editorSplit.dividerStyle = .thin
+        editorSplit.delegate = self
+        editorSplit.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(editorSplit)
 
         emptyHints.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(emptyHints)
@@ -91,10 +100,10 @@ final class EditorViewController: NSViewController {
         container.addSubview(terminalDivider)
 
         NSLayoutConstraint.activate([
-            pane.view.topAnchor.constraint(equalTo: container.topAnchor),
-            pane.view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            pane.view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            pane.view.bottomAnchor.constraint(equalTo: terminalHost.topAnchor),
+            editorSplit.topAnchor.constraint(equalTo: container.topAnchor),
+            editorSplit.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            editorSplit.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            editorSplit.bottomAnchor.constraint(equalTo: terminalHost.topAnchor),
             emptyHints.topAnchor.constraint(equalTo: container.topAnchor),
             emptyHints.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             emptyHints.trailingAnchor.constraint(equalTo: container.trailingAnchor),
@@ -111,11 +120,53 @@ final class EditorViewController: NSViewController {
             terminalDivider.heightAnchor.constraint(equalToConstant: SplitDividerHandleView.hitWidth),
         ])
         self.view = container
+        pane = addPane(at: 0)
+        pane.isActivePane = true
         updatePlaceholder()
+        installMouseDownMonitor()
+    }
+
+    deinit {
+        removeMouseDownMonitor()
+    }
+
+    private func installMouseDownMonitor() {
+        guard mouseDownMonitor == nil else { return }
+        mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
+            [weak self] event in
+            if let self, let window = self.view.window, event.window === window {
+                self.activatePane(atWindowPoint: event.locationInWindow)
+            }
+            return event
+        }
+    }
+
+    private func removeMouseDownMonitor() {
+        if let monitor = mouseDownMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseDownMonitor = nil
+        }
+    }
+
+    @discardableResult
+    func activatePane(atWindowPoint point: NSPoint) -> Bool {
+        guard panes.count > 1, let contentView = view.window?.contentView else {
+            return false
+        }
+        let hitPoint = contentView.superview?.convert(point, from: nil) ?? point
+        guard let hitView = contentView.hitTest(hitPoint) else { return false }
+        guard let target = panes.first(where: { !$0.view.isHidden && hitView.isDescendant(of: $0.view) }) else {
+            return false
+        }
+        if target !== pane {
+            setActivePane(target)
+        }
+        return true
     }
 
     /// Read-only access for the test harnesses.
     var activePaneForTesting: EditorPaneViewController? { pane }
+    var panesForTesting: [EditorPaneViewController] { panes }
     func clickSettingsGearForTesting() { onOpenSettings?() }
 
     // MARK: - The pane
@@ -124,7 +175,7 @@ final class EditorViewController: NSViewController {
     /// ask.
     var repositoryRoot: URL? {
         didSet {
-            pane?.repositoryRoot = repositoryRoot
+            panes.forEach { $0.repositoryRoot = repositoryRoot }
             if oldValue != repositoryRoot { hideTerminal() }
         }
     }
@@ -192,43 +243,62 @@ final class EditorViewController: NSViewController {
     }
 
     /// Blame is keyed by file and line; a commit or checkout invalidates it.
-    func refreshGitLineChanges() { pane?.refreshGitLineChanges() }
+    func refreshGitLineChanges() { panes.forEach { $0.refreshGitLineChanges() } }
 
     /// Redraw the tabs' saved and unsaved marks after a write made elsewhere.
-    func reloadTabs() { pane?.reloadTabs() }
+    func reloadTabs() { panes.forEach { $0.reloadTabs() } }
 
     func invalidateBlame(for url: URL? = nil) {
-        pane?.invalidateBlame(for: url)
+        panes.forEach { $0.invalidateBlame(for: url) }
     }
 
-    private func makePane() -> EditorPaneViewController {
+    private func addPane(at index: Int) -> EditorPaneViewController {
         let pane = EditorPaneViewController()
         pane.setTabRowHeight(tabRowHeight)
-        pane.setTabLeadingInset(tabLeadingInset)
         pane.repositoryRoot = repositoryRoot
         pane.fileHistoryProvider = { [weak self] url in self?.fileHistories[url] }
+        pane.onEditorFocus = { [weak self, weak pane] in
+            if let pane { self?.setActivePane(pane) }
+        }
         pane.onDocumentSaved = { [weak self] url in
             guard let self else { return }
-            self.pane?.reloadTabs()
+            self.reloadTabs()
             self.onDocumentSaved?(url)
         }
         pane.onDocumentEdited = { [weak self] in
-            self?.pane?.reloadTabs()
+            self?.reloadTabs()
         }
-        pane.onActiveDocumentChanged = { [weak self] url in
+        pane.onSharedBufferEdited = { [weak self, weak pane] document in
             guard let self else { return }
-            self.onActiveDocumentChanged?(url)
+            for column in self.panes where column !== pane { column.sharedBufferDidEdit(document) }
+        }
+        pane.onActiveDocumentChanged = { [weak self, weak pane] url in
+            guard let self, let pane else { return }
+            if self.pane === pane { self.onActiveDocumentChanged?(url) }
             self.updatePlaceholder()
         }
-        pane.onCaretPositionChanged = { [weak self] in self?.onCaretPositionChanged?($0) }
-        pane.onDocumentMetadataChanged = { [weak self] in self?.onDocumentMetadataChanged?($0) }
-        pane.onStepPastDiff = { [weak self] url, forward in
-            self?.onStepPastDiff?(url, forward)
+        pane.onCaretPositionChanged = { [weak self, weak pane] position in
+            guard let self, let pane, self.pane === pane else { return }
+            self.onCaretPositionChanged?(position)
         }
-        pane.onDiffChangeChanged = { [weak self] url, index, count in
-            self?.onDiffChangeChanged?(url, index, count)
+        pane.onDocumentMetadataChanged = { [weak self, weak pane] metadata in
+            guard let self, let pane, self.pane === pane else { return }
+            self.onDocumentMetadataChanged?(metadata)
         }
-        pane.onEmptied = { [weak self] _ in self?.updatePlaceholder() }
+        pane.onStepPastDiff = { [weak self, weak pane] url, forward in
+            guard let self, let pane else { return }
+            self.setActivePane(pane)
+            self.onStepPastDiff?(url, forward)
+        }
+        pane.onDiffChangeChanged = { [weak self, weak pane] url, index, count in
+            guard let self, let pane, self.pane === pane else { return }
+            self.onDiffChangeChanged?(url, index, count)
+        }
+        pane.onEmptied = { [weak self] emptied in
+            guard let self else { return }
+            if !self.updatingColumns && self.panes.count > 1 { self.removePane(emptied) }
+            self.updatePlaceholder()
+        }
         pane.onTabOpened = { [weak pane] url in
             guard let pane else { return }
             DocumentStore.shared.registerOpen(url, owner: pane)
@@ -236,29 +306,221 @@ final class EditorViewController: NSViewController {
         pane.onTabClosed = { [weak self, weak pane] url in
             guard let pane else { return }
             DocumentStore.shared.unregisterOpen(url, owner: pane)
-            self?.fileHistories.removeValue(forKey: url)
+            if let self, !self.openURLs.contains(url) { self.fileHistories.removeValue(forKey: url) }
+        }
+        pane.canSplitRight = { [weak self, weak pane] in
+            guard let self, let pane else { return false }
+            return pane.currentURL?.isFileURL == true && self.hasRoomForAnotherColumn
+        }
+        pane.onSplitRight = { [weak self, weak pane] in
+            guard let self, let pane else { return }
+            self.setActivePane(pane)
+            self.splitEditor()
         }
         addChild(pane)
-        pane.isActivePane = true
-        self.pane = pane
+        panes.insert(pane, at: index)
+        editorSplit.insertArrangedSubview(pane.view, at: index)
+        updateColumnInsets()
+        rebuildColumnDividers()
         return pane
+    }
+
+    private func setActivePane(_ next: EditorPaneViewController) {
+        guard pane !== next, panes.contains(next) else { return }
+        pane?.autosaveIfNeeded()
+        pane?.isActivePane = false
+        pane = next
+        next.isActivePane = true
+        onActiveDocumentChanged?(next.currentURL)
+        next.publishStatus()
+    }
+
+    private func updateColumnInsets() {
+        for (index, pane) in panes.enumerated() {
+            pane.setTabLeadingInset(index == 0 ? tabLeadingInset : 0)
+            pane.setColumnAppearance(isRightmost: index == panes.count - 1,
+                                     showsFocus: panes.count > 1)
+        }
+    }
+
+    private func removePane(_ removed: EditorPaneViewController) {
+        guard panes.count > 1, let index = panes.firstIndex(of: removed) else { return }
+        let wasActive = pane === removed
+        removed.prepareForClose()
+        panes.remove(at: index)
+        editorSplit.removeArrangedSubview(removed.view)
+        removed.view.removeFromSuperview()
+        removed.removeFromParent()
+        if wasActive {
+            let next = panes[min(index, panes.count - 1)]
+            setActivePane(next)
+            next.focusTextArea()
+        }
+        updateColumnInsets()
+        rebuildColumnDividers()
+        balanceColumnWidths()
+    }
+
+    private var hasRoomForAnotherColumn: Bool {
+        editorSplit.bounds.width >= CGFloat(panes.count + 1) * Self.minimumColumnWidth
+            + CGFloat(panes.count) * editorSplit.dividerThickness
+    }
+
+    var canSplitEditor: Bool {
+        pane?.currentURL?.isFileURL == true && hasRoomForAnotherColumn
+    }
+
+    var hasMultipleColumns: Bool { panes.count > 1 }
+
+    func splitEditor() {
+        guard canSplitEditor, let source = pane, let index = panes.firstIndex(of: source),
+              let url = source.currentURL else { return }
+        let sourceTab = source.tabSession()
+        let newPane = addPane(at: index + 1)
+        view.layoutSubtreeIfNeeded()
+        balanceColumnWidths()
+        editorSplit.layoutSubtreeIfNeeded()
+        newPane.restore(.init(urls: [url], activeURL: url, selections: sourceTab.selections,
+                              wrapsCode: sourceTab.wrapsCode), restoringColumnSettings: true) { _ in true }
+        setActivePane(newPane)
+        newPane.focusTextArea()
+    }
+
+    private func balanceColumnWidths() {
+        guard panes.count > 1 else {
+            editorSplit.adjustSubviews()
+            return
+        }
+        let divider = editorSplit.dividerThickness
+        let dividerSpace = CGFloat(panes.count - 1) * divider
+        let total = editorSplit.bounds.width
+        guard total > dividerSpace else {
+            editorSplit.adjustSubviews()
+            return
+        }
+        let slot = floor((total - dividerSpace) / CGFloat(panes.count))
+        var x: CGFloat = 0
+        for (index, column) in panes.enumerated() {
+            let width = index == panes.count - 1 ? max(0, total - x) : slot
+            column.view.frame = NSRect(x: x, y: 0, width: width, height: editorSplit.bounds.height)
+            x += width + divider
+        }
+        editorSplit.adjustSubviews()
+        for index in 0..<(panes.count - 1) {
+            let position = CGFloat(index + 1) * slot + CGFloat(index) * divider
+            editorSplit.setPosition(position, ofDividerAt: index)
+        }
+    }
+
+    func stepColumn(by offset: Int) {
+        guard panes.count > 1, let pane, let index = panes.firstIndex(of: pane) else { return }
+        let next = panes[(index + offset + panes.count) % panes.count]
+        setActivePane(next)
+        next.focusTextArea()
+    }
+
+    /// Move the column's tabs before removing its layout and ownership.
+    func mergeActiveColumn() {
+        guard let source = pane, panes.count > 1, let index = panes.firstIndex(of: source) else { return }
+        let destination = panes[index > 0 ? index - 1 : 1]
+        let session = source.tabSession()
+        destination.restore(session) { _ in true }
+        if let url = session.activeURL, let tab = destination.openURLs.firstIndex(of: url) {
+            if destination.currentURL != url { destination.activate(index: tab) }
+        }
+        setActivePane(destination)
+        removePane(source)
+        destination.focusTextArea()
+    }
+
+    var columnDividersForTesting: [SplitDividerHandleView] { columnDividers }
+
+    /// Matches the sidebar's `SplitDividerHandleView`: a wide invisible hit
+    /// band over each column seam with hover lighting, resize cursor, and
+    /// double-click to equalize widths.
+    private func rebuildColumnDividers() {
+        NSLayoutConstraint.deactivate(columnDividerConstraints)
+        columnDividerConstraints.removeAll()
+        columnDividers.forEach { $0.removeFromSuperview() }
+        columnDividers.removeAll()
+
+        guard isViewLoaded, panes.count > 1 else { return }
+        let visible = !editorSplit.isHidden
+        for dividerIndex in 0..<(panes.count - 1) {
+            let handle = SplitDividerHandleView()
+            handle.translatesAutoresizingMaskIntoConstraints = false
+            handle.lineIsVertical = true
+            handle.dividerThickness = editorSplit.dividerThickness
+            handle.isHidden = !visible
+            handle.onDragBegan = { [weak self] in
+                guard let self, self.panes.indices.contains(dividerIndex) else { return }
+                self.columnDragStartPosition = self.panes[dividerIndex].view.frame.maxX
+            }
+            handle.onDrag = { [weak self] deltaX in
+                guard let self else { return }
+                self.resizeColumnDivider(at: dividerIndex, to: self.columnDragStartPosition + deltaX)
+            }
+            handle.onReset = { [weak self] in
+                self?.balanceColumnWidths()
+            }
+            view.addSubview(handle, positioned: .above, relativeTo: editorSplit)
+            let leadingPane = panes[dividerIndex].view
+            columnDividerConstraints.append(contentsOf: [
+                handle.centerXAnchor.constraint(equalTo: leadingPane.trailingAnchor),
+                handle.topAnchor.constraint(equalTo: editorSplit.topAnchor),
+                handle.bottomAnchor.constraint(equalTo: editorSplit.bottomAnchor),
+                handle.widthAnchor.constraint(equalToConstant: SplitDividerHandleView.hitWidth),
+            ])
+            columnDividers.append(handle)
+        }
+        NSLayoutConstraint.activate(columnDividerConstraints)
+    }
+
+    func resizeColumnDivider(at dividerIndex: Int, to proposed: CGFloat) {
+        guard dividerIndex >= 0, dividerIndex + 1 < panes.count else { return }
+        let clamped = splitView(editorSplit, constrainSplitPosition: proposed, ofSubviewAt: dividerIndex)
+        editorSplit.setPosition(clamped, ofDividerAt: dividerIndex)
+        editorSplit.layoutSubtreeIfNeeded()
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainSplitPosition proposed: CGFloat,
+                   ofSubviewAt dividerIndex: Int) -> CGFloat {
+        let left = splitView.arrangedSubviews[dividerIndex].frame
+        let right = splitView.arrangedSubviews[dividerIndex + 1].frame
+        let available = right.maxX - left.minX - splitView.dividerThickness
+        let minimum = min(Self.minimumColumnWidth, max(0, available / 2))
+        return min(max(proposed, left.minX + minimum), right.maxX - splitView.dividerThickness - minimum)
+    }
+
+    /// The `SplitDividerHandleView` overlaid on each seam owns hit-testing and
+    /// hover lighting, matching `PuzzleSplitViewController`'s sidebar divider.
+    func splitView(_ splitView: NSSplitView, effectiveRect proposed: NSRect,
+                   forDrawnRect drawn: NSRect, ofDividerAt index: Int) -> NSRect {
+        NSRect(x: drawn.midX, y: drawn.midY, width: 0, height: 0)
     }
 
     /// Confirm all modified documents before a window close.
     func confirmClose() -> Bool {
-        guard let pane else { return true }
-        return pane.confirmClose(urls: pane.openURLs)
+        var seen = Set<URL>()
+        var discards: [Document] = []
+        for pane in panes {
+            let urls = pane.openURLs.filter { seen.insert($0).inserted }
+            guard pane.confirmClose(urls: urls, onDiscard: { discards.append($0) }) else { return false }
+        }
+        discards.forEach { $0.isModified = false }
+        return true
     }
 
     /// Detach the pane's layout manager — called after confirmClose().
     func detachAllPanes() {
+        removeMouseDownMonitor()
         hideTerminal()
         for directory in Array(terminalSessions.keys) { closeTerminal(for: directory) }
-        pane?.prepareForClose()
+        panes.forEach { $0.prepareForClose() }
     }
 
     func releaseTransientMemory() {
-        pane?.releaseTransientMemory()
+        panes.forEach { $0.releaseTransientMemory() }
     }
 
     /// The start page came up, or went away. The window hides the sidebar
@@ -277,7 +539,7 @@ final class EditorViewController: NSViewController {
     /// Last value handed to that callback, so it only fires on a change.
     private var reportedWelcome: Bool?
 
-    private var hasOpenFiles: Bool { !(pane?.openURLs.isEmpty ?? true) }
+    private var hasOpenFiles: Bool { panes.contains { !$0.openURLs.isEmpty } }
     /// The start page is for a window with no project and nothing open.
     private var wantsWelcome: Bool { !hasOpenFiles && !hasProject }
     /// Whether the start page is the thing on screen.
@@ -295,17 +557,18 @@ final class EditorViewController: NSViewController {
         }
         emptyHints.isHidden = hasOpenFiles || !hasProject
         // The pane (and its blank text view) must not cover the welcome screen.
-        if let pane, pane.view.isHidden == hasOpenFiles {
+        if editorSplit.isHidden == hasOpenFiles {
             if hasOpenFiles {
                 // Coming back from the start page: fade in rather than
                 // appearing whole under a page that is fading out.
-                pane.view.alphaValue = 0
-                pane.view.isHidden = false
-                Self.fade(pane.view, to: 1)
+                editorSplit.alphaValue = 0
+                editorSplit.isHidden = false
+                Self.fade(editorSplit, to: 1)
             } else {
-                pane.view.isHidden = true
+                editorSplit.isHidden = true
             }
         }
+        columnDividers.forEach { $0.isHidden = !hasOpenFiles }
     }
 
     /// How long the editor area takes to change what it is showing. Short
@@ -388,41 +651,64 @@ final class EditorViewController: NSViewController {
     /// close — the user kept a file whose disk version changed under an edit.
     @discardableResult
     func closeAllTabs(reopenable: Bool = true) -> Bool {
-        pane?.closeAllTabs(reopenable: reopenable) ?? true
+        guard confirmClose() else { return false }
+        updatingColumns = true
+        for column in panes { column.closeConfirmedTabs(reopenable: reopenable) }
+        for column in panes where column !== pane { removePane(column) }
+        updatingColumns = false
+        updatePlaceholder()
+        return true
     }
 
-    /// What a project switch keeps of the editor: the pane's tabs, and the
+    /// What a project switch keeps of the editor: the columns' tabs, and the
     /// model behind each file-history tab among them. A diff tab is rebuilt
     /// from its URL; a history tab's URL names no query to rebuild it from.
     struct TabSession {
-        var pane = EditorPaneViewController.TabSession()
+        var columns: [EditorPaneViewController.TabSession] = []
+        var activeColumn = 0
         var histories: [URL: FileHistoryModel] = [:]
-        var isEmpty: Bool { pane.isEmpty }
+        var isEmpty: Bool { columns.allSatisfy(\.isEmpty) }
     }
 
     func tabSession() -> TabSession {
-        guard let pane else { return TabSession() }
-        let session = pane.tabSession()
-        let open = Set(session.urls)
-        return TabSession(pane: session, histories: fileHistories.filter { open.contains($0.key) })
+        let open = Set(openURLs)
+        return TabSession(columns: panes.map { $0.tabSession() },
+                          activeColumn: pane.flatMap { panes.firstIndex(of: $0) } ?? 0,
+                          histories: fileHistories.filter { open.contains($0.key) })
     }
 
     /// Put back the tabs a project had when the window left it. A file
     /// deleted since stays closed; a diff reads Git again, so it shows the
     /// change as it is now — what clicking its row again would show.
     func restoreTabs(_ session: TabSession) {
-        guard let pane, !session.isEmpty else { return }
-        for (url, model) in session.histories where !pane.openURLs.contains(url) {
+        guard isViewLoaded, !session.isEmpty else { return }
+        let editorHadFocus = (view.window?.firstResponder as? NSView)?.isDescendant(of: editorSplit) == true
+        for (url, model) in session.histories where fileHistories[url] == nil {
             fileHistories[url] = model
             DocumentStore.shared.setVirtualDocument(url: url, text: "",
                                                     displayName: model.displayName,
                                                     rebuildable: false)
         }
-        pane.restore(session.pane) { url in
-            url.isFileURL ? FileManager.default.fileExists(atPath: url.path)
-                          : url.scheme == DocumentStore.diffScheme
+        updatingColumns = true
+        while panes.count < session.columns.count {
+            _ = addPane(at: panes.count)
         }
+        view.layoutSubtreeIfNeeded()
+        balanceColumnWidths()
+        editorSplit.layoutSubtreeIfNeeded()
+        for (index, tabs) in session.columns.enumerated() {
+            panes[index].restore(tabs, restoringColumnSettings: true) { url in
+                if url.isFileURL { return FileManager.default.fileExists(atPath: url.path) }
+                return url.scheme == DocumentStore.diffScheme || DocumentStore.shared.cachedDocument(for: url) != nil
+            }
+        }
+        if panes.indices.contains(session.activeColumn) { setActivePane(panes[session.activeColumn]) }
+        let countBeforePrune = panes.count
+        for column in panes where column.openURLs.isEmpty && panes.count > 1 { removePane(column) }
+        updatingColumns = false
+        if panes.count != countBeforePrune { balanceColumnWidths() }
         updatePlaceholder()
+        if editorHadFocus { pane?.focusTextArea() }
     }
 
     @discardableResult
@@ -459,7 +745,7 @@ final class EditorViewController: NSViewController {
     func canMutatePath(_ base: URL) -> Bool {
         let path = base.standardizedFileURL.path
         let prefix = path.hasSuffix("/") ? path : path + "/"
-        for url in pane?.openURLs ?? [] {
+        for url in openURLs {
             let candidate = url.standardizedFileURL.path
             guard candidate == path || candidate.hasPrefix(prefix) else { continue }
             if DocumentStore.shared.cachedDocument(for: url)?.isModified == true {
@@ -470,12 +756,12 @@ final class EditorViewController: NSViewController {
     }
 
     func pathRenamed(from oldURL: URL, to newURL: URL) {
-        pane?.pathRenamed(from: oldURL, to: newURL)
+        panes.forEach { $0.pathRenamed(from: oldURL, to: newURL) }
         onActiveDocumentChanged?(pane?.currentURL)
     }
 
     func pathDeleted(_ url: URL) {
-        pane?.pathDeleted(url)
+        panes.forEach { $0.pathDeleted(url) }
         updatePlaceholder()
         onActiveDocumentChanged?(pane?.currentURL)
     }
@@ -483,12 +769,20 @@ final class EditorViewController: NSViewController {
     func newUntitledFile() { pane?.newUntitledFile(); updatePlaceholder() }
     func saveAs() { pane?.saveAs() }
     @discardableResult func revertCurrentDocument() -> Bool { pane?.revertCurrentDocument() ?? false }
-    func toggleReadOnly() { pane?.toggleReadOnly() }
+    func toggleReadOnly() {
+        guard let pane, let document = pane.currentDocument else { return }
+        pane.toggleReadOnly()
+        for column in panes where column !== pane { column.refreshReadOnly(for: document) }
+    }
     @discardableResult func reopenWithEncoding(_ encoding: String.Encoding) -> Bool {
         pane?.reopenWithEncoding(encoding) ?? false
     }
     func convertLineEnding(to target: Document.LineEnding) { pane?.convertLineEnding(to: target) }
-    func setLanguageSpec(_ spec: SyntaxHighlighter.LanguageSpec?) { pane?.setLanguageSpec(spec) }
+    func setLanguageSpec(_ spec: SyntaxHighlighter.LanguageSpec?) {
+        guard let pane, let document = pane.currentDocument else { return }
+        pane.setLanguageSpec(spec)
+        for column in panes where column !== pane { column.refreshLanguage(for: document) }
+    }
     func goToDefinition() { pane?.goToDefinition() }
     func goToMatchingBracket() { pane?.goToMatchingBracket() }
     func goBack() { pane?.goBack() }
@@ -515,7 +809,9 @@ final class EditorViewController: NSViewController {
 
     /// Re-apply font / line-height settings.
     func refreshDisplay() {
-        pane?.refreshDisplay()
+        panes.forEach { $0.refreshDisplay() }
+        editorSplit.needsDisplay = true
+        columnDividers.forEach { $0.needsDisplay = true }
         welcome?.refreshFonts()
         terminalHost.fillColor = Theme.editorBackground
         terminalDivider.needsDisplay = true
@@ -663,3 +959,4 @@ private final class HintBlockView: NSView {
         }
     }
 }
+

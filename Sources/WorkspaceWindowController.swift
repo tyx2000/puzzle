@@ -612,10 +612,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
     /// those were otherwise lost, not even on ⇧⌘T's list.
     private func leaveProjectTabs() -> Bool {
         let session = editor.tabSession()
-        guard editor.closeAllTabs(reopenable: false) else {
-            editor.restoreTabs(session)
-            return false
-        }
+        guard editor.closeAllTabs(reopenable: false) else { return false }
         if let leaving = projectURL, projects.contains(leaving) {
             tabSessions[leaving] = session.isEmpty ? nil : session
         }
@@ -1715,11 +1712,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         // not close keeps the project, its row and its other tabs where they
         // are.
         if wasShowing {
-            let session = editor.tabSession()
-            guard editor.closeAllTabs() else {
-                editor.restoreTabs(session)
-                return
-            }
+            guard editor.closeAllTabs() else { return }
         }
         projects.remove(at: index)
         tabSessions[resolved] = nil
@@ -1950,6 +1943,10 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
     @objc func goBack(_ sender: Any?) { editor.goBack() }
     @objc func goForward(_ sender: Any?) { editor.goForward() }
     @objc func toggleCodeWrapping(_ sender: Any?) { editor.toggleCodeWrapping() }
+    @objc func splitEditorRight(_ sender: Any?) { editor.splitEditor() }
+    @objc func focusPreviousColumn(_ sender: Any?) { editor.stepColumn(by: -1) }
+    @objc func focusNextColumn(_ sender: Any?) { editor.stepColumn(by: 1) }
+    @objc func mergeEditorColumn(_ sender: Any?) { editor.mergeActiveColumn() }
     @objc func findInFile(_ sender: Any?) { editor.showFindBar() }
     @objc func findAndReplace(_ sender: Any?) { editor.showFindBar(replacing: true) }
     /// ⌘B: put the sidebar away, or bring it back.
@@ -2008,6 +2005,10 @@ extension WorkspaceWindowController: NSMenuItemValidation {
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
+        case #selector(splitEditorRight(_:)):
+            return !isNonEditorTextInputFocused && editor.canSplitEditor
+        case #selector(focusPreviousColumn(_:)), #selector(focusNextColumn(_:)), #selector(mergeEditorColumn(_:)):
+            return editor.hasMultipleColumns
         case #selector(toggleCodeWrapping(_:)):
             menuItem.state = editor.wrapsCode ? .on : .off
             return !isNonEditorTextInputFocused && editor.canWrapCode

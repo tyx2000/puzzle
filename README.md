@@ -113,6 +113,10 @@ overwrites an unrelated command with the same name.
 ⇧⌘] next tab · ⇧⌘[ previous tab · ⌘W close tab · ⇧⌘W close window ·
 ⇧⌘T reopen closed tab.
 
+- **Editor columns** — `⌘\` splits the active file to the right, with its own
+  file tabs, caret and folds. Edits to one file appear in every column showing
+  it. Drag a divider to resize, use ⌘⌥⇧←/→ to focus another column, or use
+  **View → Merge Editor Column** to move its tabs to a neighbour.
 - **Lines** — ⌥↑/↓ move selected lines, ⇧⌫ delete selected lines, ⌘D duplicate
   lines, ⇧Return insert below, ⇧⌘Return insert above, ⌘/ toggle comment,
   Tab or ⌘] indent, and ⇧Tab or ⌘[ outdent.

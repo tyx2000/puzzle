@@ -1573,6 +1573,9 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// The editor gave up focus — clicked away from, or the window went
     /// inactive. What that is worth saving is the pane's business.
     var onLostFocus: (() -> Void)?
+    var onGainedFocus: (() -> Void)?
+    var canSplitRight: (() -> Bool)?
+    var onSplitRight: (() -> Void)?
 
     /// The column the text is set in, centred, following the pane's width
     /// between its narrowest and widest. `nil` for source, which fills the pane: a line of code means
@@ -1616,6 +1619,12 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         needsDisplay = true
     }
 
+    override func becomeFirstResponder() -> Bool {
+        let gained = super.becomeFirstResponder()
+        if gained { onGainedFocus?() }
+        return gained
+    }
+
     override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
         if resigned {
@@ -1624,6 +1633,21 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         }
         return resigned
     }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        let cut = NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "")
+        let copy = NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "")
+        let paste = NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "")
+        let splitRight = NSMenuItem(title: "Split Right", action: #selector(splitRightAction), keyEquivalent: "")
+        for item in [cut, copy, paste, splitRight] {
+            item.target = self
+        }
+        menu.items = [cut, copy, paste, .separator(), splitRight]
+        return menu
+    }
+
+    @objc private func splitRightAction() { onSplitRight?() }
 
     /// VS Code's macOS folding shortcuts: ⌥⌘[ toggles the innermost block at
     /// the caret, and ⌥⌘] unfolds the pane.
@@ -2304,6 +2328,8 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
             return diffLineNumbers.isEmpty && !codeBlocks.isEmpty
         case #selector(unfoldAllCodeBlocks(_:)):
             return foldingManager?.foldedBlockIdentities.isEmpty == false
+        case #selector(splitRightAction):
+            return canSplitRight?() ?? false
         default:
             return super.validateUserInterfaceItem(item)
         }

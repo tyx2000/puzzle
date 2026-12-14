@@ -134,6 +134,11 @@ final class DocumentStore {
     /// Whether some pane has the file as a tab, where an unsaved edit is seen.
     func isOpenInTab(_ url: URL) -> Bool { owners[url] != nil }
 
+    func isOpenInAnotherTab(_ url: URL, excluding owner: AnyObject) -> Bool {
+        let identifier = ObjectIdentifier(owner)
+        return owners[url]?.contains { $0 != identifier } == true
+    }
+
     func registerOpen(_ url: URL, owner: AnyObject) {
         owners[url, default: []].insert(ObjectIdentifier(owner))
     }

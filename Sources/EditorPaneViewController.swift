@@ -19,6 +19,7 @@ struct EditorCaretPosition: Equatable {
 /// One editor pane: its own tab strip + text view + gutter. Panes are
 /// independent (own tabs) but share document buffers via DocumentStore.
 final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
+    var onEditorFocus: (() -> Void)?
     var onActiveDocumentChanged: ((URL?) -> Void)?
     private var lastReportedMetadata: DocumentMetadata?
     private var cachedSymbolOutline: (url: URL, changeCount: Int, symbols: [SymbolOutline.Symbol])?
@@ -34,6 +35,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     var onDiffChangeChanged: ((URL, _ index: Int, _ count: Int) -> Void)?
     var onEmptied: ((EditorPaneViewController) -> Void)?
     var onDocumentEdited: (() -> Void)?
+    var onSharedBufferEdited: ((Document) -> Void)?
     var onDocumentSaved: ((URL) -> Void)?
     var onTabOpened: ((URL) -> Void)?
     /// A tab was closed here. The container decides whether the buffer is still
@@ -41,6 +43,8 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     var onTabClosed: ((URL) -> Void)?
     /// Supplied by the editor container for synthetic file-history tabs.
     var fileHistoryProvider: ((URL) -> FileHistoryModel?)?
+    var canSplitRight: (() -> Bool)?
+    var onSplitRight: (() -> Void)?
 
     private(set) var openURLs: [URL] = []
     private var activeIndex: Int?
@@ -172,7 +176,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     private var foldedBlocks: [URL: Set<Int>] = [:]
 
     override func loadView() {
-        let container = FlatView()
+        let container = PaneContainerView()
         container.fillColor = Theme.editorBackground
 
         blankStorage.addLayoutManager(layoutManager)
@@ -232,6 +236,9 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
                 self.autosaveIfNeeded()
             }
         }
+        textView.onGainedFocus = { [weak self] in self?.onEditorFocus?() }
+        textView.canSplitRight = { [weak self] in self?.canSplitRight?() ?? false }
+        textView.onSplitRight = { [weak self] in self?.onSplitRight?() }
         textView.onExplicitCaretInteraction = { [weak self] in
             guard let self, let url = self.currentURL else { return }
             self.textView.searchResultLineLocation = nil
@@ -312,7 +319,12 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
         tabBar.translatesAutoresizingMaskIntoConstraints = false
-        tabBar.onSelect = { [weak self] in self?.activate(index: $0) }
+        tabBar.onSelect = { [weak self] index in
+            guard let self else { return }
+            self.onEditorFocus?()
+            self.activate(index: index)
+            self.focusTextArea()
+        }
         tabBar.onClose = { [weak self] in self?.close(index: $0) }
         tabBar.onCloseOthers = { [weak self] in self?.closeOtherTabs(around: $0) }
         tabBar.onCloseRight = { [weak self] in self?.closeTabsToTheRight(of: $0) }
@@ -1624,10 +1636,11 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// closes tabs that come back with the project, not ones the user let go.
     /// `showingNext` false leaves the next tab off screen, for a walk that
     /// closes it too.
-    func close(index: Int, reopenable: Bool = true, showingNext: Bool = true) {
+    func close(index: Int, reopenable: Bool = true, showingNext: Bool = true,
+               confirmed: Bool = false) {
         guard openURLs.indices.contains(index) else { return }
         let url = openURLs[index]
-        guard confirmClose(urls: [url]) else { return }
+        guard confirmed || confirmClose(urls: [url], keepingOtherOwners: true) else { return }
         gitChangePopover?.close()
         openURLs.remove(at: index)
         if url.isFileURL, reopenable {
@@ -1713,6 +1726,12 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         return true
     }
 
+    func closeConfirmedTabs(reopenable: Bool) {
+        while !openURLs.isEmpty {
+            close(index: openURLs.count - 1, reopenable: reopenable, showingNext: false, confirmed: true)
+        }
+    }
+
     /// What a project switch keeps of this pane's tabs, to put back when the
     /// window returns to that project: which tabs, in what order, the one on
     /// screen, and each caret — what switching back to a tab restores. Folds,
@@ -1724,6 +1743,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         var activeURL: URL?
         var selections: [URL: NSRange] = [:]
         var fileHistoryScrollPositions: [URL: NSPoint] = [:]
+        var wrapsCode = false
         var isEmpty: Bool { urls.isEmpty }
     }
 
@@ -1736,16 +1756,19 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         }
         return TabSession(urls: openURLs, activeURL: currentURL,
                           selections: selections.filter { open.contains($0.key) },
-                          fileHistoryScrollPositions: historyPositions.filter { open.contains($0.key) })
+                          fileHistoryScrollPositions: historyPositions.filter { open.contains($0.key) },
+                          wrapsCode: wrapsCode)
     }
 
     /// Put a project's tabs back after the switch away emptied the pane.
     /// `keep` drops a tab that cannot come back — a file deleted meanwhile.
     /// Only the tab put on screen is activated: activating each in turn would
     /// lay out and highlight every one of them on the way.
-    func restore(_ session: TabSession, keeping keep: (URL) -> Bool) {
+    func restore(_ session: TabSession, restoringColumnSettings: Bool = false,
+                 keeping keep: (URL) -> Bool) {
         let urls = session.urls.filter { !openURLs.contains($0) && keep($0) }
         guard !urls.isEmpty else { return }
+        if restoringColumnSettings { wrapsCode = session.wrapsCode }
         for url in urls {
             openURLs.append(url)
             closedURLs.removeAll { $0 == url }
@@ -1779,7 +1802,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         let anchorURL = openURLs[anchor]
         let doomedSet = Set(doomed)
         let closed = doomed.compactMap { openURLs.indices.contains($0) ? openURLs[$0] : nil }
-        guard confirmClose(urls: closed) else { return }
+        guard confirmClose(urls: closed, keepingOtherOwners: true) else { return }
         saveFindState()
         closed.forEach {
             selections.removeValue(forKey: $0)
@@ -1879,9 +1902,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     func toggleReadOnly() {
         guard let doc = currentDocument, !doc.isPreviewOnly, !doc.isUnsupported, !doc.isVirtual else { return }
         doc.isUserReadOnly.toggle()
-        textView.isEditable = !doc.isReadOnly
-        textView.showsHoverLineBand = !doc.isReadOnly
-        notifyDocumentMetadata(for: doc)
+        refreshReadOnly(for: doc)
     }
 
     @discardableResult
@@ -1894,8 +1915,20 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
 
     func convertLineEnding(to target: Document.LineEnding) {
         guard let doc = currentDocument, !doc.isReadOnly else { return }
+        let wasModified = doc.isModified
+        let previousLineEnding = doc.lineEnding
         doc.convertLineEnding(to: target)
+        guard doc.lineEnding != previousLineEnding || doc.isModified != wasModified else {
+            notifyDocumentMetadata(for: doc)
+            return
+        }
         reloadTabs()
+        if !wasModified && doc.isModified { onDocumentEdited?() }
+        onSharedBufferEdited?(doc)
+        textView.clearAdditionalSelections()
+        findBar.invalidateMatches()
+        clearInlineBlameRequest()
+        scheduleGitLineChanges()
         notifyDocumentMetadata(for: doc)
     }
 
@@ -1904,9 +1937,15 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         doc.languageSpecOverride = spec
         doc.markUnhighlighted()
         HighlightService.shared.highlight(doc)
-        textView.commentSyntax = CommentToggle.syntax(forLanguage: doc.languageSpec?.name,
-                                                      fileExtension: doc.url.pathExtension)
-        notifyDocumentMetadata(for: doc)
+        refreshLanguage(for: doc)
+    }
+
+    func refreshLanguage(for document: Document) {
+        guard currentDocument === document else { return }
+        textView.usesBracketIndent = document.languageSpec != nil
+        textView.commentSyntax = CommentToggle.syntax(forLanguage: document.languageSpec?.name,
+                                                      fileExtension: document.url.pathExtension)
+        notifyDocumentMetadata(for: document)
     }
 
     func autosaveIfNeeded() {
@@ -1920,9 +1959,12 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         saveCoordinator.save(document, because: .test)
     }
 
-    func confirmClose(urls: [URL]) -> Bool {
+    func confirmClose(urls: [URL], keepingOtherOwners: Bool = false,
+                      onDiscard: ((Document) -> Void)? = nil) -> Bool {
         var seen = Set<URL>()
+        var discards: [Document] = []
         for url in urls where seen.insert(url).inserted {
+            if keepingOtherOwners && DocumentStore.shared.isOpenInAnotherTab(url, excluding: self) { continue }
             guard let document = DocumentStore.shared.cachedDocument(for: url) else { continue }
             guard document.isModified, !document.isReadOnly else { continue }
             if document.isUntitled || !Settings.shared.autoSave {
@@ -1930,8 +1972,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
                 case .cancel:
                     return false
                 case .discard:
-                    document.isModified = false
-                    continue
+                    discards.append(document)
                 case .save:
                     if document.isUntitled {
                         let panel = NSSavePanel()
@@ -1945,6 +1986,10 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             } else {
                 guard saveCoordinator.save(document, because: .closing) else { return false }
             }
+        }
+        for document in discards {
+            if let onDiscard { onDiscard(document) }
+            else { document.isModified = false }
         }
         return true
     }
@@ -1967,7 +2012,35 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     }
 
     @discardableResult
-    func focusTextArea() -> Bool { view.window?.makeFirstResponder(textView) ?? false }
+    func focusTextArea() -> Bool {
+        guard let window = view.window else { return false }
+        if !scrollView.isHidden {
+            return window.makeFirstResponder(textView)
+        }
+        let nonTextViews: [NSView?] = [
+            sideBySideDiff, markdownPreview, pdfPreview, largeFilePreview,
+            fileHistoryView, imagePreview, mediaPreview, placeholder,
+        ]
+        for candidate in nonTextViews {
+            if let candidate, !candidate.isHidden, candidate.acceptsFirstResponder,
+               window.makeFirstResponder(candidate) {
+                return true
+            }
+        }
+        return window.makeFirstResponder(view)
+    }
+
+    func publishStatus() {
+        onCaretPositionChanged?(reportedCaretPosition)
+        notifyDocumentMetadata(for: currentDocument)
+    }
+
+    func refreshReadOnly(for document: Document) {
+        guard currentDocument === document else { return }
+        textView.isEditable = !document.isReadOnly
+        textView.showsHoverLineBand = !document.isReadOnly
+        notifyDocumentMetadata(for: document)
+    }
 
     private func reportCaretPosition(in document: Document?) {
         let position: EditorCaretPosition?
@@ -2448,6 +2521,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         let wasModified = doc.isModified
         doc.markLocalEdit()
         if !wasModified { onDocumentEdited?() }
+        onSharedBufferEdited?(doc)
         // Blame is computed from the committed file. Once the buffer changes,
         // its line mapping is no longer authoritative; clear it immediately
         // even when AppKit emits no accompanying selection notification.
@@ -2484,8 +2558,28 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         scheduleInlineBlame()
     }
 
+    func sharedBufferDidEdit(_ document: Document) {
+        guard openURLs.contains(document.url) else { return }
+        findStates.removeValue(forKey: document.url)
+        reloadTabs()
+        guard currentDocument === document else { return }
+        gitChangePopover?.close()
+        clearDefinitionHover()
+        textView.clearAdditionalSelections()
+        findBar.invalidateMatches()
+        clearInlineBlameRequest()
+        scheduleGitLineChanges()
+        if document.isSVG { scheduleSVGRender(for: document) }
+        reportCaretPosition(in: document)
+        notifyDocumentMetadata(for: document)
+    }
+
     func setTabRowHeight(_ height: CGFloat) { tabBar.setRowHeight(height) }
     func setTabLeadingInset(_ inset: CGFloat) { tabBar.leadingInset = inset }
+    func setColumnAppearance(isRightmost: Bool, showsFocus: Bool) {
+        scrollView.verticalScroller?.controlSize = isRightmost ? .large : .regular
+        tabBar.showsColumnFocus = showsFocus
+    }
     /// Each tab's frame, in window coordinates.
     var tabBarForTesting: EditorTabBar { tabBar }
     var tabFramesInWindowForTesting: [NSRect] {
@@ -2531,6 +2625,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         gitChangePopover?.close()
         if document.isMarkdownPreview {
             markdownPreview?.show(markdown: document.text, documentURL: document.url)
+            notifyDocumentMetadata(for: document)
             return
         }
         textView.clearAdditionalSelections()
@@ -2551,6 +2646,8 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.updateCodeBlocks(document.codeBlocks, resetFolds: false)
         textView.updateJSXTagMatches(document.jsxTagMatches)
         textView.refreshBracketMatches()
+        refreshGitLineChanges()
+        notifyDocumentMetadata(for: document)
         textView.needsDisplay = true
         scrollView.verticalRulerView?.needsDisplay = true
     }
@@ -2852,4 +2949,9 @@ extension EditorPaneViewController: DocumentSaveHost {
 
     func documentDidReloadFromDisk(_ document: Document) { reloadTabs() }
 }
+
+private final class PaneContainerView: FlatView {
+    override var acceptsFirstResponder: Bool { true }
+}
+
 

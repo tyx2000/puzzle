@@ -20,6 +20,8 @@ struct RefactorTests {
     static func main() {
         _ = NSApplication.shared
         do {
+            try testEditorColumns()
+            try testSplitContextMenuAndColumnDividers()
             try testFoldRangeBadgesKeepTheirInkVisible()
             try testHoverNoFlight()
             try testReadOnlyMarkdownPreview()
@@ -28,11 +30,252 @@ struct RefactorTests {
             try testReadOnlyAutoSaveAndDocumentControls()
             try testMenubarStatusBarAndSettingsGUI()
             try testProjectTabBarAndActivePanel()
-            print("ALL 8 REFACTOR TEST SUITES PASSED")
+            print("ALL 10 REFACTOR TEST SUITES PASSED")
         } catch {
             fputs("TEST FAILED: \(error)\n", stderr)
             exit(1)
         }
+    }
+
+    static func testEditorColumns() throws {
+        let directory = try tempDir("editor-columns")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = directory.appendingPathComponent("first.swift")
+        let second = directory.appendingPathComponent("second.swift")
+        let third = directory.appendingPathComponent("third.swift")
+        try "func one() {\n    print(1)\n}\n".write(to: first, atomically: true, encoding: .utf8)
+        try "let two = 2\n".write(to: second, atomically: true, encoding: .utf8)
+        try "let three = 3\n".write(to: third, atomically: true, encoding: .utf8)
+        let editor = EditorViewController()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 520),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentViewController = editor
+        defer { editor.detachAllPanes(); window.close() }
+        editor.open(url: first)
+        editor.view.setFrameSize(NSSize(width: 1100, height: 520))
+        editor.view.layoutSubtreeIfNeeded()
+        guard let left = editor.activePaneForTesting else {
+            throw Failure(description: "Missing the initial editor column")
+        }
+        left.setCaretForTesting(4)
+        try expect(editor.canSplitEditor,
+                   "A wide editor with a file should be splittable (\(editor.view.bounds))")
+        editor.splitEditor()
+        guard editor.panesForTesting.count == 2, let middle = editor.activePaneForTesting else {
+            throw Failure(description: "Split Editor Right did not open a second column")
+        }
+        try expect(middle !== left && middle.currentURL == first && middle.caretLocationForTesting == 4,
+                   "The new column did not open a view of the active file and caret")
+        try expect(left.view.frame.width > 240 && middle.view.frame.width > 240
+                       && left.view.frame.maxX <= middle.view.frame.minX,
+                   "Editor columns overlap or have no usable width")
+        editor.toggleReadOnly()
+        try expect(!left.textViewForTesting.isEditable && !middle.textViewForTesting.isEditable,
+                   "A read-only change left another view of the buffer editable")
+        editor.toggleReadOnly()
+        let automaticSave = Settings.shared.autoSave
+        Settings.shared.autoSave = false
+        defer { Settings.shared.autoSave = automaticSave }
+        left.foldAllForTesting()
+        try expect(left.isCharacterHiddenForTesting(18) && !middle.isCharacterHiddenForTesting(18),
+                   "Folds must stay independent between two views of one file")
+        middle.setCaretForTesting(0)
+        middle.insertTextForTesting("// edited\n")
+        try expect(left.textViewForTesting.string.hasPrefix("// edited")
+                       && middle.currentDocument === left.currentDocument,
+                   "Edits to a shared file did not appear in both columns")
+        editor.open(url: second)
+        left.textViewForTesting.undoManager?.undo()
+        try expect(left.textViewForTesting.string.hasPrefix("func one")
+                       && middle.textViewForTesting.string == "let two = 2\n",
+                   "Undo from the other column changed the wrong buffer")
+        let activeLeft = left.focusTextArea()
+        try expect(activeLeft && editor.activePaneForTesting === left, "Text focus did not select its column")
+        editor.stepColumn(by: 1)
+        try expect(editor.activePaneForTesting === middle && editor.currentURL == second,
+                   "Column navigation did not select the neighbouring column")
+        editor.splitEditor()
+        guard editor.panesForTesting.count == 3, let right = editor.activePaneForTesting else {
+            throw Failure(description: "A wide window could not open a third column")
+        }
+        editor.open(url: third)
+        try expect(left.openURLs == [first] && middle.openURLs == [first, second]
+                       && right.openURLs == [second, third], "File opens did not use the active column")
+
+        left.setCaretForTesting(0)
+        left.insertTextForTesting("// pending\n")
+        right.insertTextForTesting("// pending\n")
+        left.unsavedCloseDecisionForTesting = { _ in .discard }
+        right.unsavedCloseDecisionForTesting = { _ in .cancel }
+        try expect(!editor.closeAllTabs(reopenable: false) && left.currentDocument?.isModified == true
+                       && editor.panesForTesting.count == 3,
+                   "Cancelling a project switch lost a column or cleared its unsaved state")
+
+        let session = editor.tabSession()
+        Settings.shared.autoSave = true
+        try expect(editor.closeAllTabs(reopenable: false), "Could not leave the project's columns")
+        try expect(editor.panesForTesting.count == 1 && editor.openURLs.isEmpty,
+                   "An empty project retained its old columns")
+        editor.restoreTabs(session)
+        try expect(editor.panesForTesting.map(\.openURLs) == [[first], [first, second], [second, third]]
+                       && editor.currentURL == third, "Project restore lost column tabs or active column")
+        try expect(editor.panesForTesting.allSatisfy { $0.view.frame.width > 240 },
+                   "Restoring a project left a column without usable width")
+        editor.mergeActiveColumn()
+        try expect(editor.panesForTesting.map(\.openURLs) == [[first], [first, second, third]]
+                       && editor.currentURL == third, "Merging closed a tab or selected the wrong file")
+        editor.stepColumn(by: -1)
+        guard let closingColumn = editor.activePaneForTesting, let sharedDocument = closingColumn.currentDocument else {
+            throw Failure(description: "Missing the shared file before closing its left column")
+        }
+        Settings.shared.autoSave = false
+        closingColumn.unsavedCloseDecisionForTesting = { _ in .cancel }
+        closingColumn.setCaretForTesting(0)
+        closingColumn.insertTextForTesting("// still open\n")
+        try expect(editor.closeActiveTab() && editor.panesForTesting.count == 1
+                       && editor.openURLs.contains(first) && sharedDocument.isModified,
+                   "Closing one view prompted for or discarded edits still open in another column")
+        try sharedDocument.save()
+
+        // Regression checks: non-text column focus handoff, wrapped split width,
+        // and cross-column line-ending / language / status-bar synchronization.
+        let markdown = directory.appendingPathComponent("notes.md")
+        try "# Heading\n\nBody text.\n".write(to: markdown, atomically: true, encoding: .utf8)
+        let synced = directory.appendingPathComponent("sync.swift")
+        try "let alpha = 1\nlet beta = 2\n".write(to: synced, atomically: true, encoding: .utf8)
+
+        editor.open(url: synced)
+        guard let syncedLeft = editor.activePaneForTesting else {
+            throw Failure(description: "Missing left column before wrapped split check")
+        }
+        var latestMeta: DocumentMetadata?
+        editor.onDocumentMetadataChanged = { latestMeta = $0 }
+
+        editor.toggleCodeWrapping()
+        editor.splitEditor()
+        guard editor.panesForTesting.count == 2, let syncedRight = editor.activePaneForTesting else {
+            throw Failure(description: "Wrapped split did not create second column")
+        }
+        let rightContainerWidth = syncedRight.textViewForTesting.textContainer?.containerSize.width ?? 0
+        try expect(rightContainerWidth > 200,
+                   "Wrapped split laid out at degenerate container width (\(rightContainerWidth))")
+
+        editor.convertLineEnding(to: .crlf)
+        let pythonSpec = SyntaxHighlighter.spec(forExtension: "py")
+        try expect(pythonSpec != nil, "Python language spec should exist")
+        editor.setLanguageSpec(pythonSpec)
+        try expect(syncedLeft.textViewForTesting.commentSyntax?.prefix == "#",
+                   "Language spec change did not sync to sibling column")
+        editor.stepColumn(by: -1)
+        try expect(editor.activePaneForTesting === syncedLeft
+                       && latestMeta?.lineEnding == Document.LineEnding.crlf.rawValue
+                       && latestMeta?.languageName == "Python",
+                   "Switching back to sibling column published stale metadata (\(String(describing: latestMeta)))")
+        try syncedLeft.currentDocument?.save()
+
+        editor.stepColumn(by: 1)
+        editor.open(url: markdown)
+        editor.view.layoutSubtreeIfNeeded()
+        try expect(syncedRight.textIsHiddenForTesting, "Markdown preview should hide code text view")
+        _ = syncedLeft.focusTextArea()
+        try expect(window.firstResponder === syncedLeft.textViewForTesting,
+                   "Left code column did not take first responder")
+        editor.stepColumn(by: 1)
+        try expect(editor.activePaneForTesting === syncedRight
+                       && window.firstResponder !== syncedLeft.textViewForTesting,
+                   "Switching to a non-text column left keyboard focus on the previous column's text view")
+        let leftCenter = syncedLeft.view.convert(
+            NSPoint(x: syncedLeft.view.bounds.midX, y: syncedLeft.view.bounds.midY), to: nil)
+        let rightCenter = syncedRight.view.convert(
+            NSPoint(x: syncedRight.view.bounds.midX, y: syncedRight.view.bounds.midY), to: nil)
+        try expect(editor.activatePane(atWindowPoint: leftCenter) && editor.activePaneForTesting === syncedLeft,
+                   "Clicking inside left column did not activate it")
+        try expect(editor.activatePane(atWindowPoint: rightCenter) && editor.activePaneForTesting === syncedRight,
+                   "Clicking inside non-text right column did not activate it")
+
+        print("  [PASS] testEditorColumns")
+    }
+
+    static func testSplitContextMenuAndColumnDividers() throws {
+        let directory = try tempDir("split-context-dividers")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileA = directory.appendingPathComponent("a.swift")
+        let fileB = directory.appendingPathComponent("b.swift")
+        try "let a = 1\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try "let b = 2\n".write(to: fileB, atomically: true, encoding: .utf8)
+
+        let editor = EditorViewController()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 600),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentViewController = editor
+        defer { editor.detachAllPanes(); window.close() }
+        editor.open(url: fileA)
+        editor.view.setFrameSize(NSSize(width: 1000, height: 600))
+        editor.view.layoutSubtreeIfNeeded()
+
+        guard let left = editor.activePaneForTesting else {
+            throw Failure(description: "Missing initial pane")
+        }
+        try expect(editor.columnDividersForTesting.isEmpty, "Single column should have no column dividers")
+
+        // Context menu exposes only Cut / Copy / Paste / Split Right.
+        let rightClick = NSEvent.mouseEvent(
+            with: .rightMouseDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1)!
+        let contextMenu = left.textViewForTesting.menu(for: rightClick)
+        let titles = contextMenu?.items.map { $0.isSeparatorItem ? "-" : $0.title } ?? []
+        try expect(titles == ["Cut", "Copy", "Paste", "-", "Split Right"],
+                   "Code context menu should only contain Cut/Copy/Paste/Split Right (\(titles))")
+        try expect(left.textViewForTesting.validateUserInterfaceItem(contextMenu!.items[4]),
+                   "Split Right should validate as enabled when pane has room")
+
+        // Split Right equalizes widths and installs a SplitDividerHandleView centered on the seam.
+        editor.splitEditor()
+        editor.view.layoutSubtreeIfNeeded()
+        guard editor.panesForTesting.count == 2, let middle = editor.activePaneForTesting else {
+            throw Failure(description: "Split Right did not create second column")
+        }
+        try expect(abs(left.view.frame.width - middle.view.frame.width) <= 2,
+                   "Split Right did not equalize 2 columns (\(left.view.frame.width) vs \(middle.view.frame.width))")
+        try expect(editor.columnDividersForTesting.count == 1,
+                   "Two columns should install 1 SplitDividerHandleView")
+        let firstDivider = editor.columnDividersForTesting[0]
+        try expect(!firstDivider.isHidden && abs(firstDivider.frame.width - SplitDividerHandleView.hitWidth) < 0.5,
+                   "Column divider handle missing expected hit width")
+        try expect(abs(firstDivider.frame.midX - left.view.frame.maxX) <= 1.5,
+                   "Column divider handle is not aligned with the seam (\(firstDivider.frame.midX) vs \(left.view.frame.maxX))")
+
+        // Dragging the divider resizes columns and clamps to minimum width; onReset re-equalizes.
+        editor.resizeColumnDivider(at: 0, to: 320)
+        editor.view.layoutSubtreeIfNeeded()
+        try expect(abs(left.view.frame.width - 320) <= 2,
+                   "Dragging column divider did not resize left column (\(left.view.frame.width))")
+        editor.resizeColumnDivider(at: 0, to: 50)
+        editor.view.layoutSubtreeIfNeeded()
+        try expect(left.view.frame.width >= 239,
+                   "Column divider failed to enforce minimum column width (\(left.view.frame.width))")
+        firstDivider.onReset?()
+        editor.view.layoutSubtreeIfNeeded()
+        try expect(abs(left.view.frame.width - middle.view.frame.width) <= 2,
+                   "Double-clicking divider did not re-equalize columns")
+
+        // 3 columns create 2 dividers; closing back to 1 column removes all dividers.
+        editor.open(url: fileB)
+        editor.splitEditor()
+        editor.view.layoutSubtreeIfNeeded()
+        try expect(editor.panesForTesting.count == 3 && editor.columnDividersForTesting.count == 2,
+                   "Three columns should have 2 column dividers")
+        let threeWidths = editor.panesForTesting.map(\.view.frame.width)
+        try expect(abs(threeWidths[0] - threeWidths[1]) <= 2 && abs(threeWidths[1] - threeWidths[2]) <= 2,
+                   "Split Right did not equalize 3 columns (\(threeWidths))")
+
+        editor.mergeActiveColumn()
+        editor.mergeActiveColumn()
+        try expect(editor.panesForTesting.count == 1 && editor.columnDividersForTesting.isEmpty,
+                   "Merging back to 1 column left stale column dividers")
+
+        print("  [PASS] testSplitContextMenuAndColumnDividers")
     }
 
     static func testFoldRangeBadgesKeepTheirInkVisible() throws {

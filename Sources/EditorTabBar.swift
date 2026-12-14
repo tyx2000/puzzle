@@ -10,7 +10,8 @@ final class EditorTabBar: NSView {
     var onCloseAll: (() -> Void)?
 
 
-    var paneActive = true { didSet { needsDisplay = true } }
+    var paneActive = true { didSet { updateDividerColor() } }
+    var showsColumnFocus = false { didSet { updateDividerColor() } }
 
     struct TabInfo {
         let title: String
@@ -48,7 +49,7 @@ final class EditorTabBar: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        bottomDivider.fillColor = Theme.divider
+        updateDividerColor()
         addSubview(bottomDivider)
     }
 
@@ -69,7 +70,7 @@ final class EditorTabBar: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        bottomDivider.fillColor = Theme.divider
+        updateDividerColor()
         needsDisplay = true
         pills.forEach { $0.needsDisplay = true }
     }
@@ -104,7 +105,7 @@ final class EditorTabBar: NSView {
             pill.canCloseOthers = tabs.count > 1
             pill.canCloseRight = index < tabs.count - 1
         }
-        bottomDivider.fillColor = Theme.divider
+        updateDividerColor()
         needsDisplay = true
         needsLayout = true
         layoutPills()
@@ -113,6 +114,10 @@ final class EditorTabBar: NSView {
     override func layout() {
         super.layout()
         layoutPills()
+    }
+
+    private func updateDividerColor() {
+        bottomDivider.fillColor = showsColumnFocus && paneActive ? Theme.cursor : Theme.divider
     }
 
     private func layoutPills() {
