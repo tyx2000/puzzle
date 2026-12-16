@@ -17,7 +17,10 @@ syntax highlighting. **~3.9 MB app bundle, ~60 MB RAM.**
   a shell below the editor, started in the current project directory.
 - **File tabs** — row height follows the window traffic lights and wraps when
   needed; active tabs use the same edge-to-edge background rule as the panel
-  action buttons.
+  action buttons. Double-click a file tab or choose **Split Right** from its
+  context menu to open the file in a new column.
+- **Project sidebar** — each open project remembers its sidebar width. Switching
+  projects animates the change, and the saved widths survive a restart.
 - **Search panel** — results grouped per file (name + folder) with line numbers
   and the match highlighted; click a file to open it, a line to jump to it.
 - **Git panel** — flat Changes / Branch / History tabs, automatically staged changed
@@ -68,8 +71,9 @@ syntax highlighting. **~3.9 MB app bundle, ~60 MB RAM.**
 - **Find in folder** — project-wide search via ripgrep (built-in fallback).
 - **Git** — branch beside the project name, dirty files marked in the tree,
   per-line gutter marks with revert, and a git panel (⌘3).
-- **Empty editor** — with a project open and no file, a few shortcuts sit
-  where the text goes, read from the menu so they always match it.
+- **Empty editor** — choose **Open project** or browse up to 20 recent projects.
+  Double-click a project to open it, or select several and choose **Open checked**.
+  Hover over a row and click × to remove it from the recent list.
 
 ## Build
 ```bash

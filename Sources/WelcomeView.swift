@@ -1,7 +1,6 @@
 import AppKit
 
-/// Shown centred in the editor area when no file is open: the app name, an
-/// "Open Folder…" button, and the recently opened projects.
+/// Project actions shared by the start page and the editor with no tabs.
 final class WelcomeView: FlatView {
     var onOpenFolder: (() -> Void)?
     var onOpenRecent: ((URL) -> Void)?
@@ -9,10 +8,12 @@ final class WelcomeView: FlatView {
     var onOpenChecked: (([URL]) -> Void)?
 
     private let stack = NSStackView()
-    /// Ties the list to the column's width. Remade on every reload because the
-    /// list leaves the view hierarchy whenever there are no recents, which
-    /// takes any constraint on it with it.
-    private var recentWidthConstraint: NSLayoutConstraint?
+    private let title = NSTextField(labelWithString: "Puzzle")
+    private let buttons = NSStackView()
+    private let openButton = NSButton()
+    private let scroll = NSScrollView()
+    private var scrollWidthConstraint: NSLayoutConstraint!
+    var hasProject = false { didSet { updateActions() } }
     private let recentList = RecentProjectsListView()
     private let openCheckedButton = NSButton()
 
@@ -20,58 +21,75 @@ final class WelcomeView: FlatView {
         super.init(frame: frameRect)
         fillColor = .clear
 
-        let title = NSTextField(labelWithString: "Puzzle")
         title.font = Theme.uiFont(22)
         title.textColor = Theme.foreground
         title.alignment = .left
 
-        let openButton = NSButton(title: "Open", target: self,
-                                  action: #selector(openFolderTapped))
+        openButton.target = self
+        openButton.action = #selector(openFolderTapped)
         openButton.bezelStyle = .rounded
         openButton.font = Theme.uiFont(12)
-        openButton.keyEquivalent = "\r"
 
         // Beside it: open everything that has been ticked below. Disabled
         // until something is, so the button says whether it has anything to do.
-        openCheckedButton.title = "Open Checked"
         openCheckedButton.bezelStyle = .rounded
         openCheckedButton.font = Theme.uiFont(12)
         openCheckedButton.target = self
         openCheckedButton.action = #selector(openCheckedTapped)
         openCheckedButton.isEnabled = false
 
-        let buttons = NSStackView(views: [openButton, openCheckedButton])
+        buttons.addArrangedSubview(openButton)
+        buttons.addArrangedSubview(openCheckedButton)
         buttons.orientation = .horizontal
         buttons.spacing = 8
+        updateActions()
 
-        recentList.onOpen = { [weak self] url in self?.onOpenRecent?(url) }
+        recentList.onOpen = { [weak self] url in
+            self?.recentList.clearChecks()
+            self?.onOpenRecent?(url)
+        }
         recentList.onCheckedChange = { [weak self] in
             guard let self else { return }
             self.openCheckedButton.isEnabled = !self.recentList.checkedURLs.isEmpty
         }
 
+        PuzzleScroller.adopt(scroll)
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        recentList.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = recentList
+
         stack.orientation = .vertical
-        // Everything on one left edge: the name, the buttons and the list.
-        //
-        // The list is a column of names of unequal length, so its right edge is
-        // ragged however it is arranged. Centring the title over it made that
-        // raggedness read as the list being pushed off to one side, and pulling
-        // the paths over to a flush right edge only moved the gap into the
-        // middle of each row, where it separates a project from its own path.
         stack.alignment = .leading
         stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.setViews([title, buttons], in: .top)
+        stack.setViews([title, buttons, scroll], in: .top)
         stack.setCustomSpacing(18, after: title)
-
         addSubview(stack)
-        // The block is as wide as its widest row and sits in the middle of the
-        // window. No fixed width: a project name is never truncated, so the
-        // block has to be able to grow for one.
+
+        // Keep the actions visible when a terminal or a short window leaves
+        // less room than the list needs. Only the recent projects scroll.
+        let fullHeight = scroll.heightAnchor.constraint(equalTo: recentList.heightAnchor)
+        // A stronger preference grows the window or shrinks the terminal.
+        fullHeight.priority = .defaultLow
+        let preferredWidth = scroll.widthAnchor.constraint(equalToConstant: 400)
+        preferredWidth.priority = .defaultLow
+        // Margins can yield to a wide sidebar or a very short editor.
+        let maxWidth = stack.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -32)
+        let maxHeight = stack.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor, constant: -48)
+        maxWidth.priority = .init(480)
+        maxHeight.priority = .init(480)
+        let oneRow = scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 22)
+        oneRow.priority = .init(490)
+        scrollWidthConstraint = scroll.widthAnchor.constraint(equalTo: stack.widthAnchor)
         NSLayoutConstraint.activate([
             stack.centerXAnchor.constraint(equalTo: centerXAnchor),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            stack.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -40),
+            maxWidth, maxHeight, oneRow, preferredWidth, fullHeight,
+            scrollWidthConstraint,
+            recentList.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            recentList.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            recentList.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
         ])
 
         NotificationCenter.default.addObserver(
@@ -86,26 +104,39 @@ final class WelcomeView: FlatView {
     @objc private func openCheckedTapped() {
         let wanted = recentList.checkedURLs
         guard !wanted.isEmpty else { return }
+        recentList.clearChecks()
         onOpenChecked?(wanted)
     }
 
     @objc func reloadRecents() {
         recentList.reload()
         openCheckedButton.isEnabled = !recentList.checkedURLs.isEmpty
-        // Drop the recents block entirely when there's nothing to show.
-        if stack.arrangedSubviews.contains(recentList) {
-            stack.removeArrangedSubview(recentList)
-            recentList.removeFromSuperview()
+        let empty = recentList.arrangedSubviews.isEmpty
+        scroll.isHidden = empty
+        if !empty { scrollWidthConstraint.isActive = true }
+    }
+
+    private func updateActions() {
+        title.isHidden = hasProject
+        openButton.title = hasProject ? "Open project" : "Open"
+        openCheckedButton.title = hasProject ? "Open checked" : "Open Checked"
+        // Keep Return available to the sidebar and terminal.
+        openButton.keyEquivalent = hasProject ? "" : "\r"
+        updateButtonOrientation()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateButtonOrientation()
+    }
+
+    private func updateButtonOrientation() {
+        guard bounds.width > 0 else { return }
+        let needed = openButton.intrinsicContentSize.width + openCheckedButton.intrinsicContentSize.width
+        let vertical = bounds.width < needed + buttons.spacing + 32
+        if vertical != (buttons.orientation == .vertical) {
+            buttons.orientation = vertical ? .vertical : .horizontal
         }
-        guard !recentList.arrangedSubviews.isEmpty else { return }
-        stack.addArrangedSubview(recentList)
-        // The list spans the whole block, so a hovered row's highlight reaches
-        // the same right edge whether the widest thing above it is a button or
-        // a project name.
-        recentWidthConstraint?.isActive = false
-        let width = recentList.widthAnchor.constraint(equalTo: stack.widthAnchor)
-        width.isActive = true
-        recentWidthConstraint = width
     }
 
     var checkedForTesting: [URL] { recentList.checkedURLs }
@@ -141,6 +172,7 @@ final class WelcomeView: FlatView {
 /// it, the cross on a hovered row takes it off the list. The start page shows
 /// it, and so does the R button's popover, which behaves the same.
 final class RecentProjectsListView: NSStackView {
+    override var isFlipped: Bool { true }
     var onOpen: ((URL) -> Void)?
     /// Something was ticked or unticked — or left the list ticked.
     var onCheckedChange: (() -> Void)?
@@ -148,7 +180,8 @@ final class RecentProjectsListView: NSStackView {
 
     /// Ticked, in the order they are listed, so the projects arrive in the
     /// order they are read.
-    var checkedURLs: [URL] { RecentProjects.shared.urls.filter { checked.contains($0) } }
+    private var displayedURLs: [URL] = []
+    var checkedURLs: [URL] { displayedURLs.filter { checked.contains($0) } }
 
     init() {
         super.init(frame: .zero)
@@ -165,12 +198,12 @@ final class RecentProjectsListView: NSStackView {
     /// menu to find the rest.
     func reload(resetChecks: Bool = false) {
         arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let recents = RecentProjects.shared.urls
+        displayedURLs = Array(RecentProjects.shared.urls.prefix(RecentProjects.displayLimit))
         // A project that has left the list cannot stay ticked.
         let before = checked
         if resetChecks { checked.removeAll() }
-        checked.formIntersection(recents)
-        for url in recents.prefix(RecentProjects.displayLimit) {
+        checked.formIntersection(displayedURLs)
+        for url in displayedURLs {
             addArrangedSubview(RecentRowView(
                 url: url,
                 isChecked: checked.contains(url),
@@ -183,6 +216,15 @@ final class RecentProjectsListView: NSStackView {
 
     private func setChecked(_ url: URL, _ isChecked: Bool) {
         if isChecked { checked.insert(url) } else { checked.remove(url) }
+        onCheckedChange?()
+    }
+
+    func clearChecks() {
+        guard !checked.isEmpty else { return }
+        checked.removeAll()
+        for case let row as RecentRowView in arrangedSubviews {
+            row.setChecked(false)
+        }
         onCheckedChange?()
     }
 
@@ -257,11 +299,12 @@ private final class RecentRowView: FlatView {
         // it did the moment the row stopped being pinned to a fixed width: the
         // longest name took the whole row and its path vanished. The floor is
         // what a path has to show before it starts truncating.
-        name.setContentCompressionResistancePriority(.init(760), for: .horizontal)
+        name.setContentCompressionResistancePriority(.init(400), for: .horizontal)
         parent.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         parent.setContentHuggingPriority(.init(1), for: .horizontal)
-        parent.widthAnchor.constraint(
-            greaterThanOrEqualToConstant: Self.minimumPathWidth).isActive = true
+        let pathFloor = parent.widthAnchor.constraint(greaterThanOrEqualToConstant: Self.minimumPathWidth)
+        pathFloor.priority = .init(410)
+        pathFloor.isActive = true
 
         // Remove-from-history button, revealed on hover.
         removeButton.image = NSImage(systemSymbolName: "xmark",
@@ -323,6 +366,7 @@ private final class RecentRowView: FlatView {
     func removeForTesting() { removeAction() }
     /// What a double click does.
     func openForTesting() { action() }
+    func setChecked(_ isChecked: Bool) { check.state = isChecked ? .on : .off }
     /// What a single click — or the box itself — does.
     func toggleCheckForTesting() {
         check.state = check.state == .on ? .off : .on
@@ -351,6 +395,12 @@ private final class RecentRowView: FlatView {
     }
     override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
     override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        return hit === check || hit === removeButton ? hit : self
+    }
+
     /// A click ticks the row; a double click opens it. Gathering several is
     /// the common errand on this page, and the box is a small target — the
     /// whole row is the easier one.

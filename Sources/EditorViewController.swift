@@ -12,10 +12,9 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
     var onDiffChangeChanged: ((URL, _ index: Int, _ count: Int) -> Void)?
     /// Welcome-screen actions, forwarded to the window controller.
     var onOpenFolder: (() -> Void)?
-    /// True once this window has a project. The welcome screen invites you to
-    /// open a folder, which is misleading once one is already open — then the
-    /// editor area should simply be empty until a file is picked.
-    var hasProject = false { didSet { updatePlaceholder() } }
+    var hasProject = false {
+        didSet { welcome?.hasProject = hasProject }
+    }
     var onOpenRecent: ((URL) -> Void)?
     /// Several recent projects at once, from the start page's tick boxes.
     var onOpenChecked: (([URL]) -> Void)?
@@ -29,12 +28,8 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
     private var columnDividers: [SplitDividerHandleView] = []
     private var columnDividerConstraints: [NSLayoutConstraint] = []
     private var columnDragStartPosition: CGFloat = 0
-    /// Made when it is shown and let go when it is not: a window with a
-    /// project never shows it, yet kept a page of rows that it rebuilt on
-    /// every change to the recent projects.
+    // Only keep a recents list while the editor has no tabs.
     private var welcome: WelcomeView?
-    /// A project open and no file: a few faint shortcuts where the text goes.
-    let emptyHints = EmptyEditorHintView()
     private var tabRowHeight = EditorTabBar.defaultRowHeight
     private var tabLeadingInset: CGFloat = 0
     private var fileHistories: [URL: FileHistoryModel] = [:]
@@ -80,9 +75,6 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
         editorSplit.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(editorSplit)
 
-        emptyHints.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(emptyHints)
-
         terminalDivider.translatesAutoresizingMaskIntoConstraints = false
         terminalDivider.isHidden = true
         terminalDivider.lineIsVertical = false
@@ -104,10 +96,6 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
             editorSplit.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             editorSplit.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             editorSplit.bottomAnchor.constraint(equalTo: terminalHost.topAnchor),
-            emptyHints.topAnchor.constraint(equalTo: container.topAnchor),
-            emptyHints.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            emptyHints.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            emptyHints.bottomAnchor.constraint(equalTo: terminalHost.topAnchor),
             terminalHost.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             terminalHost.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             terminalHost.bottomAnchor.constraint(equalTo: container.bottomAnchor),
@@ -308,14 +296,12 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
             DocumentStore.shared.unregisterOpen(url, owner: pane)
             if let self, !self.openURLs.contains(url) { self.fileHistories.removeValue(forKey: url) }
         }
-        pane.canSplitRight = { [weak self, weak pane] in
-            guard let self, let pane else { return false }
-            return pane.currentURL?.isFileURL == true && self.hasRoomForAnotherColumn
+        pane.canSplitRight = { [weak self] url in
+            self?.canSplit(url) ?? false
         }
-        pane.onSplitRight = { [weak self, weak pane] in
-            guard let self, let pane else { return }
-            self.setActivePane(pane)
-            self.splitEditor()
+        pane.onSplitRight = { [weak self, weak pane] url in
+            guard let pane else { return }
+            self?.splitEditor(from: pane, url: url)
         }
         addChild(pane)
         panes.insert(pane, at: index)
@@ -366,15 +352,24 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
             + CGFloat(panes.count) * editorSplit.dividerThickness
     }
 
-    var canSplitEditor: Bool {
-        pane?.currentURL?.isFileURL == true && hasRoomForAnotherColumn
+    private func canSplit(_ url: URL?) -> Bool {
+        url?.isFileURL == true && hasRoomForAnotherColumn
     }
+
+    var canSplitEditor: Bool { canSplit(pane?.currentURL) }
 
     var hasMultipleColumns: Bool { panes.count > 1 }
 
     func splitEditor() {
-        guard canSplitEditor, let source = pane, let index = panes.firstIndex(of: source),
-              let url = source.currentURL else { return }
+        guard let source = pane, let url = source.currentURL else { return }
+        splitEditor(from: source, url: url)
+    }
+
+    // A context click can target a background tab. Leave the original column
+    // intact and carry that tab's saved selection into its new view.
+    private func splitEditor(from source: EditorPaneViewController, url: URL) {
+        guard canSplit(url), source.openURLs.contains(url),
+              let index = panes.firstIndex(of: source) else { return }
         let sourceTab = source.tabSession()
         let newPane = addPane(at: index + 1)
         view.layoutSubtreeIfNeeded()
@@ -532,18 +527,15 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
     /// on the very start page the callback exists for.
     var onWelcomeVisibilityChanged: ((Bool) -> Void)? {
         didSet {
-            reportedWelcome = wantsWelcome
-            onWelcomeVisibilityChanged?(wantsWelcome)
+            reportedWelcome = showsWelcome
+            onWelcomeVisibilityChanged?(showsWelcome)
         }
     }
     /// Last value handed to that callback, so it only fires on a change.
     private var reportedWelcome: Bool?
 
     private var hasOpenFiles: Bool { panes.contains { !$0.openURLs.isEmpty } }
-    /// The start page is for a window with no project and nothing open.
-    private var wantsWelcome: Bool { !hasOpenFiles && !hasProject }
-    /// Whether the start page is the thing on screen.
-    var showsWelcome: Bool { wantsWelcome }
+    var showsWelcome: Bool { !hasOpenFiles }
 
     private func updatePlaceholder() {
         let hasOpenFiles = self.hasOpenFiles
@@ -551,11 +543,10 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
         // Reported from the condition rather than from whether the view has
         // been built: the page is created one turn late on purpose, and the
         // sidebar must not flash in and out across that turn.
-        if reportedWelcome != wantsWelcome {
-            reportedWelcome = wantsWelcome
-            onWelcomeVisibilityChanged?(wantsWelcome)
+        if reportedWelcome != showsWelcome {
+            reportedWelcome = showsWelcome
+            onWelcomeVisibilityChanged?(showsWelcome)
         }
-        emptyHints.isHidden = hasOpenFiles || !hasProject
         // The pane (and its blank text view) must not cover the welcome screen.
         if editorSplit.isHidden == hasOpenFiles {
             if hasOpenFiles {
@@ -600,7 +591,7 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
     private var welcomePending = false
 
     private func updateWelcome() {
-        guard wantsWelcome else {
+        guard showsWelcome else {
             guard let leaving = welcome else { return }
             welcome = nil
             // Faded out and then removed, so opening a project does not snap
@@ -609,9 +600,7 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
             return
         }
         guard welcome == nil, isViewLoaded, !welcomePending else { return }
-        // A window opened for a project — `pz`, Finder, a launch argument — is
-        // handed it straight after it is made. Waiting one turn means such a
-        // window never builds a page only to drop it.
+        // Project switches briefly close all tabs before restoring the next set.
         welcomePending = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -621,20 +610,20 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
     }
 
     private func makeWelcomeIfStillWanted() {
-        guard welcome == nil, wantsWelcome else { return }
+        guard welcome == nil, showsWelcome else { return }
         let welcome = WelcomeView()
         welcome.translatesAutoresizingMaskIntoConstraints = false
         welcome.onOpenFolder = { [weak self] in self?.onOpenFolder?() }
         welcome.onOpenRecent = { [weak self] url in self?.onOpenRecent?(url) }
         welcome.onOpenChecked = { [weak self] urls in self?.onOpenChecked?(urls) }
-        // Over the pane, under the hints and the settings gear.
+        welcome.hasProject = hasProject
         welcome.alphaValue = 0
-        view.addSubview(welcome, positioned: .below, relativeTo: emptyHints)
+        view.addSubview(welcome, positioned: .below, relativeTo: terminalDivider)
         NSLayoutConstraint.activate([
             welcome.topAnchor.constraint(equalTo: view.topAnchor),
             welcome.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             welcome.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            welcome.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            welcome.bottomAnchor.constraint(equalTo: terminalHost.topAnchor),
         ])
         // After the constraints, and after a layout pass: a view still at zero
         // size when the fade starts has nothing to fade, and the page appeared
@@ -818,145 +807,3 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
         terminalSessions.values.forEach { $0.refreshAppearance() }
     }
 }
-
-/// What the editor area says with a project open and no file in it: a few
-/// shortcuts, faint and centred, the way Zed's empty pane lists them. Text,
-/// not buttons — the keys are the point.
-///
-/// Each shortcut is read from the menu item it belongs to, so the hint cannot
-/// drift from what the key does.
-final class EmptyEditorHintView: NSView {
-    /// The menu items listed, by title, in order.
-    static let titles = ["Quick Open…", "Find in Folder…", "Show Git",
-                         "Reopen Closed Tab", "Open…"]
-    /// Where the shortcuts are read from; the application's menu unless a
-    /// test hands it one.
-    var shortcutSource: NSMenu?
-
-    override var isFlipped: Bool { true }
-    /// Drawn over the editor area, never in the way of a click.
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    /// The lines are drawn by a view just their size, centred in this one.
-    /// Drawn here, they cost a bitmap the size of the whole editor area.
-    private let block = HintBlockView()
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        addSubview(block)
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    /// Each listed item that has a key, as its title and the key.
-    var lines: [(title: String, keys: String)] {
-        let source = shortcutSource ?? NSApp.mainMenu
-        return Self.titles.compactMap { title in
-            guard let item = Self.item(titled: title, in: source),
-                  let keys = Self.shortcut(of: item) else { return nil }
-            return (title.hasSuffix("…") ? String(title.dropLast()) : title, keys)
-        }
-    }
-
-    private static func item(titled title: String, in menu: NSMenu?) -> NSMenuItem? {
-        for item in menu?.items ?? [] {
-            if item.title == title { return item }
-            if let found = self.item(titled: title, in: item.submenu) { return found }
-        }
-        return nil
-    }
-
-    /// `⇧⌘F`, in the order the menu bar writes modifiers.
-    static func shortcut(of item: NSMenuItem) -> String? {
-        let key = item.keyEquivalent
-        guard !key.isEmpty else { return nil }
-        var modifiers = item.keyEquivalentModifierMask
-        // An upper-case key equivalent carries the shift with it.
-        if key != key.lowercased() { modifiers.insert(.shift) }
-        var glyphs = ""
-        if modifiers.contains(.control) { glyphs += "⌃" }
-        if modifiers.contains(.option) { glyphs += "⌥" }
-        if modifiers.contains(.shift) { glyphs += "⇧" }
-        if modifiers.contains(.command) { glyphs += "⌘" }
-        return glyphs + key.uppercased()
-    }
-
-    // The menu is read again whenever the hints are placed: on coming into a
-    // window, on being shown, and on every change of size.
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        needsLayout = true
-    }
-
-    override func viewDidUnhide() {
-        super.viewDidUnhide()
-        needsLayout = true
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        needsLayout = true
-    }
-
-    override func layout() {
-        super.layout()
-        let lines = self.lines
-        let font = Theme.uiFont(12)
-        let rowHeight: CGFloat = 28
-        func width(_ text: String) -> CGFloat {
-            ceil((text as NSString).size(withAttributes: [.font: font]).width) + 2
-        }
-        let titleWidth = lines.map { width($0.title) }.max() ?? 0
-        let keysWidth = lines.map { width($0.keys) }.max() ?? 0
-        let gap: CGFloat = 40
-        let blockWidth = min(titleWidth + gap + keysWidth, bounds.width - 32)
-        guard !lines.isEmpty, blockWidth > 0 else {
-            block.frame = .zero
-            return
-        }
-        let height = CGFloat(lines.count) * rowHeight
-        block.frame = NSRect(x: floor(bounds.midX - blockWidth / 2),
-                             y: floor(bounds.midY - height / 2),
-                             width: blockWidth, height: height)
-        block.set(lines: lines, font: font, rowHeight: rowHeight,
-                  keysWidth: keysWidth, gap: gap)
-    }
-}
-
-/// The shortcut lines themselves, set out by `EmptyEditorHintView`.
-private final class HintBlockView: NSView {
-    private var lines: [(title: String, keys: String)] = []
-    private var font = Theme.uiFont(12)
-    private var rowHeight: CGFloat = 28
-    private var keysWidth: CGFloat = 0
-    private var gap: CGFloat = 0
-
-    override var isFlipped: Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    func set(lines: [(title: String, keys: String)], font: NSFont, rowHeight: CGFloat,
-             keysWidth: CGFloat, gap: CGFloat) {
-        self.lines = lines
-        self.font = font
-        self.rowHeight = rowHeight
-        self.keysWidth = keysWidth
-        self.gap = gap
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        for (index, line) in lines.enumerated() {
-            let row = NSRect(x: 0, y: CGFloat(index) * rowHeight,
-                             width: bounds.width, height: rowHeight)
-            SidebarCellDrawing.text(line.title, font: font, color: Theme.dimText,
-                                    in: NSRect(x: row.minX, y: row.minY,
-                                               width: max(0, row.width - keysWidth - gap / 2),
-                                               height: row.height))
-            SidebarCellDrawing.text(line.keys, font: font, color: Theme.gutterActive,
-                                    in: NSRect(x: row.maxX - keysWidth, y: row.minY,
-                                               width: keysWidth, height: row.height),
-                                    alignment: .right)
-        }
-    }
-}
-

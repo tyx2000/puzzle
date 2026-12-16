@@ -43,8 +43,8 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     var onTabClosed: ((URL) -> Void)?
     /// Supplied by the editor container for synthetic file-history tabs.
     var fileHistoryProvider: ((URL) -> FileHistoryModel?)?
-    var canSplitRight: (() -> Bool)?
-    var onSplitRight: (() -> Void)?
+    var canSplitRight: ((URL) -> Bool)?
+    var onSplitRight: ((URL) -> Void)?
 
     private(set) var openURLs: [URL] = []
     private var activeIndex: Int?
@@ -237,8 +237,14 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             }
         }
         textView.onGainedFocus = { [weak self] in self?.onEditorFocus?() }
-        textView.canSplitRight = { [weak self] in self?.canSplitRight?() ?? false }
-        textView.onSplitRight = { [weak self] in self?.onSplitRight?() }
+        textView.canSplitRight = { [weak self] in
+            guard let self, let url = self.currentURL else { return false }
+            return self.canSplitRight?(url) ?? false
+        }
+        textView.onSplitRight = { [weak self] in
+            guard let self, let url = self.currentURL else { return }
+            self.onSplitRight?(url)
+        }
         textView.onExplicitCaretInteraction = { [weak self] in
             guard let self, let url = self.currentURL else { return }
             self.textView.searchResultLineLocation = nil
@@ -324,6 +330,14 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             self.onEditorFocus?()
             self.activate(index: index)
             self.focusTextArea()
+        }
+        tabBar.canSplitRight = { [weak self] index in
+            guard let self, self.openURLs.indices.contains(index) else { return false }
+            return self.canSplitRight?(self.openURLs[index]) ?? false
+        }
+        tabBar.onSplitRight = { [weak self] index in
+            guard let self, self.openURLs.indices.contains(index) else { return }
+            self.onSplitRight?(self.openURLs[index])
         }
         tabBar.onClose = { [weak self] in self?.close(index: $0) }
         tabBar.onCloseOthers = { [weak self] in self?.closeOtherTabs(around: $0) }

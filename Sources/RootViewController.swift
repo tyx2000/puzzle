@@ -141,7 +141,7 @@ final class RootViewController: NSViewController {
         sidebarWidthConstraint.isActive = true
 
         split.onDividerDrag = { [weak self] proposed in
-            self?.resizeSidebar(to: proposed)
+            self?.setSidebarWidth(proposed)
         }
 
         let splitView = split.view
@@ -154,12 +154,12 @@ final class RootViewController: NSViewController {
         }
         dividerHandle.onDrag = { [weak self] deltaX in
             guard let self else { return }
-            self.resizeSidebar(to: self.dividerDragStartWidth + deltaX)
+            self.setSidebarWidth(self.dividerDragStartWidth + deltaX)
             self.view.layoutSubtreeIfNeeded()
         }
         dividerHandle.onReset = { [weak self] in
             guard let self else { return }
-            self.resizeSidebar(to: Self.openingSidebarWidth(forWindowWidth: self.view.bounds.width))
+            self.setSidebarWidth(Self.openingSidebarWidth(forWindowWidth: self.view.bounds.width))
             self.view.layoutSubtreeIfNeeded()
         }
         dividerHandle.dividerThickness = split.splitView.dividerThickness
@@ -279,12 +279,9 @@ final class RootViewController: NSViewController {
         NSLayoutConstraint.Priority(NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - steps)
     }
 
-    func resizeSidebarForTesting(to width: CGFloat) { resizeSidebar(to: width) }
+    func resizeSidebarForTesting(to width: CGFloat) { setSidebarWidth(width) }
     /// The width the panel is kept at, shown or away.
     var sidebarWidth: CGFloat { lastSidebarWidth }
-    /// Put the panel back at a width it had, as a drag to it would — held
-    /// to the same floor and ceiling.
-    func setSidebarWidth(_ width: CGFloat) { resizeSidebar(to: width) }
     var sidebarWidthForTesting: CGFloat { sidebarWidthConstraint.constant }
     /// The width the panel is laid out at, which a narrow window can hold
     /// under the one it was given.
@@ -301,14 +298,34 @@ final class RootViewController: NSViewController {
         sidebarWidthConstraint.constant = target
     }
 
-    private func resizeSidebar(to proposedWidth: CGFloat) {
+    private func clampedSidebarWidth(_ width: CGFloat) -> CGFloat {
+        let limit = max(minimumSidebarWidth, (view.bounds.width * 0.8).rounded())
+        return min(max(width, minimumSidebarWidth), limit)
+    }
+
+    func setSidebarWidth(_ proposedWidth: CGFloat, animated: Bool = false) {
         // A width chosen by hand is not replaced by the opening default.
         hasSettledOpeningWidth = true
-        // Never let the panel take more than 80% of the window.
-        let limit = max(minimumSidebarWidth, (view.bounds.width * 0.8).rounded())
-        let width = min(max(proposedWidth, minimumSidebarWidth), limit)
-        sidebarWidthConstraint.constant = width
+        let width = clampedSidebarWidth(proposedWidth)
+        // Record the destination immediately so a second switch during the
+        // animation never saves an intermediate frame.
         lastSidebarWidth = width
+        guard !sidebarHidden || isFloating else { return }
+        let constraint = isFloating ? floatWidth! : sidebarWidthConstraint!
+        guard constraint.constant != width else { return }
+        guard animated, view.window?.isVisible == true,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            constraint.constant = width
+            return
+        }
+        view.layoutSubtreeIfNeeded()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = Self.slideDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            context.allowsImplicitAnimation = true
+            constraint.constant = width
+            self.view.layoutSubtreeIfNeeded()
+        }
     }
 
     /// A panel was asked for — ⌘1, ⌘2, ⌘3, or the bar at the panel's foot.
@@ -494,8 +511,7 @@ final class RootViewController: NSViewController {
     /// As wide as the sidebar is when it is out, so nothing in it reflows;
     /// held inside the window as a drag would be.
     private var floatPanelWidth: CGFloat {
-        let limit = max(minimumSidebarWidth, (view.bounds.width * 0.8).rounded())
-        return min(max(lastSidebarWidth, minimumSidebarWidth), limit)
+        clampedSidebarWidth(lastSidebarWidth)
     }
 
     private var floatHiddenOffset: CGFloat { -(floatWidth.constant + SidebarFloatView.shadowReach) }
@@ -504,9 +520,9 @@ final class RootViewController: NSViewController {
         guard sidebarCollapsed, sidebarHidden, !pageHidesSidebar, !isFloating,
               view.window != nil else { return }
         isFloating = true
+        floatWidth.constant = floatPanelWidth
         // Called back on its way out, it turns round where it is.
         if floatView.isHidden {
-            floatWidth.constant = floatPanelWidth
             floatLeading.constant = floatHiddenOffset
         }
         moveSidebar { self.floatView.hold(self.sidebar.view) }
@@ -677,6 +693,7 @@ final class RootViewController: NSViewController {
     /// tracking areas report it.
     func setPointerOnToggleForTesting(_ inside: Bool) { sidebarToggle.setHoveredForTesting(inside) }
     func setPointerOnFloatForTesting(_ inside: Bool) { floatPointerChanged(inside) }
+    func showFloatForTesting() { showFloat() }
     func pressEscapeForTesting() -> Bool { dismissFloat() }
     func toggleClickForTesting() { toggleClicked() }
 }

@@ -521,6 +521,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         var frame: String?
         var sidebarWidth: Double?
         var sidebarCollapsed: Bool?
+        var inactiveSidebarWidths: [String: Double]?
     }
 
     var session: Session {
@@ -528,7 +529,8 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
                 showing: projectURL?.path,
                 frame: window.map { NSStringFromRect($0.frame) },
                 sidebarWidth: Double(root.sidebarWidth),
-                sidebarCollapsed: root.sidebarCollapsed)
+                sidebarCollapsed: root.sidebarCollapsed,
+                inactiveSidebarWidths: inactiveSidebarWidths.isEmpty ? nil : inactiveSidebarWidths)
     }
 
     /// Where a window saved by `session` stood, if any of it is still on a
@@ -550,18 +552,28 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
             window?.contentView?.layoutSubtreeIfNeeded()
             root.setSidebarWidth(CGFloat(width))
         }
+        let savedWidths: [String: Double] = (session.inactiveSidebarWidths ?? [:]).reduce(into: [:]) { result, entry in
+            let canonical = URL(fileURLWithPath: entry.key).standardizedFileURL.resolvingSymlinksInPath().path
+            result[canonical] = entry.value
+        }
         for path in session.projects {
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
                   isDirectory.boolValue else { continue }
-            let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+            let url = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
             if !projects.contains(url) { projects.append(url) }
+            if let width = savedWidths[url.path] {
+                inactiveSidebarWidths[url.path] = width
+            }
         }
         updateSidebarVisibility()
         let showing = session.showing.map {
-            URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath()
+            URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
         }
         if let showing, projects.contains(showing) {
+            // An inactive path may now resolve to the active directory.
+            // Keep the width already restored on the root in that case.
+            if session.sidebarWidth != nil { inactiveSidebarWidths[showing.path] = nil }
             activateProject(showing)
         } else {
             refreshProjectTabs()
@@ -594,7 +606,12 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
     func activateProject(_ url: URL) {
         let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
         guard projects.contains(resolved) else { return }
-        if projectURL != resolved, !leaveProjectTabs() { return }
+        if projectURL != resolved {
+            guard leaveProjectTabs() else { return }
+            if let width = inactiveSidebarWidths.removeValue(forKey: resolved.path) {
+                root.setSidebarWidth(CGFloat(width), animated: true)
+            }
+        }
         loadProject(resolved)
         if let session = tabSessions.removeValue(forKey: resolved) {
             editor.restoreTabs(session)
@@ -605,6 +622,9 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
     /// when it returns. Kept while the window lives; a project closed out of
     /// the window takes its tabs with it.
     private var tabSessions: [URL: EditorViewController.TabSession] = [:]
+    // The active project's width lives on the root, including during a slide.
+    // Projects with no tabs still have a width of their own.
+    private var inactiveSidebarWidths: [String: Double] = [:]
 
     /// Empty the editor to leave the project on screen, keeping its tabs to
     /// come back to. False when a tab would not close: the project stays, and
@@ -615,6 +635,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         guard editor.closeAllTabs(reopenable: false) else { return false }
         if let leaving = projectURL, projects.contains(leaving) {
             tabSessions[leaving] = session.isEmpty ? nil : session
+            inactiveSidebarWidths[leaving.path] = Double(root.sidebarWidth)
         }
         return true
     }
@@ -1716,6 +1737,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         }
         projects.remove(at: index)
         tabSessions[resolved] = nil
+        inactiveSidebarWidths[resolved.path] = nil
         editor.closeTerminal(for: resolved)
         defer { updateSidebarVisibility() }
         // A summary outliving its project was also a wrong one: the sweep reads

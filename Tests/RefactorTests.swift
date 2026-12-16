@@ -30,7 +30,8 @@ struct RefactorTests {
             try testReadOnlyAutoSaveAndDocumentControls()
             try testMenubarStatusBarAndSettingsGUI()
             try testProjectTabBarAndActivePanel()
-            print("ALL 10 REFACTOR TEST SUITES PASSED")
+            try testProjectWidthsAndEmptyEditor()
+            print("ALL 11 REFACTOR TEST SUITES PASSED")
         } catch {
             fputs("TEST FAILED: \(error)\n", stderr)
             exit(1)
@@ -275,7 +276,220 @@ struct RefactorTests {
         try expect(editor.panesForTesting.count == 1 && editor.columnDividersForTesting.isEmpty,
                    "Merging back to 1 column left stale column dividers")
 
+        editor.open(url: fileA)
+        let tabBar = editor.activePaneForTesting?.view.subviews.compactMap { $0 as? EditorTabBar }.first
+        guard let tab = tabBar?.subviews.compactMap({ $0 as? TabPillView })
+                .first(where: { $0.tabPath == fileB.path }),
+              let menu = tab.menu(for: rightClick) else {
+            throw Failure(description: "Missing the background file tab or its context menu")
+        }
+        let tabTitles = menu.items.filter { !$0.isSeparatorItem }.map(\.title)
+        try expect(tabTitles == ["Close", "Close All", "Split Right", "Close Others", "Close Tabs to the Right"],
+                   "Unexpected file tab actions or order \(tabTitles)")
+        let splitIndex = menu.indexOfItem(withTitle: "Split Right")
+        try expect(menu.items[splitIndex].isEnabled, "Background file should allow Split Right")
+        menu.performActionForItem(at: splitIndex)
+        try expect(editor.panesForTesting.map(\.currentURL) == [fileA, fileB],
+                   "Tab menu split the wrong file or replaced the original tab")
+        let doubleClick = NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 2, pressure: 1)!
+        let tabTitlePoint = NSPoint(x: tab.frame.minX + 20, y: tab.frame.midY)
+        tab.hitTest(tabTitlePoint)?.mouseDown(with: doubleClick)
+        try expect(editor.panesForTesting.count == 3 && editor.activePaneForTesting === editor.panesForTesting[1]
+                   && editor.currentURL == fileB, "Double click should split immediately right of the clicked column")
+        editor.view.setFrameSize(NSSize(width: 800, height: 600))
+        editor.view.layoutSubtreeIfNeeded()
+        try expect(tab.menu(for: rightClick)?.item(withTitle: "Split Right")?.isEnabled == false,
+                   "Narrow editor should disable the file tab split")
+        tab.mouseDown(with: doubleClick)
+        try expect(editor.panesForTesting.count == 3, "Double click bypassed the minimum column width")
+
         print("  [PASS] testSplitContextMenuAndColumnDividers")
+    }
+
+    static func testProjectWidthsAndEmptyEditor() throws {
+        let directory = try tempDir("projects").resolvingSymlinksInPath()
+        let recentKey = "PuzzleRecentProjects"
+        let original = UserDefaults.standard.object(forKey: recentKey)
+        defer {
+            UserDefaults.standard.set(original, forKey: recentKey)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let projects = try (0..<22).map { index in
+            let folder = directory.appendingPathComponent("Project-\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            return folder
+        }
+        let workspace = WorkspaceWindowController()
+        defer { workspace.close() }
+        let root = workspace.rootForTesting
+        workspace.window?.setContentSize(NSSize(width: 1000, height: 350))
+        root.view.layoutSubtreeIfNeeded()
+        workspace.openProject(projects[0])
+        root.setSidebarWidth(360)
+        workspace.openProject(projects[1])
+        root.setSidebarWidth(510)
+        workspace.activateProject(projects[0])
+        try expect(root.sidebarWidth == 360, "A project with no tabs lost its sidebar width")
+        workspace.deactivateProject()
+        workspace.activateProject(projects[1])
+        try expect(root.sidebarWidth == 510, "Switch from folded projects lost sidebar width")
+        root.setSidebarCollapsed(true)
+        workspace.activateProject(projects[0])
+        try expect(root.sidebarCollapsed && root.sidebarWidth == 360, "Switch reopened a collapsed sidebar")
+        workspace.activateProject(projects[1])
+        root.showFloatForTesting()
+        root.view.layoutSubtreeIfNeeded()
+        try expect(root.floatViewForTesting.frame.width == 510, "Floating sidebar did not use active project width")
+        workspace.activateProject(projects[0])
+        root.view.layoutSubtreeIfNeeded()
+        try expect(root.floatViewForTesting.frame.width == 360, "Switching projects while floating did not resize float")
+        try expect(root.pressEscapeForTesting() && !root.isFloating && !root.floatViewForTesting.isHidden,
+                   "Esc should start hiding the floating sidebar")
+        workspace.activateProject(projects[1])
+        root.showFloatForTesting()
+        root.view.layoutSubtreeIfNeeded()
+        try expect(root.floatViewForTesting.frame.width == 510,
+                   "Re-showing float mid-hide kept the previous project's width")
+        root.toggleClickForTesting()
+        try expect(!root.sidebarCollapsed && root.sidebarWidth == 510,
+                   "Pinning a re-shown float overwrote the new project's sidebar width")
+        workspace.activateProject(projects[0])
+        let saved = try JSONEncoder().encode(workspace.session)
+        let restored = WorkspaceWindowController()
+        defer { restored.close() }
+        restored.window?.setContentSize(NSSize(width: 1000, height: 350))
+        restored.restore(try JSONDecoder().decode(WorkspaceWindowController.Session.self, from: saved))
+        restored.activateProject(projects[1])
+        try expect(restored.rootForTesting.sidebarWidth == 510, "Window restore lost inactive project width")
+        restored.closeProject(projects[1])
+        try expect(restored.rootForTesting.sidebarWidth == 360, "Closing the active project lost its neighbour's width")
+
+        let symlinkedProject = directory.appendingPathComponent("Project-1-Link")
+        try FileManager.default.createSymbolicLink(at: symlinkedProject, withDestinationURL: projects[1])
+        let symlinkRestored = WorkspaceWindowController()
+        defer { symlinkRestored.close() }
+        symlinkRestored.window?.setContentSize(NSSize(width: 1000, height: 350))
+        symlinkRestored.restore(WorkspaceWindowController.Session(
+            projects: [projects[0].path, symlinkedProject.path, projects[1].path],
+            showing: projects[0].path,
+            frame: nil,
+            sidebarWidth: 360,
+            sidebarCollapsed: false,
+            inactiveSidebarWidths: [symlinkedProject.path: 510]
+        ))
+        symlinkRestored.activateProject(projects[1])
+        try expect(symlinkRestored.projects == [projects[0], projects[1]]
+                   && symlinkRestored.rootForTesting.sidebarWidth == 510,
+                   "Restore lost inactive sidebar width across symlinked or duplicate project paths")
+
+        // A previously separate project now links to the active directory.
+        let merged = WorkspaceWindowController()
+        defer { merged.close() }
+        merged.window?.setContentSize(NSSize(width: 1000, height: 350))
+        merged.restore(WorkspaceWindowController.Session(
+            projects: [symlinkedProject.path, projects[1].path],
+            showing: projects[1].path,
+            frame: nil,
+            sidebarWidth: 360,
+            sidebarCollapsed: false,
+            inactiveSidebarWidths: [symlinkedProject.path: 510]
+        ))
+        try expect(merged.projects == [projects[1]] && merged.projectURL == projects[1]
+                   && merged.rootForTesting.sidebarWidth == 360,
+                   "Merged project alias overwrote the active sidebar width with \(merged.rootForTesting.sidebarWidth)")
+
+        UserDefaults.standard.set(projects.map(\.path), forKey: recentKey)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        root.view.layoutSubtreeIfNeeded()
+        guard let welcome = workspace.editor.view.subviews.compactMap({ $0 as? WelcomeView }).first,
+              let scroll = welcome.rowsForTesting().first?.enclosingScrollView else {
+            throw Failure(description: "Empty project did not show scrollable recents")
+        }
+        try expect(welcome.hasProject && welcome.openCheckedTitleForTesting == "Open checked"
+                   && root.canToggleSidebar && welcome.rowsForTesting().count == 20,
+                   "An empty editor should show 20 recents alongside the sidebar")
+        try expect(scroll.bounds.height > 0 && scroll.bounds.height < (scroll.documentView?.bounds.height ?? 0)
+                   && welcome.bounds.contains(welcome.columnFrameForTesting),
+                   "Short editor clipped its project actions or list \(welcome.bounds) \(welcome.columnFrameForTesting) \(scroll.bounds)")
+        let rows = welcome.rowsForTesting()
+        try expect(scroll.documentVisibleRect.intersects(rows[0].frame), "The list should start at the newest project")
+        rows[19].scrollToVisible(rows[19].bounds)
+        try expect(scroll.documentVisibleRect.intersects(rows[19].frame), "Last project is unreachable")
+        rows[0].scrollToVisible(rows[0].bounds)
+        func clickRow(_ row: NSView, count: Int) {
+            let point = NSPoint(x: row.frame.midX, y: row.frame.midY)
+            let event = NSEvent.mouseEvent(with: .leftMouseDown, location: row.superview!.convert(point, to: nil),
+                                          modifierFlags: [], timestamp: 0, windowNumber: workspace.window!.windowNumber,
+                                          context: nil, eventNumber: 0, clickCount: count, pressure: 1)!
+            row.hitTest(point)?.mouseDown(with: event)
+        }
+        func doubleClickRow(_ row: NSView) {
+            clickRow(row, count: 1)
+            clickRow(row, count: 2)
+        }
+        var opened: [URL] = []
+        workspace.onOpenRequested = { opened = $0 }
+        try expect(!welcome.openCheckedEnabledForTesting, "No checks should disable Open checked")
+        clickRow(rows[2], count: 1)
+        clickRow(rows[0], count: 1)
+        try expect(welcome.openCheckedEnabledForTesting, "Selecting projects did not enable Open checked")
+        welcome.openCheckedForTesting()
+        try expect(opened == [projects[0], projects[2]], "Checked projects opened out of list order")
+        try expect(welcome.checkedForTesting.isEmpty && !welcome.openCheckedEnabledForTesting,
+                   "Open checked left stale checks in WelcomeView")
+        doubleClickRow(rows[1])
+        try expect(opened == [projects[1]], "Double click should open only the clicked project")
+        try expect(welcome.checkedForTesting.isEmpty && !welcome.openCheckedEnabledForTesting,
+                   "Double click left click-1 check in WelcomeView")
+        clickRow(rows[0], count: 1)
+        clickRow(rows[2], count: 1)
+        rows[0].menu?.performActionForItem(at: 0)
+        try expect(!RecentProjects.shared.urls.contains(projects[0]) && welcome.checkedForTesting == [projects[2]]
+                   && workspace.projects.contains(projects[0]), "Removal should affect only the recent entry and its check")
+
+        workspace.onOpenRequested = nil
+        root.view.layoutSubtreeIfNeeded()
+        let liveRows = welcome.rowsForTesting()
+        doubleClickRow(liveRows[2])
+        try expect(workspace.projectURL == projects[3] && workspace.editor.welcomeShownForTesting
+                   && welcome.checkedForTesting.isEmpty && !welcome.openCheckedEnabledForTesting,
+                   "Real double-click open left stale checkmarks after reloadRecents: project=\(String(describing: workspace.projectURL)) checked=\(welcome.checkedForTesting)")
+        root.view.layoutSubtreeIfNeeded()
+        let afterOpenRows = welcome.rowsForTesting()
+        // Both folders are new to this window. Check them in reverse list order.
+        let beforeBatch = workspace.projects
+        clickRow(afterOpenRows[3], count: 1)
+        clickRow(afterOpenRows[2], count: 1)
+        try expect(welcome.checkedForTesting == [projects[2], projects[4]],
+                   "Expected two new projects in recent-list order")
+        welcome.openCheckedForTesting()
+        try expect(workspace.projects == beforeBatch + [projects[2], projects[4]]
+                   && workspace.projectURL == projects[4],
+                   "Open checked should add both projects in list order and activate the last one")
+        try expect(welcome.checkedForTesting.isEmpty && !welcome.openCheckedEnabledForTesting,
+                   "Real Open checked left stale checkmarks in empty editor")
+
+        RecentProjects.shared.clear()
+        root.view.layoutSubtreeIfNeeded()
+        try expect(welcome.rowsForTesting().isEmpty && !welcome.openCheckedEnabledForTesting,
+                   "An empty recents list kept stale checks")
+        RecentProjects.shared.add(projects[0])
+        root.view.layoutSubtreeIfNeeded()
+        let hasEqualWidthConstraint = scroll.superview?.constraints.contains {
+            (($0.firstItem === scroll && $0.secondItem === scroll.superview)
+                || ($0.firstItem === scroll.superview && $0.secondItem === scroll))
+                && $0.firstAttribute == .width && $0.secondAttribute == .width && $0.isActive
+        } ?? false
+        try expect(scroll.bounds.height >= 22 && !scroll.isHidden
+                   && abs(scroll.frame.width - welcome.columnFrameForTesting.width) < 0.5
+                   && hasEqualWidthConstraint,
+                   "First recent did not restore the list and its width constraint")
+        workspace.editor.newUntitledFile()
+        try expect(!workspace.editor.welcomeShownForTesting, "Opening a file left the project actions visible")
+        print("  [PASS] testProjectWidthsAndEmptyEditor")
     }
 
     static func testFoldRangeBadgesKeepTheirInkVisible() throws {

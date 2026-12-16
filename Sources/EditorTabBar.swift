@@ -4,6 +4,8 @@ import AppKit
 /// tabs wrap onto rows of that same height when they do not fit.
 final class EditorTabBar: NSView {
     var onSelect: ((Int) -> Void)?
+    var canSplitRight: ((Int) -> Bool)?
+    var onSplitRight: ((Int) -> Void)?
     var onClose: ((Int) -> Void)?
     var onCloseOthers: ((Int) -> Void)?
     var onCloseRight: ((Int) -> Void)?
@@ -97,6 +99,8 @@ final class EditorTabBar: NSView {
             pill.configure(title: tab.title, modified: tab.modified,
                            active: index == active, path: tab.path)
             pill.onSelect = { [weak self] in self?.onSelect?(index) }
+            pill.canSplitRight = { [weak self] in self?.canSplitRight?(index) ?? false }
+            pill.onSplitRight = { [weak self] in self?.onSplitRight?(index) }
             pill.onClose = { [weak self] in self?.onClose?(index) }
             pill.onCloseOthers = { [weak self] in self?.onCloseOthers?(index) }
             pill.onCloseRight = { [weak self] in self?.onCloseRight?(index) }
@@ -178,6 +182,8 @@ final class EditorTabBar: NSView {
 /// by the bar.
 final class TabPillView: NSView {
     var onSelect: (() -> Void)?
+    var canSplitRight: (() -> Bool)?
+    var onSplitRight: (() -> Void)?
     var onClose: (() -> Void)?
     var onCloseOthers: (() -> Void)?
     var onCloseRight: (() -> Void)?
@@ -338,10 +344,18 @@ final class TabPillView: NSView {
         needsDisplay = true
     }
 
-    // Reliable click handling (gesture recognizers inside a scroll view were
-    // swallowing clicks, so tabs could not be switched).
+    // The title takes the same clicks and context menu as the tab background.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit === label ? self : hit
+    }
+
     override func mouseDown(with event: NSEvent) {
-        onSelect?()
+        if event.clickCount == 2 {
+            splitRightAction()
+        } else {
+            onSelect?()
+        }
     }
 
     // Built per right-click rather than assigned to `menu` once, so the
@@ -357,19 +371,24 @@ final class TabPillView: NSView {
         // close, so there is never nothing for this to do.
         let all = NSMenuItem(title: "Close All",
                              action: #selector(closeAllAction), keyEquivalent: "")
+        let split = NSMenuItem(title: "Split Right",
+                               action: #selector(splitRightAction), keyEquivalent: "")
+        split.isEnabled = canSplitRight?() ?? false
         others.isEnabled = canCloseOthers
         right.isEnabled = canCloseRight
 
         let menu = NSMenu()
         // Without this AppKit re-derives enablement and ignores isEnabled above.
         menu.autoenablesItems = false
-        for item in [close, others, right, all] { item.target = self }
-        // Close All leads the batch group: it is the one that always applies,
-        // and the two below it narrow from there.
-        menu.items = [close, .separator(), all, others, right]
+        for item in [close, all, split, others, right] { item.target = self }
+        menu.items = [close, .separator(), all, split, others, right]
         return menu
     }
 
+    @objc private func splitRightAction() {
+        guard canSplitRight?() == true else { return }
+        onSplitRight?()
+    }
     @objc private func closeAction() { onClose?() }
     @objc private func closeOthersAction() { onCloseOthers?() }
     @objc private func closeRightAction() { onCloseRight?() }
