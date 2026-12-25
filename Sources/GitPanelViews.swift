@@ -30,15 +30,32 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
     private(set) var detailFields: [CommitDetailView.Field] = []
     private var detailAccent: NSColor = Theme.cursor
     private var detailDelay: DispatchWorkItem?
+    private var detailDismissal: DispatchWorkItem?
     private(set) var detailView: CommitDetailView?
     private var detailPanel: UnfoldingPopoverPanel?
     private var detailObservers: [NSObjectProtocol] = []
+    private var detailEventMonitor: Any?
+    private static weak var activeDetailOwner: GitCommitCell?
+
+    static func isPointerOverActiveDetailPanel(in window: NSWindow?) -> Bool {
+        guard let window,
+              let owner = activeDetailOwner,
+              owner.window === window,
+              let panel = owner.detailPanel, panel.isShown else { return false }
+        let rect = panel.targetFrame.isEmpty ? panel.frame : panel.targetFrame
+        return rect.contains(Pointer.location)
+    }
 
     deinit {
         detailDelay?.cancel()
         detailDelay = nil
+        detailDismissal?.cancel()
+        detailDismissal = nil
+        if let detailEventMonitor { NSEvent.removeMonitor(detailEventMonitor) }
+        detailEventMonitor = nil
         detailObservers.forEach { NotificationCenter.default.removeObserver($0) }
         detailObservers.removeAll()
+        if Self.activeDetailOwner === self { Self.activeDetailOwner = nil }
         detailPanel?.close()
         detailPanel = nil
     }
@@ -284,6 +301,8 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
     }
 
     func scheduleDetails() {
+        detailDismissal?.cancel()
+        detailDismissal = nil
         guard !showsID, detailDelay == nil, detailPanel?.isShown != true else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -300,6 +319,9 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
 
     func showDetails() {
         guard let window, let host = window.contentView, !detailFields.isEmpty else { return }
+        if let previous = Self.activeDetailOwner, previous !== self {
+            previous.closeDetailsImmediately()
+        }
         closeDetailsImmediately()
         let area = host.bounds.insetBy(dx: 8, dy: 8)
         guard area.width > 160, area.height > 80 else { return }
@@ -308,6 +330,16 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
         let width = min(400, room >= 300 ? room : area.width)
         let detail = CommitDetailView(fields: detailFields, width: width,
                                       maxHeight: area.height, accent: detailAccent)
+        detail.onPointerEntered = { [weak self] in
+            self?.detailDismissal?.cancel()
+            self?.detailDismissal = nil
+        }
+        detail.onPointerExited = { [weak self] in
+            self?.scheduleDetailDismissal()
+        }
+        if let copyOverride = detailCopyHandlerForTesting {
+            detail.onCopy = copyOverride
+        }
         let height = detail.frame.height
         var x = row.maxX + 6
         var y = host.isFlipped ? row.minY : row.maxY - height
@@ -337,19 +369,67 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
         let localRect = NSRect(origin: localOrigin, size: detail.frame.size)
         let screenRect = window.convertToScreen(host.convert(localRect, to: nil))
 
-        let panel = detailPanel ?? UnfoldingPopoverPanel(interactive: false)
+        let panel = detailPanel ?? UnfoldingPopoverPanel(interactive: true)
         detailPanel = panel
         detailView = detail
+        Self.activeDetailOwner = self
         panel.onClose = { [weak self, weak detail] in
+            detail?.removeFromSuperview()
             guard let self else { return }
             if self.detailView === detail { self.detailView = nil }
+            if Self.activeDetailOwner === self { Self.activeDetailOwner = nil }
         }
         startDetailObservers(window)
         panel.show(detail, frame: screenRect, opensDownward: opensDownward, in: window)
     }
 
+    private func isPointerOverRowOrDetails() -> Bool {
+        let screenPoint = Pointer.location
+        if let panel = detailPanel, panel.isShown {
+            let panelRect = panel.targetFrame.isEmpty ? panel.frame : panel.targetFrame
+            if panelRect.contains(screenPoint) { return true }
+        }
+        if let window, !isHiddenOrHasHiddenAncestor {
+            let rowScreen = window.convertToScreen(convert(visibleRect, to: nil))
+            if !rowScreen.isEmpty, rowScreen.contains(screenPoint) { return true }
+        }
+        return false
+    }
+
+    func scheduleDetailDismissal() {
+        detailDelay?.cancel()
+        detailDelay = nil
+        guard let detailPanel, detailPanel.isShown else { return }
+        detailDismissal?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.detailDismissal = nil
+            guard self.detailPanel?.isShown == true else { return }
+            if self.isPointerOverRowOrDetails() { return }
+            self.dismissDetails()
+        }
+        detailDismissal = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+    }
+
     private func startDetailObservers(_ owner: NSWindow) {
         stopDetailObservers()
+        detailEventMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] event in
+            guard let self, let panel = self.detailPanel, panel.isShown else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53 {
+                    self.dismissDetails()
+                    return nil
+                }
+                return event
+            }
+            if event.window !== panel {
+                self.dismissDetails()
+            }
+            return event
+        }
         let center = NotificationCenter.default
         for name in [NSWindow.didResignKeyNotification, NSWindow.didResizeNotification,
                      NSWindow.willCloseNotification] {
@@ -370,6 +450,8 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
     }
 
     private func stopDetailObservers() {
+        if let detailEventMonitor { NSEvent.removeMonitor(detailEventMonitor) }
+        detailEventMonitor = nil
         detailObservers.forEach { NotificationCenter.default.removeObserver($0) }
         detailObservers.removeAll()
     }
@@ -377,8 +459,11 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
     @objc func dismissDetails() {
         detailDelay?.cancel()
         detailDelay = nil
+        detailDismissal?.cancel()
+        detailDismissal = nil
         stopDetailObservers()
         guard let detailPanel, detailPanel.isPresented else {
+            if Self.activeDetailOwner === self { Self.activeDetailOwner = nil }
             detailView = nil
             return
         }
@@ -388,9 +473,14 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
     func closeDetailsImmediately() {
         detailDelay?.cancel()
         detailDelay = nil
+        detailDismissal?.cancel()
+        detailDismissal = nil
         stopDetailObservers()
-        detailPanel?.close()
+        if Self.activeDetailOwner === self { Self.activeDetailOwner = nil }
+        let closingView = detailView
         detailView = nil
+        detailPanel?.close()
+        closingView?.removeFromSuperview()
     }
 
     override func viewDidHide() {
@@ -409,6 +499,7 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
     }
 
     var detailPanelForTesting: UnfoldingPopoverPanel? { detailPanel }
+    var detailCopyHandlerForTesting: ((String) -> Void)?
 
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag,
               point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
@@ -1250,6 +1341,7 @@ final class GitTableView: NSTableView, PointerHoverRefreshing {
             ? (step > 0 ? 0 : numberOfRows - 1)
             : min(max(from + step, 0), numberOfRows - 1)
         keysLitRow = true
+        hoveredTimeCell?.dismissDetails()
         updateTimeHover(cell: nil, point: nil)
         setHoveredRow(next)
         if selectionHighlightStyle != .none {
@@ -1303,7 +1395,7 @@ final class GitTableView: NSTableView, PointerHoverRefreshing {
 
     private func updateTimeHover(cell: GitCommitCell?, point: NSPoint?) {
         if hoveredTimeCell !== cell {
-            hoveredTimeCell?.dismissDetails()
+            hoveredTimeCell?.scheduleDetailDismissal()
             hoveredTimeCell?.updateTimeHover(at: nil)
         }
         hoveredTimeCell = cell

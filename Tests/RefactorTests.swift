@@ -1083,6 +1083,46 @@ struct RefactorTests {
         try expect(narrowFrames[1].minY > narrowFrames[0].minY && narrowTabBar.currentHeight > EditorTabBar.defaultRowHeight,
                    "Wrapped file tabs must increase currentHeight")
 
+        // Verify file tab close button renders a visible hover hotspot on both active and inactive tabs and resets cleanly.
+        for pill in narrowTabBar.pillsForTesting {
+            pill.layoutSubtreeIfNeeded()
+            let btn = pill.closeButtonForTesting
+            guard let before = btn.bitmapImageRepForCachingDisplay(in: btn.bounds),
+                  let after = btn.bitmapImageRepForCachingDisplay(in: btn.bounds) else {
+                throw Failure(description: "Could not create bitmap rep for file tab close button")
+            }
+            pill.hoverCloseForTesting(false)
+            btn.cacheDisplay(in: btn.bounds, to: before)
+            pill.hoverCloseForTesting(true)
+            let hasFill = pill.isCloseHoveredForTesting && btn.hoverFillColor != nil
+            btn.cacheDisplay(in: btn.bounds, to: after)
+            pill.resetHover()
+            let resetOK = !pill.isCloseHoveredForTesting && btn.hoverFillColor == nil
+            let sx = before.pixelsWide / 2
+            let sy = max(1, before.pixelsHigh / 8)
+            let p0 = before.colorAt(x: sx, y: sy)?.usingColorSpace(.sRGB)
+            let p1 = after.colorAt(x: sx, y: sy)?.usingColorSpace(.sRGB)
+            let changed = p0 != nil && p1 != nil
+                && (abs(p0!.alphaComponent - p1!.alphaComponent) > 0.02
+                    || abs(p0!.redComponent - p1!.redComponent) > 0.01)
+            try expect(hasFill && resetOK && changed,
+                       "File tab close button must render a clickable hover hotspot and reset cleanly")
+        }
+        // Reloading the same active tab (e.g., modified dot toggle) must preserve close-button hover,
+        // while reusing the pill for a different path must reset it.
+        narrowTabBar.pillsForTesting[0].hoverCloseForTesting(true)
+        narrowTabBar.reload(tabs: [
+            .init(title: "VeryLongFileNameThatWouldOverflow.swift", modified: true, path: "/tmp/Long.swift"),
+            .init(title: "Second.swift", modified: false, path: "/tmp/Second.swift"),
+        ], active: 0)
+        try expect(narrowTabBar.pillsForTesting[0].isCloseHoveredForTesting,
+                   "Reloading the same active file tab must keep its close-button hover state")
+        narrowTabBar.reload(tabs: [
+            .init(title: "Other.swift", modified: false, path: "/tmp/Other.swift"),
+        ], active: 0)
+        try expect(!narrowTabBar.pillsForTesting[0].isCloseHoveredForTesting,
+                   "Reusing a file tab pill for a different path must reset its close-button hover state")
+
         // 4. Settings GUI window sizing & strict theme-driven colors (legacy overrides ignored)
         let settings = Settings.shared
         let prevTheme = settings.theme
@@ -1351,6 +1391,8 @@ struct RefactorTests {
             author: "Test", absoluteDate: "2026-12-25 11:16", email: "test@example.org",
             refs: "HEAD -> refs/heads/main, tag: refs/tags/v2", fullHash: String(repeating: "a", count: 40))
         let cell = GitCommitCell(frame: NSRect(x: 8, y: 10, width: 290, height: 26))
+        var copiedValues: [String] = []
+        cell.detailCopyHandlerForTesting = { copiedValues.append($0) }
         window.contentView!.addSubview(cell)
         cell.configure(commit: commit, pending: true, showsID: false)
         cell.showDetails()
@@ -1366,11 +1408,12 @@ struct RefactorTests {
         let windowContentScreen = window.convertToScreen(window.contentView!.bounds)
         try expect(detailPanel.isShown && detailPanel.parent === window
                    && detailPanel.hasShadow && detailPanel.isOpaque
-                   && detailPanel.ignoresMouseEvents && !detailPanel.canBecomeKey
+                   && !detailPanel.ignoresMouseEvents && !detailPanel.canBecomeKey
                    && windowContentScreen.contains(detailPanel.frame)
-                   && detail.hitTest(detail.bounds.origin) == nil,
-                   "History details must use a click-through GitChangePopover-styled child panel inside the window")
-        // Verify rendered CommitDetailView paints raisedSurface + 3pt left accent stripe.
+                   && detail.hitTest(detail.frame.origin) === detail,
+                   "History details must use an interactive non-activating GitChangePopover-styled child panel inside the window")
+        // Verify rendered CommitDetailView paints raisedSurface + 3pt left accent stripe,
+        // and hovering a left-side label paints a hover hotspot while clicking copies the right-side value.
         guard let rep = detail.bitmapImageRepForCachingDisplay(in: detail.bounds) else {
             throw Failure(description: "Could not create bitmap rep for CommitDetailView")
         }
@@ -1386,6 +1429,107 @@ struct RefactorTests {
                    && abs(stripe!.greenComponent - expectedAccent!.greenComponent) < 0.03
                    && abs(stripe!.blueComponent - expectedAccent!.blueComponent) < 0.03,
                    "Commit hover popover must paint the 3pt left accent stripe matching GitChangePopover")
+
+        let idIndex = cell.detailFields.firstIndex { $0.label == "Commit ID" }!
+        let idLabelRect = detail.labelRectForTesting(at: idIndex)
+        let idValueRect = detail.valueRectForTesting(at: idIndex)
+        guard let beforeHover = detail.bitmapImageRepForCachingDisplay(in: detail.bounds),
+              let afterHover = detail.bitmapImageRepForCachingDisplay(in: detail.bounds) else {
+            throw Failure(description: "Could not create bitmap rep for CommitDetailView hover check")
+        }
+        detail.hoverLabelForTesting(at: nil)
+        detail.cacheDisplay(in: detail.bounds, to: beforeHover)
+        detail.hoverLabelForTesting(at: idIndex)
+        detail.cacheDisplay(in: detail.bounds, to: afterHover)
+        let scaleX = CGFloat(beforeHover.pixelsWide) / max(1, detail.bounds.width)
+        let scaleY = CGFloat(beforeHover.pixelsHigh) / max(1, detail.bounds.height)
+        let lx = min(beforeHover.pixelsWide - 1, max(0, Int((idLabelRect.minX + 2) * scaleX)))
+        let ly = min(beforeHover.pixelsHigh - 1, max(0, Int((idLabelRect.minY + 2) * scaleY)))
+        let lp0 = beforeHover.colorAt(x: lx, y: ly)?.usingColorSpace(.sRGB)
+        let lp1 = afterHover.colorAt(x: lx, y: ly)?.usingColorSpace(.sRGB)
+        try expect(detail.hoveredLabelIndexForTesting == idIndex
+                   && lp0 != nil && lp1 != nil
+                   && (abs(lp0!.redComponent - lp1!.redComponent) > 0.01
+                       || abs(lp0!.greenComponent - lp1!.greenComponent) > 0.01),
+                   "Hovering a left-side field label in CommitDetailView must render a hover background")
+
+        // Clicking a right-side value does not copy; clicking a left-side label copies its right-side value.
+        let valuePoint = detail.convert(NSPoint(x: idValueRect.midX, y: idValueRect.midY), to: nil)
+        let valueDown = NSEvent.mouseEvent(with: .leftMouseDown, location: valuePoint, modifierFlags: [],
+            timestamp: 0, windowNumber: detailPanel.windowNumber, context: nil,
+            eventNumber: 1, clickCount: 1, pressure: 1)!
+        let valueUp = NSEvent.mouseEvent(with: .leftMouseUp, location: valuePoint, modifierFlags: [],
+            timestamp: 0, windowNumber: detailPanel.windowNumber, context: nil,
+            eventNumber: 1, clickCount: 1, pressure: 0)!
+        detail.mouseDown(with: valueDown)
+        detail.mouseUp(with: valueUp)
+        try expect(copiedValues.isEmpty, "Clicking the right-side value area must not trigger label copy")
+
+        let labelPoint = detail.convert(NSPoint(x: idLabelRect.midX, y: idLabelRect.midY), to: nil)
+        let labelDown = NSEvent.mouseEvent(with: .leftMouseDown, location: labelPoint, modifierFlags: [],
+            timestamp: 0, windowNumber: detailPanel.windowNumber, context: nil,
+            eventNumber: 2, clickCount: 1, pressure: 1)!
+        let labelUp = NSEvent.mouseEvent(with: .leftMouseUp, location: labelPoint, modifierFlags: [],
+            timestamp: 0, windowNumber: detailPanel.windowNumber, context: nil,
+            eventNumber: 2, clickCount: 1, pressure: 0)!
+        detail.mouseDown(with: labelDown)
+        detail.mouseUp(with: labelUp)
+        try expect(copiedValues == [commit.fullHash] && detail.copiedLabelIndexForTesting == idIndex
+                   && detailPanel.isShown,
+                   "Clicking left-side Commit ID label must copy full hash and keep popover open")
+
+        let msgIndex = cell.detailFields.firstIndex { $0.label == "Message" }!
+        detail.clickLabelForTesting(at: msgIndex)
+        try expect(copiedValues == [commit.fullHash, commit.subject],
+                   "Clicking left-side Message label must copy full subject")
+
+        // Verify per-label tooltip strings and drag-off-label hover reset.
+        let tipOnLabel = detail.view(detail, stringForToolTip: 0,
+                                     point: NSPoint(x: idLabelRect.midX, y: idLabelRect.midY), userData: nil)
+        let tipOnValue = detail.view(detail, stringForToolTip: 0,
+                                     point: NSPoint(x: idValueRect.midX, y: idValueRect.midY), userData: nil)
+        try expect(tipOnLabel == "Copy Commit ID" && tipOnValue.isEmpty,
+                   "CommitDetailView tooltips must apply per label rect and stay empty on value area")
+        let countBeforeDrag = copiedValues.count
+        detail.mouseDown(with: labelDown)
+        detail.mouseDragged(with: valueDown)
+        detail.mouseUp(with: valueUp)
+        try expect(copiedValues.count == countBeforeDrag && detail.hoveredLabelIndexForTesting == nil,
+                   "Dragging off a pressed label onto the value area must clear hover and not copy")
+
+        // Moving pointer into detail panel keeps it open across grace dismissal; moving outside dismisses
+        // and detaches CommitDetailView so interaction state resets cleanly.
+        let prevDetailPin = Pointer.pinnedForTesting
+        defer { Pointer.pinnedForTesting = prevDetailPin }
+        Pointer.pinnedForTesting = .init(location: NSPoint(x: detailPanel.targetFrame.midX,
+                                                           y: detailPanel.targetFrame.midY))
+        cell.scheduleDetailDismissal()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.28))
+        try expect(detailPanel.isShown && GitCommitCell.isPointerOverActiveDetailPanel(in: window)
+                   && !GitCommitCell.isPointerOverActiveDetailPanel(in: NSWindow()),
+                   "Moving pointer into the commit detail popover must keep it open and scope check to owning window")
+        Pointer.pinnedForTesting = .init(location: NSPoint(x: -10000, y: -10000))
+        cell.scheduleDetailDismissal()
+        let detailDismissDeadline = Date().addingTimeInterval(1.5)
+        while detailPanel.isShown, Date() < detailDismissDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        try expect(!detailPanel.isShown && detail.superview == nil
+                   && detail.hoveredLabelIndexForTesting == nil && detail.copiedLabelIndexForTesting == nil,
+                   "Dismissing CommitDetailView must detach the view and clear hover/copied interaction state")
+        Pointer.pinnedForTesting = prevDetailPin
+
+        // Opening details on a second commit cell must close the first cell's popover cleanly.
+        cell.showDetails()
+        let secondCell = GitCommitCell(frame: NSRect(x: 8, y: 40, width: 290, height: 26))
+        window.contentView!.addSubview(secondCell)
+        secondCell.configure(commit: commit, pending: false, showsID: false)
+        secondCell.showDetails()
+        try expect(!detailPanel.isShown && secondCell.detailPanelForTesting?.isShown == true,
+                   "At most one commit detail popover may remain open at a time")
+        secondCell.closeDetailsImmediately()
+        secondCell.removeFromSuperview()
+        cell.showDetails()
         // Verify animated unfold/fold path and re-entry cancellation.
         detailPanel.animatesOffscreenForTesting = true
         cell.showDetails()

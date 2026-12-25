@@ -483,12 +483,12 @@ final class RootViewController: NSViewController {
             // An exit can be missed — the window was busy, the pointer went
             // fast — so where the pointer is now has the last word. A drag
             // that started inside keeps it out until the button is let go.
-            if self.pointerIsOver(self.floatView)
-                || self.pointerIsOver(self.sidebarToggle)
-                || self.sidebar.projectTabs.containsPopupPoint(Pointer.location) {
+            if self.pointerIsOver(self.floatView) || self.pointerIsOver(self.sidebarToggle) {
                 return
             }
-            if Pointer.pressedButtons != 0 {
+            if Pointer.pressedButtons != 0
+                || self.sidebar.projectTabs.containsPopupPoint(Pointer.location)
+                || GitCommitCell.isPointerOverActiveDetailPanel(in: self.view.window) {
                 self.scheduleFloatHide()
                 return
             }

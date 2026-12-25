@@ -78,6 +78,7 @@ final class EditorTabBar: NSView {
     }
 
     var titlesForTesting: [String] { pills.map(\.titleForTesting) }
+    var pillsForTesting: [TabPillView] { pills }
     var tabFramesForTesting: [NSRect] { pills.map(\.frame) }
     var bottomDividerForTesting: FlatView { bottomDivider }
 
@@ -195,7 +196,8 @@ final class TabPillView: NSView {
     private(set) var isActive = false
 
     private let label = NSTextField(labelWithString: "")
-    private let closeButton = NSButton()
+    private let closeButton = ProjectTabCloseButton(accessibilityDescription: "Close tab",
+                                                    toolTip: "Close tab")
     private var tracking: NSTrackingArea?
     private var isHovered = false
     private var hoverAlpha: CGFloat = 0
@@ -211,11 +213,6 @@ final class TabPillView: NSView {
         super.init(frame: frameRect)
         clipsToBounds = false
         label.lineBreakMode = .byTruncatingTail
-        closeButton.isBordered = false
-        closeButton.bezelStyle = .regularSquare
-        closeButton.image = Theme.symbol("xmark", accessibilityDescription: "Close tab",
-                                         pointSize: 8, weight: .semibold)
-        closeButton.imageScaling = .scaleProportionallyDown
         closeButton.target = self
         closeButton.action = #selector(closeAction)
         addSubview(label)
@@ -225,9 +222,12 @@ final class TabPillView: NSView {
 
     var titleForTesting: String { label.stringValue }
     var isHoveredForTesting: Bool { isHovered || hoverAlpha > 0 }
+    var closeButtonForTesting: ProjectTabCloseButton { closeButton }
+    var isCloseHoveredForTesting: Bool { closeButton.isHoveredForTesting }
     func hoverForTesting(_ hovered: Bool) { setHovered(hovered) }
+    func hoverCloseForTesting(_ hovered: Bool) { closeButton.hoverForTesting(hovered) }
 
-    func resetHover() {
+    private func resetPillHover() {
         fadeTimer?.invalidate()
         fadeTimer = nil
         fadeLastTick = nil
@@ -238,6 +238,16 @@ final class TabPillView: NSView {
         }
     }
 
+    func resetHover() {
+        resetPillHover()
+        closeButton.resetHover()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        resetHover()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil { resetHover() }
@@ -246,7 +256,7 @@ final class TabPillView: NSView {
     func configure(title: String, modified: Bool, active: Bool, path: String) {
         tabPath = path
         isActive = active
-        if active { resetHover() }
+        if active { resetPillHover() }
         label.stringValue = modified ? "\(title) ●" : title
         label.font = Theme.uiFont(11.5)
         // Every tab in the same ink: the frame says which is open, and the
@@ -319,17 +329,21 @@ final class TabPillView: NSView {
         }
     }
 
+    private static let closeSize: CGFloat = 18
+    private static let closeTrailingInset: CGFloat = 6
+
     var preferredWidth: CGFloat {
         let textWidth = label.attributedStringValue.size().width
-        return 12 + ceil(textWidth) + 8 + 14 + 10
+        return 12 + ceil(textWidth) + 8 + Self.closeSize + Self.closeTrailingInset
     }
 
     override func layout() {
         super.layout()
-        let mid = (bounds.height - 14) / 2
-        closeButton.frame = NSRect(x: bounds.width - 22, y: mid, width: 14, height: 14)
+        let mid = ((bounds.height - Self.closeSize) / 2).rounded()
+        closeButton.frame = NSRect(x: bounds.width - Self.closeTrailingInset - Self.closeSize,
+                                   y: mid, width: Self.closeSize, height: Self.closeSize)
         let font = label.font ?? Theme.uiFont(11.5)
-        let labelWidth = max(0, bounds.width - 12 - 26)
+        let labelWidth = max(0, closeButton.frame.minX - 12 - 4)
         let laidOut = SidebarCellDrawing.laidOutMetrics(
             for: label.attributedStringValue, width: max(1, labelWidth - 4))
         let labelHeight = max(16, ceil(max(label.intrinsicContentSize.height,
@@ -342,6 +356,7 @@ final class TabPillView: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         needsDisplay = true
+        closeButton.needsDisplay = true
     }
 
     // The title takes the same clicks and context menu as the tab background.

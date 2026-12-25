@@ -1,11 +1,23 @@
 import AppKit
 
-/// Close button used on both top-bar project tabs and overflow popover rows,
+/// Close button used on file tabs, top-bar project tabs, and overflow popover rows,
 /// painting a subtle rounded hover/pressed background with reliable contrast.
 final class ProjectTabCloseButton: NSButton {
     private var tracking: NSTrackingArea?
     private var isHovered = false
     private var isPressed = false
+
+    init(accessibilityDescription: String = "Close project",
+         toolTip: String = "Close this project") {
+        super.init(frame: .zero)
+        title = ""
+        isBordered = false
+        bezelStyle = .regularSquare
+        image = Theme.symbol("xmark", accessibilityDescription: accessibilityDescription,
+                             pointSize: 8, weight: .semibold)
+        imageScaling = .scaleProportionallyDown
+        self.toolTip = toolTip
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -23,9 +35,13 @@ final class ProjectTabCloseButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     func resetHover() {
-        if isHovered || isPressed {
+        let hadHover = isHovered || isPressed
+        if hadHover {
             isHovered = false
             isPressed = false
+            if window == nil || isHiddenOrHasHiddenAncestor {
+                NSCursor.arrow.set()
+            }
             needsDisplay = true
         }
     }
@@ -72,8 +88,10 @@ final class ProjectTabCloseButton: NSButton {
         if let window {
             let local = convert(window.pointerLocation, from: nil)
             isHovered = bounds.contains(local)
+            if !isHovered { PointerCursor.leave(self, event: event) }
         } else {
             isHovered = false
+            NSCursor.arrow.set()
         }
         needsDisplay = true
     }
