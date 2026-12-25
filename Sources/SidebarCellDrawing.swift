@@ -45,7 +45,11 @@ enum SidebarCellDrawing {
     /// below the line box's top, not at `font.ascender` — fonts whose
     /// `hhea`/`WinAscent` exceeds `ascender` (such as custom Iosevka builds or
     /// CJK faces) otherwise land several points low.
-    static func layoutMetrics(for font: NSFont) -> FontLayoutMetrics {
+    static func layoutMetrics(for rawFont: NSFont) -> FontLayoutMetrics {
+        let font = Theme.validatedFont(rawFont)
+        guard Theme.isNonNullFont(font), font.pointSize > 0 else {
+            return FontLayoutMetrics(baselineOffset: 10, lineHeight: 15)
+        }
         let key = "\(font.fontName)|\(font.pointSize)|\(font.ascender)|\(font.descender)"
         fontMetricsLock.lock()
         if let cached = fontMetricsCache[key] {
@@ -115,19 +119,22 @@ enum SidebarCellDrawing {
     /// the same rule `FoldingLayoutManager` uses for code rows. Use the same
     /// value for adjacent labels with different font sizes so their glyphs sit
     /// on one line instead of each label being centered independently.
-    static func centeredBaseline(for font: NSFont, in rect: NSRect) -> CGFloat {
+    static func centeredBaseline(for rawFont: NSFont, in rect: NSRect) -> CGFloat {
+        let font = Theme.validatedFont(rawFont)
         // These helpers assume a flipped view, which every drawn view in Puzzle
         // is; an unflipped host lands its text somewhere else entirely.
         //
         // Rounded to a half point: a whole device pixel on a 2x display.
-        ((rect.midY + (font.ascender + font.descender) / 2) * 2).rounded() / 2
+        return ((rect.midY + (font.ascender + font.descender) / 2) * 2).rounded() / 2
     }
 
-    static func text(_ string: String, font: NSFont, color: NSColor,
+    static func text(_ string: String, font rawFont: NSFont, color: NSColor,
                      baseline: CGFloat, in rect: NSRect,
                      lineBreak: NSLineBreakMode = .byTruncatingTail,
                      alignment: NSTextAlignment = .left) {
         guard rect.width > 0, rect.height > 0, !string.isEmpty else { return }
+        let font = Theme.validatedFont(rawFont)
+        guard Theme.isNonNullFont(font) else { return }
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = lineBreak
         paragraph.alignment = alignment
@@ -250,7 +257,9 @@ enum SidebarCellDrawing {
         /// Half the height of the label's drawn glyphs, measured from its
         /// baseline. Falls back to the nominal cap-height when there is no
         /// context to measure in.
-        private static func inkHalfHeight(of label: String, font: NSFont) -> CGFloat {
+        private static func inkHalfHeight(of label: String, font rawFont: NSFont) -> CGFloat {
+            let font = Theme.validatedFont(rawFont)
+            guard Theme.isNonNullFont(font), font.pointSize > 0 else { return 4 }
             guard !label.isEmpty else { return font.capHeight / 2 }
             let line = CTLineCreateWithAttributedString(
                 NSAttributedString(string: label, attributes: [.font: font]))
@@ -304,12 +313,14 @@ enum SidebarCellDrawing {
     /// font's leading), and `capHeight` is a nominal figure this UI font does
     /// not honour. As an attachment in the same line, the two share a baseline
     /// by construction and there is nothing left to get wrong.
-    static func labelWithBadge(_ label: String, badge: String, font: NSFont,
+    static func labelWithBadge(_ label: String, badge: String, font rawFont: NSFont,
                                colour: NSColor, badgeBackground: NSColor,
                                badgeForeground: NSColor,
                                alignment: NSTextAlignment = .left,
                                lineBreak: NSLineBreakMode = .byTruncatingTail)
         -> NSAttributedString {
+        let font = Theme.validatedFont(rawFont)
+        guard Theme.isNonNullFont(font) else { return NSAttributedString(string: label) }
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = alignment
         paragraph.lineBreakMode = lineBreak
@@ -425,13 +436,16 @@ enum SidebarCellDrawing {
 
     /// Draw a primary name at its natural width and let the dim secondary path
     /// consume (and truncate inside) whatever horizontal space remains.
-    static func primaryAndSecondary(primary: String, primaryFont: NSFont,
+    static func primaryAndSecondary(primary: String, primaryFont rawPrimaryFont: NSFont,
                                     primaryColor: NSColor,
-                                    secondary: String, secondaryFont: NSFont,
+                                    secondary: String, secondaryFont rawSecondaryFont: NSFont,
                                     secondaryColor: NSColor,
                                     in rect: NSRect, gap: CGFloat = 6,
                                     primaryLineBreak: NSLineBreakMode = .byTruncatingTail) {
         guard rect.width > 0 else { return }
+        let primaryFont = Theme.validatedFont(rawPrimaryFont)
+        let secondaryFont = Theme.validatedFont(rawSecondaryFont)
+        guard Theme.isNonNullFont(primaryFont), Theme.isNonNullFont(secondaryFont) else { return }
         let baseline = centeredBaseline(for: primaryFont, in: rect)
         if secondary.isEmpty {
             text(primary, font: primaryFont, color: primaryColor,
@@ -472,8 +486,8 @@ enum SidebarCellDrawing {
     }
 
     @discardableResult
-    static func leadingAndTrailing(leading: String, leadingFont: NSFont, leadingColor: NSColor,
-                                   trailing: String, trailingFont: NSFont,
+    static func leadingAndTrailing(leading: String, leadingFont rawLeadingFont: NSFont, leadingColor: NSColor,
+                                   trailing: String, trailingFont rawTrailingFont: NSFont,
                                    trailingColor: NSColor,
                                    trailingPinned: String = "",
                                    in rect: NSRect, gap: CGFloat = 8,
@@ -483,6 +497,9 @@ enum SidebarCellDrawing {
         -> LeadingAndTrailingRects {
         var drawn = LeadingAndTrailingRects()
         guard rect.width > 0, rect.height > 0 else { return drawn }
+        let leadingFont = Theme.validatedFont(rawLeadingFont)
+        let trailingFont = Theme.validatedFont(rawTrailingFont)
+        guard Theme.isNonNullFont(leadingFont), Theme.isNonNullFont(trailingFont) else { return drawn }
         let baseline = centeredBaseline(for: leadingFont, in: rect)
         func width(_ string: String) -> CGFloat {
             // A point of slack: the measured advance rounds a hair under what

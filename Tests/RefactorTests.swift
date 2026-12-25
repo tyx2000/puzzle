@@ -1271,6 +1271,73 @@ struct RefactorTests {
         try expect(buildNode?.name == "build" && buildNode?.hasLoadedChildren == false,
                    "FSEvent inside a collapsed directory must not synchronously load its children on main thread")
 
+        // Verify nil-bridged ObjC NSFont cannot crash SidebarCellDrawing.layoutMetrics / CoreText TAttributes::ApplyFont.
+        let nilFont: NSFont = unsafeBitCast(Int(0), to: NSFont.self)
+        try expect(!Theme.isNonNullFont(nilFont),
+                   "Theme.isNonNullFont must detect a null ObjC-bridged NSFont")
+        let safeFont = Theme.validatedFont(nilFont, fallbackSize: 9.5)
+        try expect(Theme.isNonNullFont(safeFont) && safeFont.pointSize > 0,
+                   "Theme.validatedFont must substitute a valid non-null fallback font")
+        let safeMetrics = SidebarCellDrawing.layoutMetrics(for: nilFont)
+        try expect(safeMetrics.lineHeight > 0 && safeMetrics.baselineOffset > 0,
+                   "SidebarCellDrawing.layoutMetrics must handle a null-bridged NSFont without CoreText SIGABRT")
+        var drewNilFont = false
+        let drawProbe = NSImage(size: NSSize(width: 120, height: 24), flipped: true) { rect in
+            SidebarCellDrawing.text("M", font: nilFont, color: Theme.yellow, in: rect, alignment: .right)
+            SidebarCellDrawing.text("中文", font: nilFont, color: Theme.foreground, in: rect)
+            SidebarCellDrawing.primaryAndSecondary(
+                primary: "File.swift", primaryFont: nilFont, primaryColor: Theme.foreground,
+                secondary: "Sources", secondaryFont: nilFont, secondaryColor: Theme.dimText, in: rect)
+            SidebarCellDrawing.leadingAndTrailing(
+                leading: "Commit", leadingFont: nilFont, leadingColor: Theme.foreground,
+                trailing: "Author", trailingFont: nilFont, trailingColor: Theme.dimText,
+                trailingPinned: "12:00", in: rect)
+            _ = SidebarCellDrawing.labelWithBadge(
+                "Changes", badge: "3", font: nilFont, colour: Theme.foreground,
+                badgeBackground: Theme.activeRow, badgeForeground: Theme.foreground)
+            drewNilFont = true
+            return true
+        }
+        _ = drawProbe.tiffRepresentation
+        try expect(drewNilFont, "SidebarCellDrawing helpers must actually execute and draw safely with a null-bridged NSFont")
+        let monoA = Theme.monospacedSystemFont(ofSize: 9.5, weight: .semibold)
+        let monoB = Theme.monospacedSystemFont(ofSize: 9.5, weight: .semibold)
+        try expect(Theme.isNonNullFont(monoA) && monoA === monoB,
+                   "Theme.monospacedSystemFont must return a cached non-null font instance")
+
+        // Verify DefinitionNavigator declaration matching handles C/Go/Java/C++/Swift accurately
+        // and runs in linear time on an adversarial 80-word line starting with an identifier (no ReDoS).
+        let defSource = """
+        \(Array(repeating: "prose", count: 80).joined(separator: " ")) target(a, b);
+         * target(int x)
+        const char *target(int target) {
+            return "";
+        }
+        """
+        let defStart = CFAbsoluteTimeGetCurrent()
+        let defRange = DefinitionNavigator.bestDeclarationForTesting(of: "target", in: defSource)
+        let defElapsed = CFAbsoluteTimeGetCurrent() - defStart
+        let expectedDefLoc = (defSource as NSString).range(of: "*target(").location + 1
+        try expect(defRange?.location == expectedDefLoc && defElapsed < 0.2,
+                   "DefinitionNavigator must skip block-comment/prose lines and pinpoint function name without backtracking: range=\(String(describing: defRange)) expected=\(expectedDefLoc) elapsed=\(defElapsed)s")
+        for (genericLine, sym) in [
+            ("public static <T> List<T> convert(T x) {", "convert"),
+            ("std::array<int, 16> make() {", "make"),
+            ("public Map<String, ? extends Item> items() {", "items"),
+        ] {
+            let r = DefinitionNavigator.bestDeclarationForTesting(of: sym, in: genericLine)
+            try expect(r?.location == (genericLine as NSString).range(of: sym).location,
+                       "DefinitionNavigator must match generic/template declaration: \(genericLine)")
+        }
+        try expect(DefinitionNavigator.bestDeclarationForTesting(of: "target", in: " * target(int x)") == nil,
+                   "DefinitionNavigator must not treat block-comment continuation lines as declarations")
+        let goSource = "func (r *Repo) syncNow(ctx Context) error {\n    return nil\n}"
+        let goRange = DefinitionNavigator.bestDeclarationForTesting(of: "syncNow", in: goSource)
+        try expect(goRange?.location == (goSource as NSString).range(of: "syncNow").location,
+                   "DefinitionNavigator must match Go receiver method declarations")
+        let nonMatch = DefinitionNavigator.bestDeclarationForTesting(of: "syncNow", in: "funcsyncNow(1)")
+        try expect(nonMatch == nil, "DefinitionNavigator must not match missing space after func")
+
         // Tree menu removal, Git line counts and responsive history.
         let tree = FileTreeViewController()
         _ = tree.view

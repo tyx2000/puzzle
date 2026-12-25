@@ -893,8 +893,8 @@ final class GitChangeCell: GitFileActionCell {
         SidebarCellDrawing.text(status, font: Theme.uiFont(10), color: statusColor,
                                 in: NSRect(x: 6, y: 0, width: 18, height: bounds.height),
                                 alignment: .center)
-        let statsFont = NSFont.monospacedDigitSystemFont(ofSize: Theme.uiFont(9.5).pointSize,
-                                                         weight: .medium)
+        let statsFont = Theme.monospacedDigitSystemFont(ofSize: Theme.uiFont(9.5).pointSize,
+                                                        weight: .medium)
         let addText = (additions ?? 0) > 0 ? "+\(additions!)" : ""
         let delText = (deletions ?? 0) > 0 ? "-\(deletions!)" : ""
         let addWidth = addText.isEmpty ? 0 : ceil((addText as NSString).size(withAttributes: [.font: statsFont]).width) + 1

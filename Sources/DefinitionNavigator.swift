@@ -41,7 +41,8 @@ enum DefinitionNavigator {
         guard let symbol = symbol(at: location, in: source), symbol.value.count > 1 else {
             return nil
         }
-        if let range = bestDeclaration(of: symbol.value, in: text, near: location) {
+        let matcher = DeclarationMatcher(symbol: symbol.value)
+        if let range = bestDeclaration(using: matcher, in: text, near: location) {
             return Destination(url: sourceURL, utf16Location: range.location)
         }
 
@@ -59,7 +60,7 @@ enum DefinitionNavigator {
             guard let values = try? candidate.resourceValues(forKeys: [.fileSizeKey]),
                   (values.fileSize ?? 0) <= 2 * 1024 * 1024,
                   let candidateText = try? String(contentsOf: candidate, encoding: .utf8),
-                  let range = bestDeclaration(of: symbol.value, in: candidateText, near: nil) else {
+                  let range = bestDeclaration(using: matcher, in: candidateText, near: nil) else {
                 continue
             }
             return Destination(url: candidate, utf16Location: range.location)
@@ -222,33 +223,92 @@ enum DefinitionNavigator {
         return (value, NSRange(location: left, length: right - left))
     }
 
-    private static func bestDeclaration(of symbol: String, in text: String,
+    /// Pre-compiled linear-time declaration matchers reused across every
+    /// candidate file in a single `resolve(...)` lookup.
+    private struct DeclarationMatcher {
+        let symbol: String
+        let keywordRegex: NSRegularExpression?
+        let goFuncRegex: NSRegularExpression?
+        let typedFuncRegex: NSRegularExpression?
+
+        init(symbol: String) {
+            self.symbol = symbol
+            let escaped = NSRegularExpression.escapedPattern(for: symbol)
+            keywordRegex = try? NSRegularExpression(
+                pattern: #"^[\t ]*(?:(?:public|private|internal|open|static|final|export|default|async|declare|override|mutating|nonmutating)[\t ]+)*(?:func|function|class|struct|enum|protocol|actor|typealias|interface|type|def|fn|trait|const|let|var|namespace|module)[\t ]+("# + escaped + #")\b"#)
+            goFuncRegex = try? NSRegularExpression(
+                pattern: #"^[\t ]*func(?:[\t ]*\([^\n)]*\)[\t ]*|[\t ]+)("# + escaped + #")[\t ]*\("#)
+            // First token must begin with an identifier character (rejecting
+            // block-comment `* ...` lines); subsequent non-whitespace tokens
+            // allow generics/templates/arrays with possessive quantifiers so
+            // backtracking stays O(tokens) on long prose lines.
+            typedFuncRegex = try? NSRegularExpression(
+                pattern: #"^[\t ]*[A-Za-z_][A-Za-z0-9_<>,:*&?\[\]]*+[\t ]++(?:[A-Za-z0-9_<>,:*&?\[\]]++[\t ]++)*[*&]*+("# + escaped + #")[\t ]*\([^;\n]*\)[\t ]*(?:\{|$)"#)
+        }
+    }
+
+    static func bestDeclarationForTesting(of symbol: String, in text: String,
+                                          near location: Int? = nil) -> NSRange? {
+        bestDeclaration(using: DeclarationMatcher(symbol: symbol), in: text, near: location)
+    }
+
+    private static func bestDeclaration(using matcher: DeclarationMatcher, in text: String,
                                         near location: Int?) -> NSRange? {
-        let escaped = NSRegularExpression.escapedPattern(for: symbol)
-        let patterns = [
-            #"(?m)^[\t ]*(?:(?:public|private|internal|open|static|final|export|default|async|declare|override|mutating|nonmutating)\s+)*(?:func|function|class|struct|enum|protocol|actor|typealias|interface|type|def|fn|trait|const|let|var|namespace|module)\s+"# + escaped + #"\b"#,
-            #"(?m)^[\t ]*func\s*(?:\([^\n)]*\)\s*)?"# + escaped + #"\s*\("#,
-            #"(?m)^[\t ]*(?:[A-Za-z_][A-Za-z0-9_<>,:*&?\[\] ]+\s+)+"# + escaped + #"\s*\([^;\n]*\)\s*(?:\{|$)"#
-        ]
         let ns = text as NSString
+        guard ns.length > 0, !matcher.symbol.isEmpty else { return nil }
         var matches: [NSRange] = []
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-            for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-                let declaration = ns.substring(with: match.range) as NSString
-                let tokenRange = declaration.range(of: symbol, options: .backwards)
-                if tokenRange.location != NSNotFound {
-                    matches.append(NSRange(location: match.range.location + tokenRange.location,
-                                           length: tokenRange.length))
+        var searchLocation = 0
+        while searchLocation < ns.length {
+            let found = ns.range(of: matcher.symbol, options: [],
+                                 range: NSRange(location: searchLocation,
+                                                length: ns.length - searchLocation))
+            guard found.location != NSNotFound else { break }
+            let lineRange = ns.lineRange(for: found)
+            searchLocation = NSMaxRange(lineRange)
+
+            // Skip lines where the symbol appears far past any plausible modifier/return-type prefix.
+            guard found.location - lineRange.location <= 512 else { continue }
+
+            var lineEnd = NSMaxRange(lineRange)
+            while lineEnd > lineRange.location {
+                let ch = ns.character(at: lineEnd - 1)
+                if ch == 0x0A || ch == 0x0D { lineEnd -= 1 } else { break }
+            }
+            let lineLen = lineEnd - lineRange.location
+            guard lineLen > 0 else { continue }
+
+            let prefixLen = min(lineLen, max(1024, (NSMaxRange(found) - lineRange.location) + 64))
+            let prefix = ns.substring(with: NSRange(location: lineRange.location, length: prefixLen))
+            let prefixRange = NSRange(location: 0, length: prefixLen)
+
+            var matchedToken: NSRange?
+            if let m = matcher.keywordRegex?.firstMatch(in: prefix, range: prefixRange),
+               m.numberOfRanges > 1, m.range(at: 1).location != NSNotFound {
+                matchedToken = m.range(at: 1)
+            } else if let m = matcher.goFuncRegex?.firstMatch(in: prefix, range: prefixRange),
+                      m.numberOfRanges > 1, m.range(at: 1).location != NSNotFound {
+                matchedToken = m.range(at: 1)
+            } else if lineLen <= 4096 {
+                let fullLine = lineLen == prefixLen
+                    ? prefix
+                    : ns.substring(with: NSRange(location: lineRange.location, length: lineLen))
+                let fullRange = NSRange(location: 0, length: lineLen)
+                if let m = matcher.typedFuncRegex?.firstMatch(in: fullLine, range: fullRange),
+                   m.numberOfRanges > 1, m.range(at: 1).location != NSNotFound {
+                    matchedToken = m.range(at: 1)
                 }
+            }
+
+            if let token = matchedToken {
+                matches.append(NSRange(location: lineRange.location + token.location,
+                                       length: token.length))
             }
         }
         guard !matches.isEmpty else { return nil }
-        let unique = Dictionary(grouping: matches, by: \.location).compactMap(\.value.first)
-        guard let location else { return unique.min { $0.location < $1.location } }
-        let preceding = unique.filter { $0.location <= location }
+        guard let location else { return matches.first }
+        let preceding = matches.filter { $0.location <= location }
         return preceding.max { $0.location < $1.location }
-            ?? unique.min { abs($0.location - location) < abs($1.location - location) }
+            ?? matches.min { abs($0.location - location) < abs($1.location - location) }
     }
 
     private static func projectSourceFiles(in root: URL) -> [URL] {

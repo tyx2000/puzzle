@@ -252,9 +252,12 @@ final class Settings {
         var font = descriptor.flatMap { NSFont(descriptor: $0, size: size) }
             ?? NSFont(name: name, size: size)
             ?? fallback
-        if weight >= 600,
-           let bold = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) as NSFont? {
-            font = bold
+        font = Theme.validatedFont(font, fallbackSize: size)
+        if weight >= 600 {
+            let bold = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
+            if Theme.isNonNullFont(bold), bold.pointSize > 0 {
+                font = bold
+            }
         }
         return font
     }

@@ -238,8 +238,8 @@ final class WorkspaceStatusBar: FlatView {
     func refreshAppearance() {
         fillColor = Theme.barBackground
         rule.fillColor = Theme.divider
-        let statFont = NSFont.monospacedDigitSystemFont(ofSize: Theme.uiFont(11).pointSize,
-                                                        weight: .regular)
+        let statFont = Theme.monospacedDigitSystemFont(ofSize: Theme.uiFont(11).pointSize,
+                                                       weight: .regular)
         caretLabel.font = statFont
         caretLabel.textColor = Theme.dimText
         fileStatsLabel.font = statFont
@@ -440,7 +440,7 @@ final class StatusBarTextButton: NSButton {
     required init?(coder: NSCoder) { fatalError() }
 
     private var labelFont: NSFont {
-        .monospacedDigitSystemFont(ofSize: Theme.uiFont(10.5).pointSize, weight: .regular)
+        Theme.monospacedDigitSystemFont(ofSize: Theme.uiFont(10.5).pointSize, weight: .regular)
     }
 
     override var intrinsicContentSize: NSSize {

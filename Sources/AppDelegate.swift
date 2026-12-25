@@ -741,6 +741,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func registeredFontsChanged() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.registeredFontsChanged() }
+            return
+        }
         Theme.invalidateCaches()
         HighlightService.shared.evictUnused(keeping: [])
         DocumentStore.shared.reapplyDisplaySettings()

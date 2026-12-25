@@ -741,7 +741,7 @@ private final class FileTreeCell: DrawnSidebarCell {
                                            height: bounds.height),
                                 lineBreak: .byTruncatingMiddle)
         if let statusLetter, let statusBadgeColor {
-            let badgeFont = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .semibold)
+            let badgeFont = Theme.monospacedSystemFont(ofSize: 9.5, weight: .semibold)
             SidebarCellDrawing.text(statusLetter, font: badgeFont, color: statusBadgeColor,
                                     baseline: baseline,
                                     in: NSRect(x: bounds.width - 18, y: 0, width: 12, height: bounds.height),

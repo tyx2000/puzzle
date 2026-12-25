@@ -255,19 +255,86 @@ enum Theme {
 
     // Font + exact row metrics come from settings.json.
 
+    /// Objective-C factory methods imported as non-optional `NSFont` (such as
+    /// `NSFont.monospacedSystemFont(ofSize:weight:)` or `NSFontManager.convert`)
+    /// can transiently return `nil` under fontd/CoreText cache resets. Detect a
+    /// null ObjC reference before it reaches CoreText `TAttributes::ApplyFont`.
+    static func isNonNullFont(_ font: NSFont) -> Bool {
+        unsafeBitCast(font, to: UnsafeRawPointer?.self) != nil
+    }
+
+    static func validatedFont(_ font: NSFont, fallbackSize: CGFloat = 12) -> NSFont {
+        if isNonNullFont(font), font.pointSize > 0 { return font }
+        let size = max(8, fallbackSize)
+        let sys = NSFont.systemFont(ofSize: size)
+        if isNonNullFont(sys), sys.pointSize > 0 { return sys }
+        if let fixed = NSFont.userFixedPitchFont(ofSize: size), isNonNullFont(fixed), fixed.pointSize > 0 {
+            return fixed
+        }
+        if let menlo = NSFont(name: "Menlo", size: size) { return menlo }
+        if let helv = NSFont(name: "Helvetica", size: size) { return helv }
+        return sys
+    }
+
+    static func monospacedSystemFont(ofSize size: CGFloat, weight: NSFont.Weight) -> NSFont {
+        let key = "\(size)|\(weight.rawValue)"
+        let (cached, generation): (NSFont?, UInt64) = cacheLock.withLock {
+            (cachedMonospacedFonts[key], cacheGeneration)
+        }
+        if let cached { return cached }
+        let raw = NSFont.monospacedSystemFont(ofSize: size, weight: weight)
+        if isNonNullFont(raw), raw.pointSize > 0 {
+            cacheLock.withLock {
+                if cacheGeneration == generation { cachedMonospacedFonts[key] = raw }
+            }
+            return raw
+        }
+        return validatedFont(raw, fallbackSize: size)
+    }
+
+    static func monospacedDigitSystemFont(ofSize size: CGFloat, weight: NSFont.Weight) -> NSFont {
+        let key = "\(size)|\(weight.rawValue)"
+        let (cached, generation): (NSFont?, UInt64) = cacheLock.withLock {
+            (cachedMonospacedDigitFonts[key], cacheGeneration)
+        }
+        if let cached { return cached }
+        let raw = NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+        if isNonNullFont(raw), raw.pointSize > 0 {
+            cacheLock.withLock {
+                if cacheGeneration == generation { cachedMonospacedDigitFonts[key] = raw }
+            }
+            return raw
+        }
+        return validatedFont(raw, fallbackSize: size)
+    }
+
     static func editorFont() -> NSFont {
-        if let cachedFont { return cachedFont }
-        let f = Settings.shared.editorFont()
-        cachedFont = f
+        let (cached, generation): (NSFont?, UInt64) = cacheLock.withLock {
+            (cachedFont, cacheGeneration)
+        }
+        if let cached { return cached }
+        let f = validatedFont(Settings.shared.editorFont(), fallbackSize: Settings.shared.fontSize)
+        if isNonNullFont(f), f.pointSize > 0 {
+            cacheLock.withLock {
+                if cacheGeneration == generation { cachedFont = f }
+            }
+        }
         return f
     }
 
     /// UI font for the left panel / tabs / panels. `size` is a 12pt-baseline
     /// hint; `ui_font_size` in settings.json scales the whole hierarchy.
     static func uiFont(_ size: CGFloat = 12) -> NSFont {
-        if let cached = cachedUIFonts[size] { return cached }
-        let f = Settings.shared.uiFont(baseline: size)
-        cachedUIFonts[size] = f
+        let (cached, generation): (NSFont?, UInt64) = cacheLock.withLock {
+            (cachedUIFonts[size], cacheGeneration)
+        }
+        if let cached { return cached }
+        let f = validatedFont(Settings.shared.uiFont(baseline: size), fallbackSize: size)
+        if isNonNullFont(f), f.pointSize > 0 {
+            cacheLock.withLock {
+                if cacheGeneration == generation { cachedUIFonts[size] = f }
+            }
+        }
         return f
     }
 
@@ -279,30 +346,52 @@ enum Theme {
     /// Natural vs. target line height. The layout-manager delegate fixes every
     /// fragment to this target and centers its baseline inside the line box.
     static func lineMetrics() -> (natural: CGFloat, target: CGFloat) {
-        let natural: CGFloat
-        if let cachedNaturalLineHeight {
-            natural = cachedNaturalLineHeight
-        } else {
-            let computed = NSLayoutManager().defaultLineHeight(for: editorFont())
-            cachedNaturalLineHeight = computed
-            natural = computed
+        let (cached, generation): (CGFloat?, UInt64) = cacheLock.withLock {
+            (cachedNaturalLineHeight, cacheGeneration)
         }
-        return (natural, Settings.shared.codeLineHeight)
+        if let cached { return (cached, Settings.shared.codeLineHeight) }
+        let font = editorFont()
+        guard isNonNullFont(font), font.pointSize > 0 else {
+            return (max(12, Settings.shared.fontSize * 1.25), Settings.shared.codeLineHeight)
+        }
+        let computed = NSLayoutManager().defaultLineHeight(for: font)
+        cacheLock.withLock {
+            if cacheGeneration == generation { cachedNaturalLineHeight = computed }
+        }
+        return (computed, Settings.shared.codeLineHeight)
     }
 
     /// Width of one character (the editor font is monospaced).
     static func characterWidth() -> CGFloat {
-        if let cachedCharWidth { return cachedCharWidth }
-        let w = ("0" as NSString).size(withAttributes: [.font: editorFont()]).width
-        cachedCharWidth = w
+        let (cached, generation): (CGFloat?, UInt64) = cacheLock.withLock {
+            (cachedCharWidth, cacheGeneration)
+        }
+        if let cached { return cached }
+        let font = editorFont()
+        guard isNonNullFont(font), font.pointSize > 0 else {
+            return max(6, Settings.shared.fontSize * 0.6)
+        }
+        let w = ("0" as NSString).size(withAttributes: [.font: font]).width
+        cacheLock.withLock {
+            if cacheGeneration == generation { cachedCharWidth = w }
+        }
         return w
     }
 
     /// Width of one space character in the current editor font.
     static func spaceWidth() -> CGFloat {
-        if let cachedSpaceWidth { return cachedSpaceWidth }
-        let w = (" " as NSString).size(withAttributes: [.font: editorFont()]).width
-        cachedSpaceWidth = w
+        let (cached, generation): (CGFloat?, UInt64) = cacheLock.withLock {
+            (cachedSpaceWidth, cacheGeneration)
+        }
+        if let cached { return cached }
+        let font = editorFont()
+        guard isNonNullFont(font), font.pointSize > 0 else {
+            return max(6, Settings.shared.fontSize * 0.6)
+        }
+        let w = (" " as NSString).size(withAttributes: [.font: font]).width
+        cacheLock.withLock {
+            if cacheGeneration == generation { cachedSpaceWidth = w }
+        }
         return w
     }
 
@@ -312,8 +401,12 @@ enum Theme {
     // time meant a font lookup plus a text measurement per call, and a fresh
     // NSParagraphStyle object retained by every attribute run in every buffer.
     // Cache them and invalidate when settings change.
+    private static let cacheLock = NSLock()
+    private static var cacheGeneration: UInt64 = 0
     private static var cachedFont: NSFont?
     private static var cachedUIFonts: [CGFloat: NSFont] = [:]
+    private static var cachedMonospacedFonts: [String: NSFont] = [:]
+    private static var cachedMonospacedDigitFonts: [String: NSFont] = [:]
     private static var cachedParagraph: NSParagraphStyle?
     private static var cachedCharWidth: CGFloat?
     private static var cachedSpaceWidth: CGFloat?
@@ -323,29 +416,40 @@ enum Theme {
 
     /// Called from Settings.reload() so cached metrics don't go stale.
     static func invalidateCaches() {
-        cachedFont = nil
-        cachedUIFonts.removeAll()
-        cachedParagraph = nil
-        cachedCharWidth = nil
-        cachedSpaceWidth = nil
-        cachedNaturalLineHeight = nil
-        cachedAttributes.removeAll()
-        // Symbols are appearance-independent templates, but clearing here also
-        // bounds the cache if future settings add configurable symbol sizes.
-        cachedSymbols.removeAll()
+        cacheLock.withLock {
+            cacheGeneration &+= 1
+            cachedFont = nil
+            cachedUIFonts.removeAll()
+            cachedMonospacedFonts.removeAll()
+            cachedMonospacedDigitFonts.removeAll()
+            cachedParagraph = nil
+            cachedCharWidth = nil
+            cachedSpaceWidth = nil
+            cachedNaturalLineHeight = nil
+            cachedAttributes.removeAll()
+            // Symbols are appearance-independent templates, but clearing here also
+            // bounds the cache if future settings add configurable symbol sizes.
+            cachedSymbols.removeAll()
+        }
         SidebarCellDrawing.invalidateCaches()
     }
 
     static func paragraphStyle() -> NSParagraphStyle {
-        if let cachedParagraph { return cachedParagraph }
-        let p = NSMutableParagraphStyle()
+        let (hit, generation): (NSParagraphStyle?, UInt64) = cacheLock.withLock {
+            (cachedParagraph, cacheGeneration)
+        }
+        if let hit { return hit }
         let target = lineMetrics().target
+        let charW = characterWidth()
+        let p = NSMutableParagraphStyle()
         p.minimumLineHeight = target
         p.maximumLineHeight = target
-        p.defaultTabInterval = characterWidth() * CGFloat(Settings.shared.tabSize)
+        p.defaultTabInterval = charW * CGFloat(Settings.shared.tabSize)
         p.tabStops = []
         let frozen = p.copy() as! NSParagraphStyle
-        cachedParagraph = frozen
+        cacheLock.withLock {
+            if cacheGeneration == generation { cachedParagraph = frozen }
+        }
         return frozen
     }
 
@@ -426,13 +530,21 @@ enum Theme {
     /// Attributes shared by the editor text and the gutter numbers, so both sit
     /// on the same baseline.
     static func textAttributes(color: NSColor) -> [NSAttributedString.Key: Any] {
-        if let hit = cachedAttributes[color] { return hit }
+        let (hit, generation): ([NSAttributedString.Key: Any]?, UInt64) = cacheLock.withLock {
+            (cachedAttributes[color], cacheGeneration)
+        }
+        if let hit { return hit }
+        let font = editorFont()
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: editorFont(),
+            .font: font,
             .foregroundColor: color,
             .paragraphStyle: paragraphStyle(),
         ]
-        cachedAttributes[color] = attrs
+        if isNonNullFont(font), font.pointSize > 0 {
+            cacheLock.withLock {
+                if cacheGeneration == generation { cachedAttributes[color] = attrs }
+            }
+        }
         return attrs
     }
 
@@ -443,7 +555,10 @@ enum Theme {
                        pointSize: CGFloat? = nil,
                        weight: NSFont.Weight = .regular) -> NSImage? {
         let key = "\(name)|\(pointSize ?? 0)|\(weight.rawValue)|\(accessibilityDescription ?? "")"
-        if let image = cachedSymbols[key] { return image }
+        let (image, generation): (NSImage?, UInt64) = cacheLock.withLock {
+            (cachedSymbols[key], cacheGeneration)
+        }
+        if let image { return image }
         guard var image = NSImage(systemSymbolName: name,
                                   accessibilityDescription: accessibilityDescription) else {
             return nil
@@ -452,7 +567,9 @@ enum Theme {
             image = image.withSymbolConfiguration(
                 .init(pointSize: pointSize, weight: weight)) ?? image
         }
-        cachedSymbols[key] = image
+        cacheLock.withLock {
+            if cacheGeneration == generation { cachedSymbols[key] = image }
+        }
         return image
     }
 }
