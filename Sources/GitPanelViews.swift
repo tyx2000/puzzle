@@ -27,6 +27,22 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
         }
     }
     private var showsID = true
+    private(set) var detailFields: [CommitDetailView.Field] = []
+    private var detailAccent: NSColor = Theme.cursor
+    private var detailDelay: DispatchWorkItem?
+    private(set) var detailView: CommitDetailView?
+    private var detailPanel: UnfoldingPopoverPanel?
+    private var detailObservers: [NSObjectProtocol] = []
+
+    deinit {
+        detailDelay?.cancel()
+        detailDelay = nil
+        detailObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        detailObservers.removeAll()
+        detailPanel?.close()
+        detailPanel = nil
+    }
+
     private var metaColor = NSColor.clear
     private var subjectColor = Theme.foreground
     private var graphRow: GitHistoryGraph.Row?
@@ -74,7 +90,11 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
     func configure(commit: GitService.Commit, pending: Bool, showsID: Bool = true,
                    graphRow: GitHistoryGraph.Row? = nil, graphWidth: CGFloat = 0,
                    inherited: Bool = false, currentBranch: String? = nil) {
+        closeDetailsImmediately()
         self.showsID = showsID
+        detailFields = showsID ? [] : CommitDetailView.fields(for: commit, pending: pending)
+        detailAccent = Theme.cursor
+        updateToolTip()
         self.currentBranch = currentBranch
         self.graphRow = graphRow
         self.graphWidth = graphWidth
@@ -127,9 +147,9 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
         var content = NSRect(x: 8 + graphWidth, y: 0,
                              width: max(0, bounds.width - 16 - graphWidth),
                              height: bounds.height)
-        var refsCut = false
+        var refsCut = !showsID && !refDecorations.isEmpty
         var idCut = false
-        if !refDecorations.isEmpty, content.width > 0 {
+        if showsID, !refDecorations.isEmpty, content.width > 0 {
             let naturalWidth = GitRefLabelsDrawing.width(refDecorations,
                                                          currentBranch: currentBranch)
             // Refs identify the commit, but on a narrow project sidebar they
@@ -167,10 +187,33 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
                              width: max(0, content.width - taken), height: content.height)
         }
         drawnSubjectXForTesting = content.minX
+        let metaFont = Theme.uiFont(9.5)
+        let subjectFont = Theme.uiFont(11)
+        let gap: CGFloat = showsID ? Self.columnGap : 4
+        let compactDate = date.count >= 11 && date.dropFirst(4).first == "-"
+            ? String(date.dropFirst(5)) : date
+        // Adapt to the column width. Also check the
+        // measured date, since UI font scaling can make it wider.
+        let budget = floor(content.width * (showsID ? 0.6 : 0.68))
+        func fits(_ stamp: String) -> Bool {
+            let width = ceil((stamp as NSString).size(withAttributes: [.font: metaFont]).width) + 2
+            return width + (author.isEmpty ? 0 : gap + 24) <= budget
+        }
+        let drawnDate: String
+        if (showsID || bounds.width >= 285) && fits(date) {
+            drawnDate = date
+        } else if (showsID || bounds.width >= 205) && fits(compactDate) {
+            drawnDate = compactDate
+        } else {
+            drawnDate = ""
+        }
+        let drawnAuthor = drawnDate.isEmpty ? "" : author
+        let metadataCompacted = drawnDate != date || drawnAuthor != author
         let drawn = SidebarCellDrawing.leadingAndTrailing(
-            leading: subject, leadingFont: Theme.uiFont(11), leadingColor: subjectColor,
-            trailing: author, trailingFont: Theme.uiFont(9.5), trailingColor: metaColor,
-            trailingPinned: date, in: content, gap: Self.columnGap,
+            leading: subject, leadingFont: subjectFont, leadingColor: subjectColor,
+            trailing: drawnAuthor, trailingFont: metaFont, trailingColor: metaColor,
+            trailingPinned: drawnDate, in: content, gap: gap,
+            trailingShare: showsID ? 0.6 : 0.68,
             drawPinnedBackground: drawTimeAction)
         if drawn.pinned.isEmpty { timeActionRect = .zero }
         drawnSubjectRectForTesting = drawn.leading
@@ -181,11 +224,11 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
             !text.isEmpty
                 && ceil((text as NSString).size(withAttributes: [.font: font]).width) > box.width + 0.5
         }
-        let anyCut = refsCut || idCut
-            || cut(subject, Theme.uiFont(11), drawn.leading)
-            || cut(author, Theme.uiFont(9.5), drawn.trailing)
-            || cut(date, Theme.uiFont(9.5), drawn.pinned)
-        cutShort = anyCut ? fullText : nil
+        let anyCut = refsCut || idCut || metadataCompacted
+            || cut(subject, subjectFont, drawn.leading)
+            || cut(drawnAuthor, metaFont, drawn.trailing)
+            || cut(drawnDate, metaFont, drawn.pinned)
+        cutShort = showsID && anyCut ? fullText : nil
     }
 
     private var isTimeActionHovered: Bool {
@@ -217,7 +260,7 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
 
     /// Message; then id, name and time; then the branches, if any.
     private var fullText: String {
-        let meta = [showsID ? commitID : "", commitAuthor, date]
+        let meta = [commitID, commitAuthor, date]
             .filter { !$0.isEmpty }.joined(separator: " · ")
         var lines = [subject, meta]
         if !refDecorations.isEmpty { lines.append(refDecorations.map(\.name).joined(separator: ", ")) }
@@ -227,11 +270,145 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
     /// The tip covers the whole row, and asks what to say only when it is
     /// about to show — after the row has been drawn at the width it has.
     override func setFrameSize(_ newSize: NSSize) {
-        if frame.size != newSize { timeActionRect = .zero }
+        if frame.size != newSize {
+            timeActionRect = .zero
+            closeDetailsImmediately()
+        }
         super.setFrameSize(newSize)
-        removeAllToolTips()
-        addToolTip(bounds, owner: self, userData: nil)
+        updateToolTip()
     }
+
+    private func updateToolTip() {
+        removeAllToolTips()
+        if showsID { addToolTip(bounds, owner: self, userData: nil) }
+    }
+
+    func scheduleDetails() {
+        guard !showsID, detailDelay == nil, detailPanel?.isShown != true else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.detailDelay = nil
+            guard let window = self.window, window.isKeyWindow,
+                  self.visibleRect.contains(self.convert(window.pointerLocation, from: nil)),
+                  !self.isHiddenOrHasHiddenAncestor, !DividerGrip.isLit(in: window),
+                  !PuzzleScroller.isDragging else { return }
+            self.showDetails()
+        }
+        detailDelay = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.38, execute: work)
+    }
+
+    func showDetails() {
+        guard let window, let host = window.contentView, !detailFields.isEmpty else { return }
+        closeDetailsImmediately()
+        let area = host.bounds.insetBy(dx: 8, dy: 8)
+        guard area.width > 160, area.height > 80 else { return }
+        let row = convert(bounds, to: host)
+        let room = area.maxX - row.maxX - 6
+        let width = min(400, room >= 300 ? room : area.width)
+        let detail = CommitDetailView(fields: detailFields, width: width,
+                                      maxHeight: area.height, accent: detailAccent)
+        let height = detail.frame.height
+        var x = row.maxX + 6
+        var y = host.isFlipped ? row.minY : row.maxY - height
+        var opensDownward = true
+        if room < width {
+            x = row.minX
+            if host.isFlipped {
+                if area.maxY - row.maxY >= height + 4 {
+                    y = row.maxY + 4
+                    opensDownward = true
+                } else {
+                    y = row.minY - height - 4
+                    opensDownward = false
+                }
+            } else {
+                if row.minY - area.minY >= height + 4 {
+                    y = row.minY - height - 4
+                    opensDownward = true
+                } else {
+                    y = row.maxY + 4
+                    opensDownward = false
+                }
+            }
+        }
+        let localOrigin = NSPoint(x: min(max(area.minX, x), area.maxX - width),
+                                  y: min(max(area.minY, y), area.maxY - height))
+        let localRect = NSRect(origin: localOrigin, size: detail.frame.size)
+        let screenRect = window.convertToScreen(host.convert(localRect, to: nil))
+
+        let panel = detailPanel ?? UnfoldingPopoverPanel(interactive: false)
+        detailPanel = panel
+        detailView = detail
+        panel.onClose = { [weak self, weak detail] in
+            guard let self else { return }
+            if self.detailView === detail { self.detailView = nil }
+        }
+        startDetailObservers(window)
+        panel.show(detail, frame: screenRect, opensDownward: opensDownward, in: window)
+    }
+
+    private func startDetailObservers(_ owner: NSWindow) {
+        stopDetailObservers()
+        let center = NotificationCenter.default
+        for name in [NSWindow.didResignKeyNotification, NSWindow.didResizeNotification,
+                     NSWindow.willCloseNotification] {
+            detailObservers.append(center.addObserver(forName: name, object: owner, queue: .main) {
+                [weak self] _ in self?.closeDetailsImmediately()
+            })
+        }
+        detailObservers.append(center.addObserver(forName: NSApplication.didResignActiveNotification,
+                                                  object: nil, queue: .main) {
+            [weak self] _ in self?.closeDetailsImmediately()
+        })
+        if let clip = enclosingScrollView?.contentView {
+            detailObservers.append(center.addObserver(forName: NSView.boundsDidChangeNotification,
+                                                      object: clip, queue: .main) {
+                [weak self] _ in self?.closeDetailsImmediately()
+            })
+        }
+    }
+
+    private func stopDetailObservers() {
+        detailObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        detailObservers.removeAll()
+    }
+
+    @objc func dismissDetails() {
+        detailDelay?.cancel()
+        detailDelay = nil
+        stopDetailObservers()
+        guard let detailPanel, detailPanel.isPresented else {
+            detailView = nil
+            return
+        }
+        detailPanel.dismiss()
+    }
+
+    func closeDetailsImmediately() {
+        detailDelay?.cancel()
+        detailDelay = nil
+        stopDetailObservers()
+        detailPanel?.close()
+        detailView = nil
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        closeDetailsImmediately()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { closeDetailsImmediately() }
+    }
+
+    override func viewWillMove(toSuperview newSuperview: NSView?) {
+        if newSuperview == nil { closeDetailsImmediately() }
+        super.viewWillMove(toSuperview: newSuperview)
+    }
+
+    var detailPanelForTesting: UnfoldingPopoverPanel? { detailPanel }
 
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag,
               point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
@@ -240,7 +417,10 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
 
     var subjectForTesting: String { subject }
     var metaForTesting: String { "\(author)  ·  \(date)" }
-    var toolTipForTesting: String { view(self, stringForToolTip: 0, point: .zero, userData: nil) }
+    var toolTipForTesting: String {
+        showsID ? view(self, stringForToolTip: 0, point: .zero, userData: nil)
+            : detailFields.map(\.value).joined(separator: "\n")
+    }
     var graphWidthForTesting: CGFloat { graphWidth }
     var graphRowForTesting: GitHistoryGraph.Row? { graphRow }
     var refLabelsForTesting: [String] { refDecorations.map(\.name) }
@@ -602,11 +782,15 @@ final class GitChangeCell: GitFileActionCell {
     private var name = ""
     private var folder = ""
     private var statusColor = NSColor.clear
+    private var additions: Int?
+    private var deletions: Int?
 
     func configure(entry: GitService.Status.Entry) {
+        icon = .file(URL(fileURLWithPath: entry.path))
         status = entry.displayCode
         statusColor = entry.isUntracked ? Theme.green : Theme.yellow
-        icon = .file(URL(fileURLWithPath: entry.path))
+        additions = entry.additions
+        deletions = entry.deletions
         name = (entry.path as NSString).lastPathComponent
         folder = (entry.path as NSString).deletingLastPathComponent
         toolTip = entry.path
@@ -618,21 +802,63 @@ final class GitChangeCell: GitFileActionCell {
         SidebarCellDrawing.text(status, font: Theme.uiFont(10), color: statusColor,
                                 in: NSRect(x: 6, y: 0, width: 18, height: bounds.height),
                                 alignment: .center)
-        SidebarCellDrawing.icon(icon,
-                                in: NSRect(x: 26, y: floor((bounds.height - 13) / 2),
-                                           width: 13, height: 13))
-        // Leave room for the actions only while the pointer is on the row.
-        let nameBox = NSRect(x: 44, y: 0, width: max(0, bounds.width - 52 - actionsWidth),
+        let statsFont = NSFont.monospacedDigitSystemFont(ofSize: Theme.uiFont(9.5).pointSize,
+                                                         weight: .medium)
+        let addText = (additions ?? 0) > 0 ? "+\(additions!)" : ""
+        let delText = (deletions ?? 0) > 0 ? "-\(deletions!)" : ""
+        let addWidth = addText.isEmpty ? 0 : ceil((addText as NSString).size(withAttributes: [.font: statsFont]).width) + 1
+        let delWidth = delText.isEmpty ? 0 : ceil((delText as NSString).size(withAttributes: [.font: statsFont]).width) + 1
+        let statsGap: CGFloat = (!addText.isEmpty && !delText.isEmpty) ? 4 : 0
+        let statsTotalWidth = addWidth + statsGap + delWidth
+        let trailingActionSpan = actionsWidth > 0 ? actionsWidth + 4 : 8
+        let showIconWithStats = bounds.width - trailingActionSpan - statsTotalWidth >= 92
+        let candidateNameX: CGFloat = showIconWithStats ? 44 : 24
+        let maxNameWithStats = bounds.width - candidateNameX - trailingActionSpan - statsTotalWidth - 6
+        let showStats = statsTotalWidth > 0 && maxNameWithStats >= 16
+        showsStatsForTesting = showStats
+        let showIcon = showStats ? showIconWithStats : (bounds.width - trailingActionSpan >= 92)
+        if showIcon {
+            SidebarCellDrawing.icon(icon, in: NSRect(
+                x: 26, y: floor((bounds.height - 13) / 2), width: 13, height: 13))
+        }
+        let nameX: CGFloat = showIcon ? 44 : 24
+        let reservedRight = trailingActionSpan + (showStats ? statsTotalWidth + 6 : 0)
+
+        let nameBox = NSRect(x: nameX, y: 0, width: max(0, bounds.width - nameX - reservedRight),
                              height: bounds.height)
         drawnNameRectForTesting = nameBox
         SidebarCellDrawing.primaryAndSecondary(
             primary: name, primaryFont: Theme.uiFont(11), primaryColor: Theme.foreground,
             secondary: folder, secondaryFont: Theme.uiFont(9.5), secondaryColor: Theme.dimText,
             in: nameBox, gap: 5, primaryLineBreak: .byTruncatingMiddle)
+
+        if showStats {
+            let baseline = SidebarCellDrawing.centeredBaseline(for: Theme.uiFont(11), in: bounds)
+            var statRight = bounds.width - trailingActionSpan
+            if !delText.isEmpty {
+                let delRect = NSRect(x: statRight - delWidth, y: 0, width: delWidth, height: bounds.height)
+                SidebarCellDrawing.text(delText, font: statsFont, color: Theme.diffRemovedText,
+                                        baseline: baseline, in: delRect, alignment: .right)
+                statRight = delRect.minX - statsGap
+            }
+            if !addText.isEmpty {
+                let addRect = NSRect(x: statRight - addWidth, y: 0, width: addWidth, height: bounds.height)
+                SidebarCellDrawing.text(addText, font: statsFont, color: Theme.diffAddedText,
+                                        baseline: baseline, in: addRect, alignment: .right)
+            }
+        }
         drawActions()
     }
 
     var nameForTesting: String { name }
+    private(set) var showsStatsForTesting = false
+    var diffStatsTextForTesting: String {
+        let parts = [
+            (additions ?? 0) > 0 ? "+\(additions!)" : nil,
+            (deletions ?? 0) > 0 ? "-\(deletions!)" : nil,
+        ].compactMap { $0 }
+        return parts.joined(separator: " ")
+    }
     private(set) var drawnNameRectForTesting: NSRect = .zero
 }
 
@@ -928,6 +1154,7 @@ final class GitTableView: NSTableView, PointerHoverRefreshing {
     /// list, not the cell, hears a click on a row's plain views, and without
     /// this it selected the row: discard and open showed the diff instead.
     override func mouseDown(with event: NSEvent) {
+        hoveredTimeCell?.dismissDetails()
         pressedCommit = nil
         let point = convert(event.locationInWindow, from: nil)
         let row = self.row(at: point), column = self.column(at: point)
@@ -1060,6 +1287,7 @@ final class GitTableView: NSTableView, PointerHoverRefreshing {
 
     private func updateHoveredRow(with event: NSEvent) {
         hover(at: convert(event.locationInWindow, from: nil))
+        hoveredTimeCell?.scheduleDetails()
     }
 
     /// Nothing is lit by the pointer while a scroller is dragged: the rows it
@@ -1074,7 +1302,10 @@ final class GitTableView: NSTableView, PointerHoverRefreshing {
     }
 
     private func updateTimeHover(cell: GitCommitCell?, point: NSPoint?) {
-        if hoveredTimeCell !== cell { hoveredTimeCell?.updateTimeHover(at: nil) }
+        if hoveredTimeCell !== cell {
+            hoveredTimeCell?.dismissDetails()
+            hoveredTimeCell?.updateTimeHover(at: nil)
+        }
         hoveredTimeCell = cell
         if let cell { cell.updateTimeHover(at: point.map { cell.convert($0, from: self) }) }
     }
@@ -1188,8 +1419,19 @@ final class CommitMessageTextView: NSTextView {
     /// Typing changes whether there is anything to commit.
     var onTextChange: (() -> Void)?
 
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        needsDisplay = true
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        needsDisplay = true
+    }
+
     override func didChangeText() {
         super.didChangeText()
+        needsDisplay = true
         onTextChange?()
     }
 
@@ -1199,6 +1441,7 @@ final class CommitMessageTextView: NSTextView {
         get { super.string }
         set {
             super.string = newValue
+            needsDisplay = true
             onTextChange?()
         }
     }
@@ -1213,7 +1456,7 @@ final class CommitMessageTextView: NSTextView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard string.isEmpty, !placeholder.isEmpty else { return }
+        guard !hasMarkedText(), string.isEmpty, !placeholder.isEmpty else { return }
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font ?? Theme.uiFont(11),
             .foregroundColor: Theme.dimText,

@@ -119,15 +119,12 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
             // Clicking the project already showing collapses it: the tree
             // folds away and the start page comes back, which is where the
             // other projects are chosen from.
-            if self.projectURL == wanted {
+            if self.projectURL == wanted, self.sidebar.visiblePanel == .project {
                 self.deactivateProject()
             } else {
-                self.activateProject(wanted)
+                if self.projectURL != wanted { self.activateProject(wanted) }
+                if self.projectURL == wanted { self.sidebar.showFiles() }
             }
-        }
-        sidebar.onPullProjectRow = { [weak self] index in
-            guard let self, self.projects.indices.contains(index) else { return }
-            self.pullProject(self.projects[index])
         }
         sidebar.onCloseProjectRow = { [weak self] index in
             guard let self, self.projects.indices.contains(index) else { return }
@@ -135,20 +132,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         }
         onProjectsChanged = { [weak self] in self?.refreshProjectTabs() }
         sidebar.fileTree.onOpenFile = { [weak self] url in self?.editor.open(url: url) }
-        sidebar.fileTree.onGitHistory = { [weak self] url in self?.showFileHistory(for: url) }
-        sidebar.fileTree.onFileSystemChanged = { [weak self] in
-            self?.sidebar.refreshGitPanelIfLoaded()
-            self?.refreshGit(requireFollowUp: true)
-        }
-        sidebar.fileTree.canMutatePath = { [weak self] url in
-            self?.editor.canMutatePath(url) ?? true
-        }
-        sidebar.fileTree.onPathRenamed = { [weak self] oldURL, newURL in
-            self?.editor.pathRenamed(from: oldURL, to: newURL)
-        }
-        sidebar.fileTree.onPathDeleted = { [weak self] url in
-            self?.editor.pathDeleted(url)
-        }
         sidebar.onSearchResult = { [weak self] url, line in
             self?.editor.jumpToLine(line, in: url)
         }
@@ -186,14 +169,16 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
             // one it ran in still counts the changes it committed.
             if directory != self.projectURL { self.refreshProjectSummaries(all: true) }
         }
-        // The name goes back to the list it was chosen from.
-        sidebar.projectTitle.onProjectClick = { [weak self] in self?.sidebar.showFiles() }
-        // The branch in the title band opens the project's Git panel. (The
-        // branch on a project row only says which branch it is.)
-        sidebar.projectTitle.onBranchClick = { [weak self] in self?.sidebar.showGit() }
         let status = root.statusBar
+        status.projectButton.target = self
+        status.projectButton.action = #selector(showFiles(_:))
+        for button in [status.pullButton, sidebar.projectsPanel.heading.pullButton] {
+            button.target = self
+            button.action = #selector(pullActiveProject(_:))
+        }
         for (button, action) in [(status.openButton, #selector(openFolder(_:))),
                                  (status.searchButton, #selector(toggleProjectSearch(_:))),
+                                 (status.settingsButton, #selector(showSettings(_:))),
                                  (status.terminalButton, #selector(toggleProjectTerminal(_:)))] {
             button.target = self
             button.action = action
@@ -487,7 +472,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         editor.setTabRowHeight(fileTabHeight)
         sidebar.setFileTabHeight(fileTabHeight)
         root.setTabRowHeight(fileTabHeight)
-        // The sidebar's toggle, and the project/branch strip after it, start
+        // The sidebar's toggle, and the project tabs after it, start
         // after the last traffic light rather than at a guessed offset — the
         // buttons move with the system metrics.
         let lastButton = window.standardWindowButton(.zoomButton) ?? closeButton
@@ -662,7 +647,8 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         sidebar.clearChanges(for: url)
         sidebar.setDirectory(url)
         // Show the name straight away; the branch follows the Git refresh.
-        sidebar.setProjectTitle(project: url.lastPathComponent, branch: "")
+        root.statusBar.showProject(url)
+        publishSyncing()
         root.statusBar.setProjectAvailable(true)
         refreshWindowTitle(activeFile: nil)
         refreshGit()
@@ -1112,31 +1098,8 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func showFileHistory(for file: URL) {
-        guard let directory = projectURL else { return }
-        let rootPath = directory.standardizedFileURL.path
-        let filePath = file.standardizedFileURL.path
-        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
-        guard filePath.hasPrefix(prefix) else { return }
-        let relative = String(filePath.dropFirst(prefix.count))
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let commits = GitService.log(file: file, in: directory)
-            DispatchQueue.main.async {
-                guard let self, self.projectURL == directory else { return }
-                let previewURL = self.diffPreviewURL(
-                    in: directory, path: relative, commit: "file-history-table")
-                self.editor.showFileHistory(FileHistoryModel(
-                    tabURL: previewURL,
-                    repository: directory,
-                    relativePath: relative,
-                    displayName: "\(file.lastPathComponent) History",
-                    commits: commits))
-            }
-        }
-    }
-
     /// What a tab shows, read from its URL: a diff tab names its path, and a
-    /// commit's diff the commit too. A file's history is not a row anywhere.
+    /// commit's diff the commit too.
     static func openTab(for url: URL) -> OpenTab {
         guard url.scheme == DocumentStore.diffScheme,
               let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
@@ -1340,10 +1303,16 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func publishSyncing() {
-        sidebar.setSyncingProjects(Set(showingSync.map(\.path)))
+        let syncing = projectURL.map { showingSync.contains($0) } ?? false
+        root.statusBar.pullButton.isSyncing = syncing
+        sidebar.projectsPanel.heading.pullButton.isSyncing = syncing
     }
 
-    /// The Git mark on a project's row: bring the remote's commits into the
+    @objc private func pullActiveProject(_ sender: Any?) {
+        if let projectURL { pullProject(projectURL) }
+    }
+
+    /// The status bar's Git mark: bring the remote's commits into the
     /// branch — when that is a fast-forward. Anything else, the branch and
     /// the remote having both moved on or a change in the way, is Git's to
     /// explain and the user's to settle; nothing is merged behind their back.
@@ -1457,14 +1426,10 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
                             ? .init(head: status.head, ahead: status.ahead,
                                     hasUpstream: status.hasUpstream, branch: status.branch)
                             : .init())
-                    self.sidebar.setProjectTitle(
-                        project: projectURL.lastPathComponent,
-                        branch: status.isRepo ? status.branch : "")
                     self.root.statusBar.showGitStatus(
                         branch: status.isRepo ? status.branch : nil,
-                        changes: status.isRepo ? status.entries.count : 0)
-                    // The row beside the tree says the same thing the title
-                    // strip does, and hears it at the same moment.
+                        changes: status.isRepo ? status.entries.count : 0,
+                        user: status.userName)
                     self.noteSummary(branch: status.isRepo ? status.branch : "",
                                      user: status.isRepo ? status.userName : "",
                                      changes: status.isRepo ? status.entries.count : 0,
@@ -1790,8 +1755,8 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         sidebar.fileTree.clearRoot()
         sidebar.clearChanges(for: nil)
         sidebar.setDirectory(nil)
-        sidebar.setProjectTitle(project: "", branch: "")
-        root.statusBar.showGitStatus(branch: nil, changes: 0)
+        root.statusBar.showProject(nil)
+        publishSyncing()
         root.statusBar.setProjectAvailable(false)
         // Bumping the generation discards a refresh that is already in flight,
         // which would otherwise arrive and speak for a project that is no
@@ -1842,7 +1807,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
             // count is the same number the project on screen reports from its
             // own refresh, so a row does not change meaning when it is opened.
             let found = wanted.map { url -> (URL, ProjectSummary) in
-                let status = GitService.status(in: url)
+                let status = GitService.status(in: url, includeDiffStats: false)
                 return (url, ProjectSummary(branch: status.isRepo ? status.branch : "",
                                             user: status.isRepo ? status.userName : "",
                                             changes: status.isRepo ? status.entries.count : 0))

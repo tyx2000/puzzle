@@ -25,16 +25,6 @@ enum SidebarIcon {
         return .symbol(Theme.symbol(expanded ? "folder.fill" : "folder"),
                        expanded ? Theme.blue : Theme.folderClosed)
     }
-
-    /// The placeholder icon for a row being named for the first time.
-    static func newItem(folder: Bool) -> SidebarIcon {
-        if folder {
-            return FileIcons.folderIconName(for: "", expanded: false).map(SidebarIcon.material)
-                ?? .symbol(Theme.symbol("folder"), Theme.folderClosed)
-        }
-        return FileIcons.fileIconName(for: "").map(SidebarIcon.material)
-            ?? .symbol(Theme.symbol("doc.text"), Theme.dimText)
-    }
 }
 
 /// Lightweight drawing shared by the high-density sidebar rows. The table and

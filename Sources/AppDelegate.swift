@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 
 /// App-level concerns only: the menu bar, and the set of open windows.
 /// Everything per-window lives in `WorkspaceWindowController`.
@@ -58,6 +59,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsChanged),
             name: Settings.didChange, object: nil)
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(registeredFontsChanged),
+            name: NSNotification.Name(kCTFontManagerRegisteredFontsChangedNotification as String),
+            object: nil)
 
         // When the app is launched WITH a document (Finder open-with, or `pz`),
         // `application(_:openFiles:)` fires BEFORE this method and has already
@@ -424,7 +429,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let i = args.firstIndex(of: "--diff"), i + 1 < args.count,
                let dir = controller.projectURL {
                 let path = args[i + 1]
-                if let entry = GitService.status(in: dir).entries.first(where: { $0.path == path }) {
+                if let entry = GitService.status(in: dir, includeDiffStats: false).entries.first(where: { $0.path == path }) {
                     controller.sidebar.showGit()
                     controller.showDiff(for: entry, in: dir)
                 }
@@ -731,6 +736,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // table, so the cache cannot survive a settings change.
         HighlightService.shared.evictUnused(keeping: [])
         // Re-apply fonts/metrics to every open window.
+        DocumentStore.shared.reapplyDisplaySettings()
+        windows.forEach { $0.refreshDisplay() }
+    }
+
+    @objc private func registeredFontsChanged() {
+        Theme.invalidateCaches()
+        HighlightService.shared.evictUnused(keeping: [])
         DocumentStore.shared.reapplyDisplaySettings()
         windows.forEach { $0.refreshDisplay() }
     }

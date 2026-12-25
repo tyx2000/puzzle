@@ -35,6 +35,14 @@ final class SearchInputView: NSView, NSTextFieldDelegate {
     private var fieldToEdge: NSLayoutConstraint!
     private var focused = false
 
+    var isInFileSearch = false {
+        didSet {
+            optionStack.spacing = isInFileSearch ? 2 : 8
+            fieldToOptions.constant = isInFileSearch ? -3 : -8
+            updateClearButton()
+        }
+    }
+
     /// Inline file-tree editors reuse the same chrome without search options.
     var showsOptions = true {
         didSet {
@@ -148,6 +156,11 @@ final class SearchInputView: NSView, NSTextFieldDelegate {
 
     var hasKeyboardFocus: Bool { field.currentEditor() != nil }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        if isInFileSearch { updateClearButton() }
+    }
+
     /// Empty the query the way the Escape key does, without closing anything.
     func clear() {
         guard !field.stringValue.isEmpty else { return }
@@ -159,7 +172,8 @@ final class SearchInputView: NSView, NSTextFieldDelegate {
 
     /// Nothing to clear, nothing to show: the button appears with the text.
     private func updateClearButton() {
-        let shouldShow = !field.stringValue.isEmpty
+        // In narrow editor columns the query takes priority over the clear icon.
+        let shouldShow = !field.stringValue.isEmpty && (!isInFileSearch || bounds.width >= 154)
         guard clearButton.isHidden == shouldShow else { return }
         clearButton.isHidden = !shouldShow
     }
@@ -171,7 +185,9 @@ final class SearchInputView: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
 
+    var queryWidthForTesting: CGFloat { field.frame.width }
     var showsClearButtonForTesting: Bool { !clearButton.isHidden }
+    var clearHoveredForTesting: Bool { clearButton.isHoveredForTesting }
     func clickClearForTesting() { clearButton.performClickForTesting() }
     func setClearHoveredForTesting(_ on: Bool) { clearButton.setHoveredForTesting(on) }
     /// In this view's own coordinates: the button lives inside the trailing
@@ -241,8 +257,19 @@ private final class ClearButton: NSView {
 
     override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
     override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
-    override func mouseDown(with event: NSEvent) { onClick?() }
-    func performClickForTesting() { onClick?() }
+    override func viewDidHide() {
+        super.viewDidHide()
+        if hovered { hovered = false; needsDisplay = true }
+    }
+    override func mouseDown(with event: NSEvent) {
+        if hovered { hovered = false; needsDisplay = true }
+        onClick?()
+    }
+    var isHoveredForTesting: Bool { hovered }
+    func performClickForTesting() {
+        if hovered { hovered = false; needsDisplay = true }
+        onClick?()
+    }
     func setHoveredForTesting(_ on: Bool) {
         hovered = on
         needsDisplay = true

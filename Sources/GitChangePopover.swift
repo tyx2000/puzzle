@@ -195,6 +195,7 @@ final class GitChangePopoverController: NSViewController {
 /// edge over the code in the code's own colour, it read as more code.
 final class GitChangeSurfaceView: NSView {
     var accent: NSColor = Theme.raisedEdge { didSet { needsDisplay = true } }
+    var drawsTrailingEdge = false { didSet { needsDisplay = true } }
     static let accentWidth: CGFloat = 3
 
     override var isFlipped: Bool { true }
@@ -207,6 +208,185 @@ final class GitChangeSurfaceView: NSView {
         Theme.raisedEdge.setFill()
         NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
         NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
+        if drawsTrailingEdge {
+            NSRect(x: bounds.width - 1, y: 0, width: 1, height: bounds.height).fill()
+        }
+    }
+}
+
+/// Shared borderless child panel with the same raised surface, shadow, and
+/// unfold/move/fold animations as `GitChangePanel`.
+final class UnfoldingPopoverPanel: NSPanel {
+    var onClose: (() -> Void)?
+
+    private let interactive: Bool
+    private let clip = GitChangeClipView()
+    private(set) var isPresented = false
+    private(set) var isClosing = false
+    private(set) var opensDownward = true
+    private(set) var targetFrame: NSRect = .zero
+    private var animationGeneration = 0
+
+    var animatesOffscreenForTesting = false
+    private(set) var lastAnimationForTesting: String?
+
+    init(interactive: Bool) {
+        self.interactive = interactive
+        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                   backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        isOpaque = true
+        backgroundColor = Theme.raisedSurface
+        hasShadow = true
+        hidesOnDeactivate = true
+        becomesKeyOnlyIfNeeded = true
+        ignoresMouseEvents = !interactive
+        acceptsMouseMovedEvents = interactive
+        contentView = clip
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    var isShown: Bool { isPresented && !isClosing }
+
+    private func folded(_ frame: NSRect) -> NSRect {
+        NSRect(x: frame.minX, y: opensDownward ? frame.maxY : frame.minY,
+               width: frame.width, height: 0)
+    }
+
+    private func applyImmediate(frame: NSRect? = nil, alpha: CGFloat? = nil) {
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            if let frame { self.animator().setFrame(frame, display: true) }
+            if let alpha { self.animator().alphaValue = alpha }
+        }
+    }
+
+    func show(_ view: NSView, frame target: NSRect, opensDownward: Bool, in owner: NSWindow) {
+        guard target.width > 0, target.height > 0 else { return }
+        animationGeneration += 1
+        self.opensDownward = opensDownward
+        targetFrame = target
+        clip.anchorsToBottom = !opensDownward
+        clip.contentSize = target.size
+        clip.show(view)
+        isPresented = true
+        isClosing = false
+        ignoresMouseEvents = !interactive
+        backgroundColor = Theme.raisedSurface
+
+        let ownerVisible = owner.isVisible
+        let shouldAnimate = ownerVisible || animatesOffscreenForTesting
+        let reduce = GitChangePanel.reducesMotion
+        // Configure initial frame and alpha BEFORE attaching to a visible owner
+        // so AppKit never flashes a stale frame at full opacity for 1 frame.
+        if shouldAnimate {
+            lastAnimationForTesting = reduce ? "appear-fade" : "appear-unfold"
+            applyImmediate(frame: reduce ? target : folded(target), alpha: 0)
+        } else {
+            lastAnimationForTesting = "appear-instant"
+            applyImmediate(frame: target, alpha: 1)
+        }
+        if parent !== owner {
+            parent?.removeChildWindow(self)
+            owner.addChildWindow(self, ordered: .above)
+        }
+        if shouldAnimate {
+            if ownerVisible { orderFront(nil) }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = GitChangePanel.appearDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                if !reduce { self.animator().setFrame(target, display: true) }
+                self.animator().alphaValue = 1
+            }
+        }
+    }
+
+    func update(view: NSView? = nil, frame target: NSRect,
+                opensDownward: Bool? = nil, animated: Bool = true) {
+        guard target.width > 0, target.height > 0 else { return }
+        animationGeneration += 1
+        if let opensDownward {
+            self.opensDownward = opensDownward
+            clip.anchorsToBottom = !opensDownward
+        }
+        targetFrame = target
+        clip.contentSize = target.size
+        if let view { clip.show(view) }
+        isPresented = true
+        isClosing = false
+        ignoresMouseEvents = !interactive
+        backgroundColor = Theme.raisedSurface
+
+        let shouldAnimate = animated && ((parent?.isVisible == true) || animatesOffscreenForTesting)
+        let reduce = GitChangePanel.reducesMotion
+        if shouldAnimate, !reduce {
+            lastAnimationForTesting = "move-unfold"
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = GitChangePanel.moveDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                self.animator().setFrame(target, display: true)
+                self.animator().alphaValue = 1
+            }
+        } else if shouldAnimate {
+            lastAnimationForTesting = "move-fade"
+            applyImmediate(frame: target)
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = GitChangePanel.appearDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                self.animator().alphaValue = 1
+            }
+        } else {
+            lastAnimationForTesting = "move-instant"
+            applyImmediate(frame: target, alpha: 1)
+        }
+    }
+
+    func dismiss() {
+        guard isPresented, !isClosing else { return }
+        isClosing = true
+        ignoresMouseEvents = true
+        animationGeneration += 1
+        let generation = animationGeneration
+        let shouldAnimate = (parent?.isVisible == true) || animatesOffscreenForTesting
+        guard shouldAnimate else {
+            lastAnimationForTesting = "disappear-instant"
+            finish()
+            return
+        }
+        let reduce = GitChangePanel.reducesMotion
+        lastAnimationForTesting = reduce ? "disappear-fade" : "disappear-fold"
+        let base = frame.height > 0 ? frame : targetFrame
+        let flat = folded(base)
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = GitChangePanel.disappearDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            if !reduce { self.animator().setFrame(flat, display: true) }
+            self.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            guard let self, self.isClosing, self.animationGeneration == generation else { return }
+            self.finish()
+        })
+    }
+
+    override func close() {
+        animationGeneration += 1
+        isClosing = true
+        finish()
+    }
+
+    private func finish() {
+        parent?.removeChildWindow(self)
+        orderOut(nil)
+        applyImmediate(alpha: 1)
+        isPresented = false
+        isClosing = false
+        ignoresMouseEvents = !interactive
+        let closed = onClose
+        onClose = nil
+        closed?()
     }
 }
 

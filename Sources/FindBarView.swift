@@ -48,15 +48,17 @@ final class FindBarView: FlatView {
         bottomBorder = true
 
         input.placeholder = "Find in file…"
+        input.isInFileSearch = true
         input.translatesAutoresizingMaskIntoConstraints = false
         input.onChange = { [weak self] text, options in self?.recompute(text, options) }
         input.onSubmit = { [weak self] _, _ in self?.step(1) }
         input.onNavigate = { [weak self] delta in self?.step(delta) }
         input.onCancel = { [weak self] in self?.onClose?() }
 
-        countLabel.font = Theme.uiFont(10.5)
+        countLabel.font = Theme.uiFont(9.5)
         countLabel.textColor = Theme.dimText
         countLabel.alignment = .right
+        countLabel.lineBreakMode = .byTruncatingMiddle
         countLabel.translatesAutoresizingMaskIntoConstraints = false
         countLabel.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
@@ -66,7 +68,7 @@ final class FindBarView: FlatView {
 
         let controls = NSStackView(views: [countLabel, prev, next, close])
         controls.orientation = .horizontal
-        controls.spacing = 6
+        controls.spacing = 4
         controls.translatesAutoresizingMaskIntoConstraints = false
 
         // The disclosure sits left of the query, where the replace row appears.
@@ -109,8 +111,12 @@ final class FindBarView: FlatView {
         addSubview(controls)
         addSubview(replaceRow)
         heightConstraint = heightAnchor.constraint(equalToConstant: 42)
+        // Leave at least 24pt of editable text beside the search options.
+        // A long count can truncate when a split reaches its minimum width.
+        let queryWidth = input.widthAnchor.constraint(greaterThanOrEqualToConstant: 110)
+        queryWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            heightConstraint,
+            heightConstraint, queryWidth,
             replaceToggle.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             // Centred on the query field, not pinned a fixed distance from the
             // top: the button's own height comes from its image, so the offset
@@ -119,10 +125,10 @@ final class FindBarView: FlatView {
             input.leadingAnchor.constraint(equalTo: replaceToggle.trailingAnchor, constant: 4),
             input.topAnchor.constraint(equalTo: topAnchor, constant: 6),
             input.heightAnchor.constraint(equalToConstant: 30),
-            input.trailingAnchor.constraint(equalTo: controls.leadingAnchor, constant: -8),
-            controls.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            input.trailingAnchor.constraint(equalTo: controls.leadingAnchor, constant: -4),
+            controls.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             controls.centerYAnchor.constraint(equalTo: input.centerYAnchor),
-            countLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 60),
+            countLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 24),
 
             replaceRow.topAnchor.constraint(equalTo: input.bottomAnchor, constant: 4),
             replaceRow.leadingAnchor.constraint(equalTo: input.leadingAnchor),
@@ -158,7 +164,7 @@ final class FindBarView: FlatView {
         b.target = self
         b.action = action
         b.translatesAutoresizingMaskIntoConstraints = false
-        b.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        b.widthAnchor.constraint(equalToConstant: 18).isActive = true
         b.heightAnchor.constraint(equalToConstant: 20).isActive = true
         return b
     }
@@ -213,7 +219,7 @@ final class FindBarView: FlatView {
 
     func refreshFonts() {
         input.refreshFonts()
-        countLabel.font = Theme.uiFont(10.5)
+        countLabel.font = Theme.uiFont(9.5)
         replaceInput.font = Theme.uiFont(12)
         replaceInput.backgroundColor = Theme.inputBackground
         replaceInput.textColor = Theme.foreground
@@ -486,14 +492,10 @@ final class FindBarView: FlatView {
 
     private func updateCount() {
         defer { onMatchesChanged?() }
-        if matches.isEmpty {
-            countLabel.stringValue = input.stringValue.isEmpty ? "" : "No results"
-        } else if totalMatches > matches.count {
-            // Say so rather than reporting the cap as the truth.
-            countLabel.stringValue = "\(current + 1) of \(matches.count) (\(totalMatches) found)"
-        } else {
-            countLabel.stringValue = "\(current + 1) of \(matches.count)"
-        }
+        let capped = totalMatches > matches.count
+        countLabel.stringValue = input.stringValue.isEmpty ? "" :
+            "\(current + 1)/\(matches.count)\(capped ? "+" : "")"
+        countLabel.toolTip = capped ? "\(totalMatches) found, navigating the first \(matches.count)" : nil
     }
 
     /// Which match the bar is on, by its place in the text.

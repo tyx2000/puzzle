@@ -21,17 +21,12 @@ enum OpenTab: Equatable {
 /// changes the panel width.
 final class SidebarViewController: NSViewController {
     let fileTree = FileTreeViewController()
-    /// Project name + branch beside the traffic lights (the panel owns that
-    /// strip of the titlebar because it is the view underneath it).
-    let projectTitle = ProjectTitleView()
-    /// The Projects panel: the window's projects, with the selected one's tree
-    /// expanded under its row.
+    /// One row beside the traffic lights, shared by all three sidebar panels.
+    let projectTabs = ProjectTabBar()
     private(set) lazy var projectsPanel = ProjectsPanelViewController(fileTree: fileTree)
     /// A project row was chosen, or its ✕ was clicked.
     var onSelectProjectRow: ((Int) -> Void)?
     var onCloseProjectRow: ((Int) -> Void)?
-    /// The Git mark on a project row was clicked: pull that project.
-    var onPullProjectRow: ((Int) -> Void)?
     // Search and Git each own an outline/table view, scroll view, controls and
     // (for Git) another NSTextView. Most windows never show both panels, so do
     // not build those view trees until the user asks for them.
@@ -68,7 +63,7 @@ final class SidebarViewController: NSViewController {
     /// The 1pt line under the traffic-light band.
     private let titleSeparator = FlatView()
     private var containerTopConstraint: NSLayoutConstraint!
-    private var projectTitleLeadingConstraint: NSLayoutConstraint!
+    private var projectTabsLeadingConstraint: NSLayoutConstraint!
     /// Which panel is currently visible.
     private(set) var visiblePanel: SidebarPanel = .project {
         didSet { if oldValue != visiblePanel { onPanelChanged?(visiblePanel) } }
@@ -79,11 +74,11 @@ final class SidebarViewController: NSViewController {
         root.fillColor = Theme.panelBackground
 
         containerView.translatesAutoresizingMaskIntoConstraints = false
-        projectTitle.translatesAutoresizingMaskIntoConstraints = false
+        projectTabs.translatesAutoresizingMaskIntoConstraints = false
         titleSeparator.translatesAutoresizingMaskIntoConstraints = false
         titleSeparator.fillColor = Theme.divider
         root.addSubview(containerView)
-        root.addSubview(projectTitle)
+        root.addSubview(projectTabs)
         root.addSubview(titleSeparator)
 
         containerTopConstraint = containerView.topAnchor.constraint(
@@ -91,17 +86,17 @@ final class SidebarViewController: NSViewController {
         // Sits in the band the panel leaves empty for the traffic lights; the
         // window controller supplies the real inset once AppKit has laid the
         // buttons out.
-        projectTitleLeadingConstraint = projectTitle.leadingAnchor.constraint(
+        projectTabsLeadingConstraint = projectTabs.leadingAnchor.constraint(
             equalTo: root.leadingAnchor, constant: 78)
         NSLayoutConstraint.activate([
             // Match the editor's first tab row while clearing the traffic lights.
             containerTopConstraint,
-            projectTitleLeadingConstraint,
+            projectTabsLeadingConstraint,
             // The strip is exactly the file-tab band, so its text sits on the
             // traffic lights' centre line.
-            projectTitle.topAnchor.constraint(equalTo: root.topAnchor),
-            projectTitle.bottomAnchor.constraint(equalTo: containerView.topAnchor),
-            projectTitle.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -6),
+            projectTabs.topAnchor.constraint(equalTo: root.topAnchor),
+            projectTabs.bottomAnchor.constraint(equalTo: containerView.topAnchor),
+            projectTabs.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             titleSeparator.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             titleSeparator.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             titleSeparator.bottomAnchor.constraint(equalTo: containerView.topAnchor),
@@ -113,9 +108,8 @@ final class SidebarViewController: NSViewController {
         ])
         self.view = root
 
-        projectsPanel.onSelect = { [weak self] in self?.onSelectProjectRow?($0) }
-        projectsPanel.onClose = { [weak self] in self?.onCloseProjectRow?($0) }
-        projectsPanel.onPull = { [weak self] in self?.onPullProjectRow?($0) }
+        projectTabs.onSelect = { [weak self] in self?.onSelectProjectRow?($0) }
+        projectTabs.onClose = { [weak self] in self?.onCloseProjectRow?($0) }
         // The changes column opens a diff the same way the Git panel's list
         // does — it is the same list, beside the tree instead of instead of it.
         projectsPanel.changes.onOpenDiff = { [weak self] entry, directory in
@@ -219,15 +213,11 @@ final class SidebarViewController: NSViewController {
         containerTopConstraint.constant = height
     }
 
-    /// Start the project/branch strip after the actual traffic lights.
+    /// Start the project tabs after the actual traffic lights.
     func setTitlebarLeadingInset(_ inset: CGFloat) {
-        projectTitleLeadingConstraint.constant = inset
+        projectTabsLeadingConstraint.constant = inset
     }
-    var titlebarLeadingInsetForTesting: CGFloat { projectTitleLeadingConstraint.constant }
-
-    func setProjectTitle(project: String, branch: String) {
-        projectTitle.configure(project: project, branch: branch)
-    }
+    var titlebarLeadingInsetForTesting: CGFloat { projectTabsLeadingConstraint.constant }
 
     var fileTreeTopInsetForTesting: CGFloat { containerTopConstraint.constant }
     /// The Git panel, if it has been built.
@@ -260,16 +250,18 @@ final class SidebarViewController: NSViewController {
     }
 
     /// The window's projects, newest last, and which one is showing.
-    func setProjects(_ projects: [(name: String, branch: String, user: String,
-                                   changes: Int, path: String)],
-                     active: Int?) {
-        projectsPanel.configure(projects: projects, active: active)
-    }
-
-    /// The projects, by path, with a fetch or a pull running: their rows'
-    /// Git marks show it.
-    func setSyncingProjects(_ paths: Set<String>) {
-        projectsPanel.setSyncing(paths)
+    func setProjects(_ projects: [ProjectRowView.Project], active: Int?) {
+        let index = active.flatMap { projects.indices.contains($0) ? $0 : nil }
+        let current = index.map { projects[$0] }
+        projectTabs.reload(items: projects.map { .init(name: $0.name, path: $0.path, changes: $0.changes) },
+                           active: index)
+        projectsPanel.configure(project: current)
+        projectsPanel.heading.onSelect = { [weak self] in
+            if let index { self?.onSelectProjectRow?(index) }
+        }
+        projectsPanel.heading.onClose = { [weak self] in
+            if let index { self?.onCloseProjectRow?(index) }
+        }
     }
 
     /// What the project on screen has changed, for the column beside its tree,
@@ -307,7 +299,7 @@ final class SidebarViewController: NSViewController {
     func refreshFonts() {
         (view as? FlatView)?.fillColor = Theme.panelBackground
         titleSeparator.fillColor = Theme.divider
-        projectTitle.refreshAppearance()
+        projectTabs.refreshAppearance()
         fileTree.refreshAppearance()
         searchController?.refreshFonts()
         gitController?.refreshFonts()
@@ -326,9 +318,6 @@ final class SidebarViewController: NSViewController {
     private func reveal(_ vc: NSViewController) {
         for other in mountedControllers {
             let hiding = (other !== vc)
-            if hiding, other === projectsPanel {
-                projectsPanel.resetHover()
-            }
             other.view.isHidden = hiding
         }
     }

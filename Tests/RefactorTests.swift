@@ -31,11 +31,140 @@ struct RefactorTests {
             try testMenubarStatusBarAndSettingsGUI()
             try testProjectTabBarAndActivePanel()
             try testProjectWidthsAndEmptyEditor()
-            print("ALL 11 REFACTOR TEST SUITES PASSED")
+            try testCompactWorkspaceLayout()
+            try testFileTreeToggles()
+            try testCommitEntryAndDetails()
+            print("ALL 14 REFACTOR TEST SUITES PASSED")
         } catch {
             fputs("TEST FAILED: \(error)\n", stderr)
             exit(1)
         }
+    }
+
+    static func testFileTreeToggles() throws {
+        let root = try tempDir("toggle")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Folder", isDirectory: true)
+        let subfolder = folder.appendingPathComponent("Subfolder", isDirectory: true)
+        try FileManager.default.createDirectory(at: subfolder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("a.swift")
+        try Data().write(to: file)
+        let tree = FileTreeViewController()
+        tree.view.frame = NSRect(x: 0, y: 0, width: 260, height: 360)
+        tree.setRoot(root)
+        tree.view.layoutSubtreeIfNeeded()
+        let outline = tree.outlineViewForTesting
+        func settle() throws {
+            let limit = Date().addingTimeInterval(3)
+            repeat {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            } while tree.pendingExpansionCountForTesting > 0 && Date() < limit
+            try expect(tree.pendingExpansionCountForTesting == 0, "Directory read timed out")
+            tree.view.layoutSubtreeIfNeeded()
+        }
+
+        tree.toggleRowForTesting(0)
+        try expect(tree.pendingExpansionCountForTesting == 1 && tree.rowCountForTesting == 1,
+                   "Click must return before reading a cold directory")
+        tree.toggleRowForTesting(0)
+        try settle()
+        try expect(tree.rowCountForTesting == 1, "A second click must cancel the pending expansion")
+
+        tree.toggleRowForTesting(0)
+        let extra = folder.appendingPathComponent("z.swift")
+        try Data().write(to: extra)
+        tree.refresh(changedURLs: [extra])
+        try settle()
+        try expect(tree.rowCountForTesting == 4 && tree.nodeForTesting(at: 1)?.name == "Subfolder"
+                   && tree.nodeForTesting(at: 2)?.name == "a.swift",
+                   "A concurrent filesystem change must preserve the click and directory-first ordering")
+        tree.selectFile(file)
+        tree.toggleRowForTesting(0)
+        try expect(outline.numberOfRows == 1, "Collapse must remove children in the same turn")
+        try settle()
+        try expect(tree.nodeForTesting(at: 0)?.hasLoadedChildren == false,
+                   "Collapsed subtrees should release their cached children")
+        tree.toggleRowForTesting(0)
+        try settle()
+        try expect(tree.rowCountForTesting == 4 && tree.activeStateForTesting(at: 2) == true,
+                   "Reopening must restore the active file highlight")
+        tree.toggleRowForTesting(1)
+        tree.setRoot(subfolder)
+        try settle()
+        try expect(tree.rowCountForTesting == 0, "Old directory reads must not expand in a new project")
+        print("  [PASS] testFileTreeToggles")
+    }
+
+    static func testCompactWorkspaceLayout() throws {
+        try expect(RootViewController.openingSidebarWidth(forWindowWidth: 1200) == 600,
+                   "A new window should reserve 50% for the sidebar")
+        let defaultsName = "puzzle-layout-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        func panelFraction() -> CGFloat {
+            let panel = ProjectsPanelViewController(fileTree: FileTreeViewController())
+            panel.dividerDefaults = defaults
+            _ = panel.view
+            return panel.dividerFractionForTesting
+        }
+        try expect(panelFraction() == 0.5, "New sidebars should give the tree 50%")
+        defaults.set(0.56, forKey: "projects_panel_divider")
+        try expect(panelFraction() == 0.56, "Opening a new window must respect a saved tree width")
+
+        let text = PuzzleTextView(frame: NSRect(x: 0, y: 0, width: 280, height: 200))
+        text.string = String(repeating: "static ", count: 129)
+        let bar = FindBarView(frame: NSRect(x: 0, y: 0, width: 280, height: 42))
+        bar.attach(to: text)
+        bar.setQuery("static")
+        bar.layoutSubtreeIfNeeded()
+        let input = bar.queryInputForTesting
+        try expect(input.queryWidthForTesting >= 50 && bar.totalMatchCountForTesting == 129,
+                   "A narrow split must leave room for the query beside the match count")
+        bar.frame.size.width = 420
+        bar.layoutSubtreeIfNeeded()
+        try expect(input.showsClearButtonForTesting, "The clear control must return in wider columns")
+        bar.frame.size.width = 240
+        bar.layoutSubtreeIfNeeded()
+        try expect(input.queryWidthForTesting >= 24 && !input.showsClearButtonForTesting,
+                   "The smallest split must keep a usable query field")
+
+        func render(_ view: NSView) throws {
+            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+                throw Failure(description: "Cannot render workspace cell")
+            }
+            view.cacheDisplay(in: view.bounds, to: rep)
+        }
+        let cell = GitCommitCell(frame: NSRect(x: 0, y: 0, width: 310, height: 26))
+        let commit = GitService.Commit(
+            shortHash: "abc1234", subject: "A long subject for a narrow sidebar",
+            author: "adib", absoluteDate: "2026-12-25 11:16", email: "",
+            refs: "HEAD -> refs/heads/main, refs/remotes/origin/main, tag: refs/tags/v2")
+        cell.configure(commit: commit, pending: true, showsID: false)
+        try render(cell)
+        let wideDate = cell.drawnDateRectForTesting.width
+        cell.frame.size.width = 215
+        try render(cell)
+        try expect(cell.drawnDateRectForTesting.width > 0 && cell.drawnDateRectForTesting.width < wideDate
+                   && !cell.drawnAuthorRectForTesting.isEmpty && cell.drawnSubjectRectForTesting.width >= 48
+                   && cell.toolTipForTesting.contains("origin/main") && cell.toolTipForTesting.contains(commit.absoluteDate),
+                   "The compact date, author and subject must fit even on tagged commits")
+        cell.frame.size.width = 190
+        try render(cell)
+        try expect(cell.drawnDateRectForTesting.isEmpty && cell.drawnAuthorRectForTesting.isEmpty
+                   && cell.toolTipForTesting.contains(commit.author) && cell.toolTipForTesting.contains(commit.subject),
+                   "Narrow history should keep the full details on hover")
+
+        let change = GitChangeCell(frame: NSRect(x: 0, y: 0, width: 185, height: 26))
+        change.configure(entry: .init(code: " M", path: "Sources/Settings.swift", originalPath: nil,
+                                      additions: 298, deletions: 146))
+        change.onOpenFile = {}
+        change.onDiscard = {}
+        change.isRowHovered = true
+        try render(change)
+        try expect(change.showsStatsForTesting && change.drawnNameRectForTesting.width > 30
+                   && change.drawnNameRectForTesting.maxX < change.actionRectForTesting(.discard).minX,
+                   "Hover actions must leave room for both line counts and the filename")
+        print("  [PASS] testCompactWorkspaceLayout")
     }
 
     static func testEditorColumns() throws {
@@ -807,13 +936,17 @@ struct RefactorTests {
 
         // 2. Enhanced status bar: Git branch, path, symbol, selection stats, file stats, Wrap
         let status = WorkspaceStatusBar(frame: NSRect(x: 0, y: 0, width: 1000, height: 30))
-        try expect(status.buttons.count == 3
+        try expect(status.buttons.count == 4
                    && status.buttons[0] === status.openButton
                    && status.buttons[1] === status.searchButton
-                   && status.buttons[2] === status.terminalButton,
-                   "WorkspaceStatusBar should keep only Open, Search, and Terminal icon buttons")
+                   && status.buttons[2] === status.settingsButton
+                   && status.buttons[3] === status.terminalButton,
+                   "WorkspaceStatusBar should keep Open, Search, Settings, and Terminal icon buttons")
+        status.showProject(URL(fileURLWithPath: "/tmp/Puzzle"))
         status.showGitStatus(branch: "main", changes: 3)
-        try expect(!status.gitBranchButton.isHidden && status.gitBranchButton.labelText == "⎇ main •3",
+        try expect(status.projectButton.labelText == "Puzzle" && !status.pullButton.isHidden,
+                   "Project name and Git pull belong beside the branch in the status bar")
+        try expect(!status.gitBranchButton.isHidden && status.gitBranchButton.labelText == "main •3",
                    "Status bar should display Git branch and dirty count")
         status.showFilePath("Sources/AppDelegate.swift", fullPath: "/tmp/Sources/AppDelegate.swift")
         try expect(!status.filePathButton.isHidden && status.filePathButton.labelText == "Sources/AppDelegate.swift",
@@ -840,9 +973,68 @@ struct RefactorTests {
         )
         try expect(installedFonts.contains("Monaco") && !installedFonts.contains("DefinitelyNotARealFontXYZ123"),
                    "installedFontPresets must filter out uninstalled font families")
-        let colorGroups = SettingsWindowController.colorGroupsWithCommon()
-        try expect(colorGroups.first?.title == "常用配色" && (colorGroups.first?.fields.count ?? 0) >= 6,
-                   "Colors tab should lead with curated 常用配色 group")
+        let liveFamilies = SettingsWindowController.liveInstalledFontFamilies()
+        try expect(liveFamilies.count > 20 && liveFamilies.allSatisfy { !$0.hasPrefix(".") }
+                   && Set(liveFamilies.map { $0.lowercased() }).count == liveFamilies.count,
+                   "liveInstalledFontFamilies must return deduplicated non-hidden system fonts")
+        let codeSections = SettingsWindowController.fontMenuSections(
+            recommended: ["Monaco", "Menlo"], preferMonospace: true
+        )
+        let flattenedCode = codeSections.flatMap(\.families)
+        try expect(Set(flattenedCode.map { $0.lowercased() }).count == flattenedCode.count
+                   && Set(liveFamilies.map { $0.lowercased() }).isSubset(of: Set(flattenedCode.map { $0.lowercased() }))
+                   && codeSections.contains { $0.title == "其他等宽字体" && !$0.families.isEmpty },
+                   "Code font menu sections must include all installed fonts without duplicates and group other monospaced fonts")
+        let uiSections = SettingsWindowController.fontMenuSections(
+            recommended: ["Monaco", "Helvetica Neue"], preferMonospace: false
+        )
+        let flattenedUI = uiSections.flatMap(\.families)
+        try expect(Set(flattenedUI.map { $0.lowercased() }).count == flattenedUI.count
+                   && Set(liveFamilies.map { $0.lowercased() }).isSubset(of: Set(flattenedUI.map { $0.lowercased() })),
+                   "UI font menu sections must include all live-installed fonts without duplicates")
+        let prevFontFamily = Settings.shared.fontFamily
+        let prevFontWeight = Settings.shared.fontWeight
+        let prevUIFontFamily = Settings.shared.uiFontFamily
+        let prevUIFontWeight = Settings.shared.uiFontWeight
+        do {
+            defer {
+                Settings.shared.fontFamily = prevFontFamily
+                Settings.shared.fontWeight = prevFontWeight
+                Settings.shared.uiFontFamily = prevUIFontFamily
+                Settings.shared.uiFontWeight = prevUIFontWeight
+                Theme.invalidateCaches()
+            }
+            Settings.shared.fontFamily = "Courier New"
+            Settings.shared.fontWeight = 700
+            Settings.shared.uiFontFamily = "Helvetica Neue"
+            Settings.shared.uiFontWeight = 700
+            Theme.invalidateCaches()
+            let boldEditor = Settings.shared.editorFont()
+            let boldUI = Theme.uiFont(12)
+            try expect(boldEditor.familyName == "Courier New"
+                       && NSFontManager.shared.traits(of: boldEditor).contains(.boldFontMask)
+                       && boldUI.familyName == "Helvetica Neue"
+                       && NSFontManager.shared.traits(of: boldUI).contains(.boldFontMask),
+                       "Settings must resolve multi-word font families with bold weight")
+            try expect(Theme.uiFont(12) === boldUI,
+                       "Theme.uiFont must cache resolved fonts per baseline size")
+            // PostScript name fallback + unknown font fallback
+            Settings.shared.fontFamily = "Menlo-Bold"
+            Settings.shared.fontWeight = 400
+            try expect(Settings.shared.editorFont().fontName == "Menlo-Bold",
+                       "Settings must preserve PostScript font name fallback")
+            Settings.shared.fontFamily = "DefinitelyNotARealFontXYZ123"
+            try expect(Settings.shared.editorFont().isFixedPitch,
+                       "Unknown editor font must fall back to a monospaced system font")
+            // JSON escaping for quotes & backslashes in Settings.contents()
+            Settings.shared.fontFamily = "\"JetBrains\" \\ Mono"
+            let serialized = Settings.shared.documentedContentsForTesting
+            let parsed = try JSONSerialization.jsonObject(with: Data(serialized.utf8)) as? [String: Any]
+            try expect((parsed?["buffer_font_family"] as? String) == "\"JetBrains\" \\ Mono",
+                       "Settings JSON serialization must escape quotes and backslashes cleanly")
+        }
+        try expect(!Settings.shared.documentedContentsForTesting.contains("theme_overrides"),
+                   "Settings JSON must no longer emit theme_overrides")
 
         // 3. File tabs are flush (gap == 0), use background fill on active/hover, and match sidebar divider
         let tabBar = EditorTabBar(frame: NSRect(x: 0, y: 0, width: 600, height: 32))
@@ -857,6 +1049,11 @@ struct RefactorTests {
                    "Adjacent file tabs must sit flush with zero gap")
         try expect(tabBar.bottomDividerForTesting.frame == NSRect(x: 0, y: 31, width: 600, height: 1),
                    "EditorTabBar must place a 1pt bottom divider matching SidebarViewController.titleSeparator")
+
+        // Status bar includes bottom-left Settings gear button, enabled even without an open project.
+        status.setProjectAvailable(false)
+        try expect(status.buttons.contains(status.settingsButton) && status.settingsButton.isEnabled,
+                   "Status bar must expose bottom-left settingsButton enabled even without an open project")
 
         // Verify diff and untitled URLs format cleanly for status bar instead of .puzzle-diff-preview
         let workingDiffURL = URL(string: "\(DocumentStore.diffScheme):///tmp/Repo/.puzzle-diff-preview?window=1&path=Sources/AppDelegate.swift")!
@@ -886,160 +1083,611 @@ struct RefactorTests {
         try expect(narrowFrames[1].minY > narrowFrames[0].minY && narrowTabBar.currentHeight > EditorTabBar.defaultRowHeight,
                    "Wrapped file tabs must increase currentHeight")
 
-        // 4. Settings GUI window sizing & theme override mutation
+        // 4. Settings GUI window sizing & strict theme-driven colors (legacy overrides ignored)
         let settings = Settings.shared
-        let prevOverrides = settings.themeOverrides
+        let prevTheme = settings.theme
+        let prevPalette = Theme.palette
         defer {
-            settings.resetThemeOverrides()
-            for (k, v) in prevOverrides { settings.setThemeOverride(k, rgb: v) }
+            settings.theme = prevTheme
+            Theme.apply(prevPalette)
+            SettingsWindowController.shared.rebuildForTesting()
         }
-        settings.setThemeOverride("editor_background", rgb: 0x123456)
-        try expect(settings.resolvedTheme.editorBackground == 0x123456,
-                   "setThemeOverride must immediately affect resolvedTheme")
-        settings.setThemeOverride("editor_background", rgb: nil)
-        try expect(settings.themeOverrides["editor_background"] == nil,
-                   "setThemeOverride(nil) must clear override")
+        settings.apply(["theme": "raft-light", "theme_overrides": ["editor_background": "#123456"]])
+        try expect(settings.resolvedTheme.editorBackground == ThemePalette.default.editorBackground,
+                   "Legacy theme_overrides in settings.json must be ignored; colors come strictly from the theme")
 
+        // Retired theme names still load the default, even after another selection.
+        try expect(!ThemePalette.all.contains { $0.id.hasPrefix("raft-") },
+                   "Retired themes must be absent from Settings")
+        for name in ["raft-light", "Raft Light", "raft_dark"] {
+            settings.apply(["theme": "github-light"])
+            settings.apply(["theme": name])
+            try expect(settings.theme == ThemePalette.default.id
+                       && ThemePalette.replacement(for: name)?.id == ThemePalette.default.id,
+                       "Saved Raft selections must migrate to the default palette")
+        }
+        func contrastRatio(_ a: UInt32, _ b: UInt32) -> Double {
+            func lum(_ hex: UInt32) -> Double {
+                func lin(_ c: Double) -> Double {
+                    c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+                }
+                let r = Double((hex >> 16) & 0xff) / 255.0
+                let g = Double((hex >> 8) & 0xff) / 255.0
+                let bl = Double(hex & 0xff) / 255.0
+                return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(bl)
+            }
+            let la = lum(a), lb = lum(b)
+            return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+        }
+        let palette = ThemePalette.default
+        let bg = palette.editorBackground
+        let minCR = ThemePalette.minimumContrast
+        try expect(contrastRatio(palette.foreground, bg) >= minCR.text,
+                   "\(palette.id) foreground contrast below \(minCR.text)")
+        for role in [palette.syntax.keyword, palette.syntax.type, palette.syntax.function,
+                     palette.syntax.constant, palette.syntax.string, palette.syntax.property] {
+            try expect(contrastRatio(role, bg) >= minCR.code,
+                       "\(palette.id) syntax color \(String(format: "#%06X", role)) below \(minCR.code)")
+        }
+        try expect(contrastRatio(palette.comment, bg) >= minCR.comment,
+                   "\(palette.id) comment contrast below \(minCR.comment)")
+        try expect(contrastRatio(palette.gutter, bg) >= minCR.gutter,
+                   "\(palette.id) gutter contrast below \(minCR.gutter)")
+        try expect(contrastRatio(palette.diffAddedText, palette.diffAddedBackground) >= minCR.diffText
+                   && contrastRatio(palette.diffRemovedText, palette.diffRemovedBackground) >= minCR.diffText,
+                   "\(palette.id) diff text contrast below \(minCR.diffText)")
+        let ansi = ProjectTerminalView.ansiPalette(for: palette)
+        for idx in [1, 2, 3, 4, 5, 6, 7] {
+            let c = ansi[idx]
+            let hex = (UInt32(c.red >> 8) << 16) | (UInt32(c.green >> 8) << 8) | UInt32(c.blue >> 8)
+            try expect(contrastRatio(hex, bg) >= 4.4,
+                       "\(palette.id) ANSI color[\(idx)] contrast below 4.4 against editorBackground")
+        }
+        try expect(!ThemePalette.default.isDark,
+                   "The default theme must use a light palette")
+
+        settings.apply(["theme": "raft-light"])
+        Theme.followSettings()
         let win = SettingsWindowController.shared.window
         try expect(win != nil && (win?.frame.width ?? 0) >= 660,
                    "SettingsWindowController must create its GUI window with comfortable width")
+        SettingsWindowController.shared.rebuildForTesting()
+        try expect(win?.appearance?.name == .aqua,
+                   "SettingsWindowController must adopt aqua appearance for the default theme")
+        win?.contentView?.layoutSubtreeIfNeeded()
+        func allSubviews(of view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap { allSubviews(of: $0) }
+        }
+        let summaries = Set(ThemePalette.all.map(\.summary))
+        let cards = win?.contentView.map { allSubviews(of: $0).filter { $0.toolTip.map(summaries.contains) == true } } ?? []
+        try expect(cards.count == ThemePalette.all.count,
+                   "Expected \(ThemePalette.all.count) theme cards in Settings, got \(cards.count)")
+        let cardWidths = cards.map(\.frame.width)
+        try expect(cardWidths.allSatisfy { $0 > 50 && abs($0 - cardWidths[0]) < 1.0 },
+                   "Theme grid cards must have uniform width across partial final row: \(cardWidths)")
+        let rowViews = Set(cards.compactMap(\.superview))
+        try expect(rowViews.allSatisfy { row in row.subviews.allSatisfy { !$0.hasAmbiguousLayout } },
+                   "Theme grid cards and partial-row spacers must have unambiguous layout")
+        let headerTabs = SettingsWindowController.shared.headerTabControlForTesting
+        try expect(headerTabs.segmentCount == 2
+                   && headerTabs.label(forSegment: 0) == "外观与界面"
+                   && headerTabs.label(forSegment: 1) == "编辑器",
+                   "Settings window must expose only Appearance and Editor tabs without Colors tab")
+        let fontControl = win?.contentView.flatMap { allSubviews(of: $0).compactMap { $0 as? FontPresetControl }.first }
+        let snapshot = fontControl?.buildMenuSnapshotForTesting()
+        try expect(fontControl != nil
+                   && snapshot != nil
+                   && (snapshot?.families.count ?? 0) >= liveFamilies.count
+                   && !(snapshot?.headers.isEmpty ?? true)
+                   && (snapshot?.endsWithCustom == true)
+                   && (snapshot?.topInsetAfterLayout ?? 0) == 6
+                   && (snapshot?.height ?? 9999) <= FontPresetControl.maxMenuHeight
+                   && (snapshot?.height ?? 0) >= 64
+                   && (fontControl?.triggerWidthForTesting ?? 0) <= 210.5,
+                   "Font picker must build live sections on open, preserve 6pt vertical inset after layout, include headers & Custom item, bound trigger width, and clamp menu height to <= \(FontPresetControl.maxMenuHeight)pt, got \(String(describing: snapshot))")
+
+        // Verify SearchInputView ClearButton clears hover state when hidden.
+        let searchInput = SearchInputView(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        searchInput.isInFileSearch = true
+        searchInput.stringValue = "hello"
+        searchInput.layoutSubtreeIfNeeded()
+        searchInput.setClearHoveredForTesting(true)
+        try expect(searchInput.showsClearButtonForTesting && searchInput.clearHoveredForTesting,
+                   "ClearButton must enter hovered state when visible")
+        searchInput.setFrameSize(NSSize(width: 120, height: 24))
+        try expect(!searchInput.showsClearButtonForTesting && !searchInput.clearHoveredForTesting,
+                   "Hiding ClearButton on narrow resize must reset its hovered state")
+
+        // Verify GitService.attachDiffStats enforces maxUntrackedFiles budget.
+        let budgetEntries = (0..<5).map { i in
+            GitService.Status.Entry(code: "??", path: "u\(i).txt", originalPath: nil)
+        }
+        let budgetRepo = FileManager.default.temporaryDirectory
+            .appendingPathComponent("puzzle-budget-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: budgetRepo, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: budgetRepo) }
+        for i in 0..<5 {
+            try "line1\nline2\n".write(to: budgetRepo.appendingPathComponent("u\(i).txt"),
+                                       atomically: true, encoding: .utf8)
+        }
+        let capped = GitService.attachDiffStats(budgetEntries, in: budgetRepo, prefix: "",
+                                                hasHead: false, maxUntrackedFiles: 2)
+        try expect(capped.filter { $0.additions != nil }.count == 2,
+                   "attachDiffStats must cap untracked file scanning to maxUntrackedFiles budget")
+
+        // Verify FileTreeViewController.refresh(changedURLs:) does NOT synchronously load collapsed dirs.
+        let collapsedRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("puzzle-collapsed-\(UUID().uuidString)", isDirectory: true)
+        let nestedDir = collapsedRoot.appendingPathComponent("build/nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: collapsedRoot) }
+        let nestedFile = nestedDir.appendingPathComponent("out.o")
+        try "x".write(to: nestedFile, atomically: true, encoding: .utf8)
+        let collapsedTree = FileTreeViewController()
+        _ = collapsedTree.view
+        collapsedTree.setRoot(collapsedRoot)
+        collapsedTree.refresh(changedURLs: [nestedFile])
+        let buildNode = collapsedTree.nodeForTesting(at: 0)
+        try expect(buildNode?.name == "build" && buildNode?.hasLoadedChildren == false,
+                   "FSEvent inside a collapsed directory must not synchronously load its children on main thread")
+
+        // Tree menu removal, Git line counts and responsive history.
+        let tree = FileTreeViewController()
+        _ = tree.view
+        let rightClick = NSEvent.mouseEvent(
+            with: .rightMouseDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1)!
+        try expect(tree.outlineViewForTesting.menu(for: rightClick) == nil,
+                   "File tree must no longer provide a right-click context menu")
+
+        let numstatSample = "12\t3\tSources/Theme.swift\0-\t-\tAssets/icon.png\04\t1\t\0Old.swift\0Sources/New.swift\0"
+        let parsedStats = GitService.parseNumstat(numstatSample, prefix: "")
+        try expect(parsedStats["Sources/Theme.swift"]?.add == 12
+                   && parsedStats["Sources/Theme.swift"]?.del == 3
+                   && parsedStats["Assets/icon.png"] == nil
+                   && parsedStats["Sources/New.swift"]?.add == 4
+                   && parsedStats["Sources/New.swift"]?.del == 1,
+                   "GitService.parseNumstat must parse normal edits, skip binary entries, and handle -z renames")
+
+        let changeCell = GitChangeCell(frame: NSRect(x: 0, y: 0, width: 260, height: 22))
+        changeCell.configure(entry: GitService.Status.Entry(
+            code: " M", path: "Sources/Theme.swift", originalPath: nil, additions: 14, deletions: 3))
+        try expect(changeCell.diffStatsTextForTesting == "+14 -3",
+                   "GitChangeCell must expose +N -M diff stats")
+
+        func renderCell(_ view: NSView) {
+            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+            view.cacheDisplay(in: view.bounds, to: rep)
+        }
+        let commit = GitService.Commit(
+            shortHash: "a1b2c3d", subject: "Implement rounded card regions and pill tabs",
+            author: "adib", absoluteDate: "2026-12-25 11:16", email: "adib@example.com")
+        let commitCell = GitCommitCell(frame: NSRect(x: 0, y: 0, width: 420, height: 22))
+        commitCell.configure(commit: commit, pending: false, showsID: false)
+        renderCell(commitCell)
+        try expect(!commitCell.drawnDateRectForTesting.isEmpty && !commitCell.drawnAuthorRectForTesting.isEmpty,
+                   "Wide commit cell must render author and full absolute date on one line")
+        commitCell.frame = NSRect(x: 0, y: 0, width: 170, height: 22)
+        renderCell(commitCell)
+        try expect(commitCell.drawnDateRectForTesting.isEmpty
+                   && commitCell.drawnAuthorRectForTesting.isEmpty
+                   && commitCell.toolTipForTesting.contains("2026-12-25 11:16")
+                   && commitCell.toolTipForTesting.contains("adib"),
+                   "Narrow commit cell must hide author/date to protect subject and show full details in tooltip")
+
+        // Verify GitService.status(in:) attaches +N / -M on unborn-HEAD repos (staged + untracked) and after commit.
+        let tempRepo = FileManager.default.temporaryDirectory
+            .appendingPathComponent("puzzle-numstat-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRepo, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRepo) }
+        _ = GitService.run(["init", "-q"], in: tempRepo)
+        _ = GitService.run(["config", "user.name", "Test User"], in: tempRepo)
+        _ = GitService.run(["config", "user.email", "test@example.com"], in: tempRepo)
+        let stagedFile = tempRepo.appendingPathComponent("staged.txt")
+        let untrackedFile = tempRepo.appendingPathComponent("untracked.txt")
+        try "line1\nline2\nline3\n".write(to: stagedFile, atomically: true, encoding: .utf8)
+        try "a\nb\n".write(to: untrackedFile, atomically: true, encoding: .utf8)
+        _ = GitService.run(["add", "staged.txt"], in: tempRepo)
+        let unbornStatus = GitService.status(in: tempRepo)
+        let stagedEntry = unbornStatus.entries.first { $0.path == "staged.txt" }
+        let untrackedEntry = unbornStatus.entries.first { $0.path == "untracked.txt" }
+        try expect(stagedEntry?.additions == 3 && stagedEntry?.deletions == 0
+                   && untrackedEntry?.additions == 2 && untrackedEntry?.deletions == 0,
+                   "Unborn-HEAD repo must still compute +N/-M for staged and untracked files, got staged=\(String(describing: stagedEntry)) untracked=\(String(describing: untrackedEntry))")
+
+        try "first\nsecond".write(to: stagedFile, atomically: true, encoding: .utf8)
+        let revised = GitService.status(in: tempRepo).entries.first { $0.path == "staged.txt" }
+        try expect(revised?.additions == 2 && revised?.deletions == 0,
+                   "Before the first commit the count should track edits made after staging")
+        let summary = GitService.status(in: tempRepo, includeDiffStats: false)
+        try expect(summary.entries.count == 2 && summary.entries.allSatisfy { $0.additions == nil },
+                   "Background project summaries only need the branch and change count")
+
+        // Verify rendered GitChangeCell reserves room cleanly across wide, hovered, and narrow widths.
+        changeCell.frame = NSRect(x: 0, y: 0, width: 260, height: 22)
+        renderCell(changeCell)
+        let wideNameW = changeCell.drawnNameRectForTesting.width
+        changeCell.onOpenFile = {}
+        changeCell.onDiscard = {}
+        changeCell.isRowHovered = true
+        renderCell(changeCell)
+        let hoveredNameW = changeCell.drawnNameRectForTesting.width
+        try expect(hoveredNameW < wideNameW,
+                   "Hovered GitChangeCell must shrink name rect to avoid overlapping hover actions")
+
         print("  [PASS] testMenubarStatusBarAndSettingsGUI")
     }
 
+    static func testCommitEntryAndDetails() throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 850, height: 480),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let bar = ProjectCommitBar(frame: NSRect(x: 0, y: 430, width: 375, height: 32))
+        window.contentView!.addSubview(bar)
+        bar.layoutSubtreeIfNeeded()
+        let box = bar.messageBoxFrameForTesting
+        let line = bar.actionDividerForTesting.frame
+        try expect(box.minY == 1 && box.maxY == bar.bounds.maxY - 1 && line.width == 1
+                   && line.minX == box.maxX && line.maxX < bar.commitButton.frame.minX,
+                   "Commit strip needs horizontal rules and a separate action area")
+        let field = bar.field
+        try expect(field.drawsPlaceholderForTesting, "Empty commit line must show its hint")
+        window.makeFirstResponder(field)
+        guard let editor = field.currentEditor() as? NSTextView else {
+            throw Failure(description: "Could not begin editing the commit field")
+        }
+        let insertion = NSRange(location: NSNotFound, length: 0)
+        field.needsDisplay = false
+        editor.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0), replacementRange: insertion)
+        try expect(editor.hasMarkedText() && !field.drawsPlaceholderForTesting && field.needsDisplay,
+                   "IME pre-edit text must invalidate and hide the hint before a candidate is accepted")
+        editor.insertText("拼", replacementRange: insertion)
+        editor.selectAll(nil)
+        try expect(!field.drawsPlaceholderForTesting, "Selecting text must not restore the placeholder")
+        editor.deleteBackward(nil)
+        try expect(field.drawsPlaceholderForTesting, "Clearing the editor must restore the hint")
+        window.makeFirstResponder(nil)
+        let commit = GitService.Commit(shortHash: "ab12", subject: "修复输入法 " + String(repeating: "long ", count: 15),
+            author: "Test", absoluteDate: "2026-12-25 11:16", email: "test@example.org",
+            refs: "HEAD -> refs/heads/main, tag: refs/tags/v2", fullHash: String(repeating: "a", count: 40))
+        let cell = GitCommitCell(frame: NSRect(x: 8, y: 10, width: 290, height: 26))
+        window.contentView!.addSubview(cell)
+        cell.configure(commit: commit, pending: true, showsID: false)
+        cell.showDetails()
+        guard let detail = cell.detailView,
+              let detailPanel = cell.detailPanelForTesting else {
+            throw Failure(description: "Missing commit details panel")
+        }
+        let fields = Dictionary(uniqueKeysWithValues: cell.detailFields.map { ($0.label, $0.value) })
+        try expect(fields["Message"] == commit.subject && fields["Branches"] == "main"
+                   && fields["Tags"] == "v2" && fields["Author"] == "Test" && fields["Date"] == commit.absoluteDate
+                   && fields["Commit ID"] == commit.fullHash && fields["Email"] == commit.email
+                   && fields["Status"] == "Not pushed", "History details need labeled fields")
+        let windowContentScreen = window.convertToScreen(window.contentView!.bounds)
+        try expect(detailPanel.isShown && detailPanel.parent === window
+                   && detailPanel.hasShadow && detailPanel.isOpaque
+                   && detailPanel.ignoresMouseEvents && !detailPanel.canBecomeKey
+                   && windowContentScreen.contains(detailPanel.frame)
+                   && detail.hitTest(detail.bounds.origin) == nil,
+                   "History details must use a click-through GitChangePopover-styled child panel inside the window")
+        // Verify rendered CommitDetailView paints raisedSurface + 3pt left accent stripe.
+        guard let rep = detail.bitmapImageRepForCachingDisplay(in: detail.bounds) else {
+            throw Failure(description: "Could not create bitmap rep for CommitDetailView")
+        }
+        detail.cacheDisplay(in: detail.bounds, to: rep)
+        let raw = rep.colorAt(x: 1, y: Int(detail.bounds.midY))
+        let stripe = raw.flatMap { c in
+            let comps: [CGFloat] = [c.redComponent, c.greenComponent, c.blueComponent, c.alphaComponent]
+            return NSColor(colorSpace: rep.colorSpace, components: comps, count: 4).usingColorSpace(.sRGB)
+        }
+        let expectedAccent = Theme.cursor.usingColorSpace(.sRGB)
+        try expect(stripe != nil && expectedAccent != nil
+                   && abs(stripe!.redComponent - expectedAccent!.redComponent) < 0.03
+                   && abs(stripe!.greenComponent - expectedAccent!.greenComponent) < 0.03
+                   && abs(stripe!.blueComponent - expectedAccent!.blueComponent) < 0.03,
+                   "Commit hover popover must paint the 3pt left accent stripe matching GitChangePopover")
+        // Verify animated unfold/fold path and re-entry cancellation.
+        detailPanel.animatesOffscreenForTesting = true
+        cell.showDetails()
+        let expectedAppear = GitChangePanel.reducesMotion ? "appear-fade" : "appear-unfold"
+        let expectedDisappear = GitChangePanel.reducesMotion ? "disappear-fade" : "disappear-fold"
+        try expect(detailPanel.lastAnimationForTesting == expectedAppear && detailPanel.isShown,
+                   "Commit hover popover must use GitChangePopover unfold animation on show")
+        cell.dismissDetails()
+        try expect(detailPanel.isClosing && detailPanel.lastAnimationForTesting == expectedDisappear,
+                   "Commit hover popover must fold closed on dismiss")
+        cell.showDetails()
+        try expect(!detailPanel.isClosing && detailPanel.isShown,
+                   "Re-showing commit hover popover mid-close must cancel dismissal cleanly")
+        detailPanel.animatesOffscreenForTesting = false
+        // Verify detaching an ancestor closes the detail panel cleanly.
+        let holder = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 40))
+        window.contentView!.addSubview(holder)
+        cell.removeFromSuperview()
+        holder.addSubview(cell)
+        cell.showDetails()
+        try expect(detailPanel.isShown, "Commit details must open inside nested superview")
+        holder.removeFromSuperview()
+        try expect(!detailPanel.isPresented && cell.detailView == nil,
+                   "Detaching an ancestor view must close CommitDetailView panel cleanly")
+        window.contentView!.addSubview(cell)
+        cell.showDetails()
+        cell.configure(commit: commit, pending: false, showsID: true)
+        try expect(!detailPanel.isPresented && !detailPanel.isVisible && cell.detailView == nil && cell.detailFields.isEmpty,
+                   "Reusing a commit cell must close stale sidebar details")
+        print("  [PASS] testCommitEntryAndDetails")
+    }
+
     static func testProjectTabBarAndActivePanel() throws {
-        let panel = ProjectsPanelViewController(fileTree: FileTreeViewController())
-        panel.view.frame = NSRect(x: 0, y: 0, width: 220, height: 500)
-
-        let sampleProjects: [(name: String, branch: String, user: String, changes: Int, path: String)] = [
-            (name: "AlphaProject", branch: "main", user: "alice", changes: 2, path: "/tmp/AlphaProject"),
-            (name: "BetaService", branch: "dev", user: "bob", changes: 0, path: "/tmp/BetaService"),
-            (name: "GammaToolkit", branch: "", user: "", changes: 0, path: "/tmp/GammaToolkit"),
+        let sidebar = SidebarViewController()
+        sidebar.view.frame = NSRect(x: 0, y: 0, width: 300, height: 500)
+        sidebar.setTitlebarLeadingInset(110)
+        let panel = sidebar.projectsPanel
+        let bar = sidebar.projectTabs
+        let projects: [(name: String, branch: String, user: String, changes: Int, path: String)] = [
+            ("AlphaProject", "main", "alice", 2, "/tmp/AlphaProject"),
+            ("BetaService", "dev", "bob", 0, "/tmp/BetaService"),
+            ("GammaToolkit", "", "", 0, "/tmp/GammaToolkit"),
+            ("DeltaEngine", "main", "carol", 1, "/tmp/DeltaEngine"),
         ]
-
+        var liveProjects = projects
+        var liveActive: Int? = nil
         var selected: [Int] = []
         var closed: [Int] = []
-        panel.onSelect = { selected.append($0) }
-        panel.onClose = { closed.append($0) }
+        sidebar.onSelectProjectRow = { selected.append($0) }
+        sidebar.onCloseProjectRow = { closed.append($0) }
+        func configure(_ active: Int?) {
+            liveActive = active
+            sidebar.setProjects(liveProjects, active: active)
+            sidebar.view.layoutSubtreeIfNeeded()
+        }
+        configure(nil)
+        try expect(panel.lastTransitionForTesting == nil, "Initial configure must not trigger a transition")
+        configure(1)
+        try expect(panel.lastTransitionForTesting == "open-instant" && panel.columnsForTesting.showsSecond,
+                   "An active repo must show Git alongside its file tree")
+        let split = panel.columnsForTesting
+        let heading = panel.heading
+        try expect(split.header === heading && heading.project?.name == "BetaService"
+                   && heading.project?.branch == "dev" && heading.project?.user == "bob"
+                   && !heading.pullButton.isHidden && heading.frame.height == ProjectRowView.height
+                   && heading.frame.minY == split.firstPaneRect.maxY
+                   && heading.frame.minY == split.secondPaneRect.maxY,
+                   "Both column headings must appear above their lists, separate from the project tabs")
+        let history = panel.history
+        let historyHeading = history.headingForTesting
+        let gitSplit = panel.gitColumnForTesting
+        let savedFraction = gitSplit.fraction
+        for fraction in [0.5, 0.98] {
+            gitSplit.fraction = fraction
+            gitSplit.layoutSubtreeIfNeeded()
+            let scroll = history.openRowTable.enclosingScrollView!
+            try expect(historyHeading.accessibilityLabel() == "Commit History"
+                       && historyHeading.superview === history.view
+                       && historyHeading.frame.height == ProjectRowView.height
+                       && historyHeading.frame.maxY == history.view.bounds.maxY
+                       && historyHeading.frame.minY == scroll.frame.maxY
+                       && scroll.frame.height >= Theme.treeRowHeight(),
+                       "The history heading must stay above the scrollable list at every split height")
+        }
+        gitSplit.fraction = savedFraction
+        gitSplit.layoutSubtreeIfNeeded()
+        let grip = NSPoint(x: split.divider, y: split.bounds.maxY - 1)
+        try expect(split.lightRectForTesting.height == split.bounds.height
+                   && split.bandForTesting.contains(grip)
+                   && split.hitTest(split.convert(grip, to: split.superview)) === split,
+                   "The divider light and drag target must span the whole sidebar below project tabs")
+        var lit = false
+        let grabbed = split.trackDivider(from: grip) {
+            lit = split.showsLightForTesting
+            return nil
+        }
+        try expect(grabbed && lit, "Dragging from the top of the split must light the entire divider")
+        try expect(bar.frame.minX == 110 && bar.frame.height == EditorTabBar.defaultRowHeight
+                   && bar.visibleTabsForTesting.map(\.titleForTesting) == ["BetaService"]
+                   && bar.visibleTabsForTesting.first?.isActive == true && !bar.overflowForTesting.isHidden,
+                   "The active tab must stay in the one available title row")
+        let window = NSWindow(contentRect: sidebar.view.frame, styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.contentView = sidebar.view
+        sidebar.view.layoutSubtreeIfNeeded()
+        let button = bar.overflowForTesting
+        let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+        let hover = NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 0, pressure: 0)!
+        bar.mouseEntered(with: hover)
+        let rows = bar.rowsForTesting
+        guard let overflowPanel = bar.overflowPanelForTesting else {
+            throw Failure(description: "Overflow popup must open inside an UnfoldingPopoverPanel")
+        }
+        try expect(overflowPanel.isShown && overflowPanel.parent === window
+                   && overflowPanel.hasShadow && overflowPanel.isOpaque
+                   && !overflowPanel.ignoresMouseEvents && !overflowPanel.canBecomeKey,
+                   "Overflow popup must use GitChangePopover-styled interactive child panel")
+        try expect(rows.map(\.titleForTesting) == ["AlphaProject •2", "GammaToolkit", "DeltaEngine •1"]
+                   && rows.allSatisfy { !$0.isActive }
+                   && rows[0].frame.maxY == rows[1].frame.minY,
+                   "Overflow popup must display strictly the overflowed project tabs in order")
+        // Verify GitChangeSurfaceView accent stripe rendering on the overflow popup.
+        let popupSurface = bar.popupSurfaceForTesting
+        guard let rep = popupSurface.bitmapImageRepForCachingDisplay(in: popupSurface.bounds) else {
+            throw Failure(description: "Could not create bitmap rep for overflow popupSurface")
+        }
+        popupSurface.cacheDisplay(in: popupSurface.bounds, to: rep)
+        let raw = rep.colorAt(x: 1, y: Int(popupSurface.bounds.midY))
+        let stripe = raw.flatMap { c in
+            let comps: [CGFloat] = [c.redComponent, c.greenComponent, c.blueComponent, c.alphaComponent]
+            return NSColor(colorSpace: rep.colorSpace, components: comps, count: 4).usingColorSpace(.sRGB)
+        }
+        let expectedAccent = Theme.cursor.usingColorSpace(.sRGB)
+        try expect(stripe != nil && expectedAccent != nil
+                   && abs(stripe!.redComponent - expectedAccent!.redComponent) < 0.03
+                   && abs(stripe!.greenComponent - expectedAccent!.greenComponent) < 0.03
+                   && abs(stripe!.blueComponent - expectedAccent!.blueComponent) < 0.03,
+                   "Overflow popup surface must paint the 3pt left accent stripe matching GitChangePopover")
+        // Verify close button hover background on both a top-bar tab and an overflow row
+        // using a scale-independent non-corner pixel outside the centered xmark glyph.
+        func rendersHoverBackground(_ tab: ProjectTabPillView) -> Bool {
+            tab.layoutSubtreeIfNeeded()
+            let btn = tab.closeButtonForTesting
+            guard btn.bounds.width > 4, btn.bounds.height > 4,
+                  let before = btn.bitmapImageRepForCachingDisplay(in: btn.bounds),
+                  let after = btn.bitmapImageRepForCachingDisplay(in: btn.bounds) else { return false }
+            tab.hoverCloseForTesting(false)
+            btn.cacheDisplay(in: btn.bounds, to: before)
+            tab.hoverCloseForTesting(true)
+            let hasFill = tab.isCloseHoveredForTesting && btn.hoverFillColor != nil
+            btn.cacheDisplay(in: btn.bounds, to: after)
+            tab.resetHover()
+            let resetOK = !tab.isCloseHoveredForTesting && btn.hoverFillColor == nil
+            let sampleX = before.pixelsWide / 2
+            let sampleY = max(1, before.pixelsHigh / 8)
+            let p0 = before.colorAt(x: sampleX, y: sampleY)?.usingColorSpace(.sRGB)
+            let p1 = after.colorAt(x: sampleX, y: sampleY)?.usingColorSpace(.sRGB)
+            let pixelsChanged = p0 != nil && p1 != nil
+                && (abs(p0!.alphaComponent - p1!.alphaComponent) > 0.02
+                    || abs(p0!.redComponent - p1!.redComponent) > 0.01)
+            return hasFill && resetOK && pixelsChanged
+        }
+        try expect(rendersHoverBackground(bar.visibleTabsForTesting[0]),
+                   "Top-bar project tab close button must render a hover background and reset cleanly")
+        try expect(rendersHoverBackground(rows[0]),
+                   "Overflow popover close button must render a hover background and reset cleanly")
 
-        // 1. All inactive: shown in wrapping horizontal ProjectTabBar, no activeRow below.
-        panel.configure(projects: sampleProjects, active: nil)
-        panel.view.layoutSubtreeIfNeeded()
-        try expect(panel.lastTransitionForTesting == nil,
-                   "Initial configure must not trigger open/collapse transition")
-        try expect(panel.isTabBarShownForTesting, "Tab bar must be visible when inactive projects exist")
-        try expect(panel.activeRowForTesting == nil, "No active row should be shown when active is nil")
-        try expect(panel.tabBarForTesting.projectIndicesForTesting == [0, 1, 2],
-                   "All inactive projects must appear in the tab bar")
-        try expect(panel.tabBarForTesting.titlesForTesting == ["AlphaProject •2", "BetaService", "GammaToolkit"],
-                   "Tab titles should reflect project names and dirty counts")
-        let frames = panel.tabBarForTesting.tabFramesForTesting
-        try expect(frames.count == 3, "Expected 3 tab frames")
-        let uniqueRows = Set(frames.map { Int(round($0.minY)) })
-        try expect(uniqueRows.count >= 2,
-                   "Narrow sidebar (220pt) must wrap 3 project tabs onto multiple rows")
+        rows[0].clickForTesting()
+        try expect(selected == [0] && bar.rowsForTesting.isEmpty && !overflowPanel.isShown,
+                   "Overflow list selection must use the original index and dismiss")
 
-        // 2. Activate project 1: removed from tabs, expanded below with activeRow + Git columns.
-        panel.configure(projects: sampleProjects, active: 1)
-        panel.view.layoutSubtreeIfNeeded()
-        try expect(panel.lastTransitionForTesting == "open-instant",
-                   "Opening a project offscreen should record open-instant transition, got \(String(describing: panel.lastTransitionForTesting))")
-        try expect(panel.isTabBarShownForTesting, "Tab bar remains visible for remaining inactive projects")
-        try expect(panel.tabBarForTesting.projectIndicesForTesting == [0, 2],
-                   "Active project (index 1) must be removed from top tabs")
-        try expect(panel.activeRowForTesting != nil && panel.activeRowForTesting?.isActiveForTesting == true,
-                   "Active project must be shown below in active ProjectRowView")
-        try expect(panel.activeRowForTesting?.markerRectForTesting == nil,
-                   "Active project row must not draw a leading marker bar")
-        try expect(panel.columnsForTesting.showsSecond,
-                   "Active Git repo project must show right Git column")
-        panel.setSyncing(["/tmp/BetaService"])
-        try expect(panel.activeRowForTesting?.isSyncingForTesting == true,
-                   "setSyncing must update activeRow syncing state")
+        // Wire live project removal and verify closing inside overflow keeps popup open while
+        // overflow persists (preserving resize animation across layout), then auto-dismisses once
+        // all remaining tabs fit in the top bar.
+        sidebar.onCloseProjectRow = { idx in
+            closed.append(idx)
+            guard liveProjects.indices.contains(idx) else { return }
+            liveProjects.remove(at: idx)
+            if let cur = liveActive {
+                if cur == idx {
+                    liveActive = liveProjects.isEmpty ? nil : min(idx, liveProjects.count - 1)
+                } else if cur > idx {
+                    liveActive = cur - 1
+                }
+            }
+            sidebar.setProjects(liveProjects, active: liveActive)
+            sidebar.view.layoutSubtreeIfNeeded()
+        }
+        overflowPanel.animatesOffscreenForTesting = true
+        bar.mouseEntered(with: hover)
+        let expectedUnfold = GitChangePanel.reducesMotion ? "appear-fade" : "appear-unfold"
+        let expectedMove = GitChangePanel.reducesMotion ? "move-fade" : "move-unfold"
+        let expectedFold = GitChangePanel.reducesMotion ? "disappear-fade" : "disappear-fold"
+        try expect(overflowPanel.isShown && overflowPanel.lastAnimationForTesting == expectedUnfold,
+                   "Overflow popup must use GitChangePopover unfold animation on show")
+        try expect(bar.rowsForTesting.map(\.titleForTesting) == ["AlphaProject •2", "GammaToolkit", "DeltaEngine •1"],
+                   "Reopening overflow popup must list the 3 overflowed tabs")
+        let priorMouseMoved = window.acceptsMouseMovedEvents
+        bar.rowsForTesting[1].clickCloseForTesting() // closes GammaToolkit (index 2)
+        try expect(closed == [2] && overflowPanel.isShown
+                   && overflowPanel.lastAnimationForTesting == expectedMove
+                   && bar.rowsForTesting.map(\.titleForTesting) == ["AlphaProject •2", "DeltaEngine •1"],
+                   "Closing an overflow row must keep the popup open, preserve move animation across layout, and refresh remaining overflow rows")
+        // Verify bottom-row shrink suppresses exit at the same point but dismisses after moving >4pt away.
+        let prevPin = Pointer.pinnedForTesting
+        defer { Pointer.pinnedForTesting = prevPin }
+        let bottomRowScreen = NSPoint(x: overflowPanel.targetFrame.midX,
+                                      y: overflowPanel.targetFrame.minY + 4)
+        Pointer.pinnedForTesting = .init(location: bottomRowScreen)
+        bar.rowsForTesting[1].clickCloseForTesting() // closes DeltaEngine (bottom row, now index 2)
+        try expect(closed == [2, 2] && overflowPanel.isShown
+                   && window.acceptsMouseMovedEvents
+                   && bar.rowsForTesting.map(\.titleForTesting) == ["AlphaProject •2"],
+                   "Closing the bottom overflow row while still overflowing must keep the popup open and track mouse moves")
+        let exitEvent = NSEvent.mouseEvent(with: .mouseMoved, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 0, pressure: 0)!
+        bar.mouseExited(with: exitEvent)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.22))
+        try expect(overflowPanel.isShown,
+                   "Synthetic mouseExited at the same spot after bottom-row shrink must keep popup open")
+        Pointer.pinnedForTesting = .init(location: NSPoint(x: bottomRowScreen.x + 40,
+                                                           y: bottomRowScreen.y))
+        bar.mouseExited(with: exitEvent)
+        let dismissDeadline = Date().addingTimeInterval(1.5)
+        while overflowPanel.isShown, Date() < dismissDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        try expect(!overflowPanel.isShown && window.acceptsMouseMovedEvents == priorMouseMoved,
+                   "Moving pointer >4pt away and exiting must dismiss the overflow popup and restore acceptsMouseMovedEvents")
 
-        // 3. Clicking activeRow or its ✕ collapses it back to tab (invokes onSelect, not onClose).
-        panel.activeRowForTesting?.clickCloseForTesting()
-        panel.activeRowForTesting?.clickForTesting()
-        try expect(selected == [1, 1] && closed.isEmpty,
-                   "Active row click and ✕ must collapse back to tab via onSelect, got selected=\(selected) closed=\(closed)")
+        // Reopen and close the last overflowed tab; verify auto-dismiss and click-blocking during fold.
+        Pointer.pinnedForTesting = prevPin
+        bar.mouseEntered(with: hover)
+        bar.rowsForTesting[0].clickCloseForTesting() // closes AlphaProject (index 0); only BetaService left
+        try expect(closed == [2, 2, 0] && !overflowPanel.isShown && overflowPanel.isClosing
+                   && overflowPanel.ignoresMouseEvents
+                   && overflowPanel.lastAnimationForTesting == expectedFold
+                   && bar.rowsForTesting.isEmpty && bar.overflowForTesting.isHidden
+                   && bar.visibleTabsForTesting.map(\.titleForTesting) == ["BetaService"],
+                   "Closing the last overflowed tab must fold-dismiss the popup, block clicks while folding, and hide the overflow button")
+        overflowPanel.animatesOffscreenForTesting = false
+        overflowPanel.close()
+        try expect(!overflowPanel.ignoresMouseEvents,
+                   "Finishing dismissal must restore interactivity on the reusable overflow panel")
 
-        // 4. Clicking a top tab selects it; clicking a top tab's ✕ removes it via onClose.
+        // Restore full project set and verify widening behavior.
+        liveProjects = Array(projects.prefix(3))
+        sidebar.onCloseProjectRow = { closed.append($0) }
         selected.removeAll()
         closed.removeAll()
-        panel.tabBarForTesting.pillsForTesting[0].clickForTesting()
-        panel.tabBarForTesting.pillsForTesting[1].clickCloseForTesting()
-        try expect(selected == [0] && closed == [2],
-                   "Top tab click must select project 0 and tab ✕ must close project 2, got selected=\(selected) closed=\(closed)")
+        configure(1)
 
-        // 5. Collapsing back (active = nil) returns project 1 into the top tabs.
-        panel.configure(projects: sampleProjects, active: nil)
-        panel.view.layoutSubtreeIfNeeded()
-        try expect(panel.lastTransitionForTesting == "collapse-instant",
-                   "Collapsing a project offscreen should record collapse-instant transition, got \(String(describing: panel.lastTransitionForTesting))")
-        try expect(panel.tabBarForTesting.projectIndicesForTesting == [0, 1, 2],
-                   "Collapsed project must return to top tabs")
-        try expect(panel.activeRowForTesting == nil,
-                   "Active row must disappear after collapsing")
+        bar.mouseEntered(with: hover)
+        window.setContentSize(NSSize(width: 680, height: 500))
+        sidebar.view.layoutSubtreeIfNeeded()
+        let tabs = bar.visibleTabsForTesting
+        let originalFraction = split.fraction
+        split.fraction = 0.37
+        split.layoutSubtreeIfNeeded()
+        try expect(heading.columnDivider == split.divider
+                   && heading.pullButton.frame.minX > split.divider
+                   && split.lightRectForTesting.maxY == heading.frame.maxY,
+                   "Resize must keep the branch heading and highlight aligned with the full divider")
+        split.fraction = originalFraction
+        split.layoutSubtreeIfNeeded()
+        try expect(tabs.count == 3 && tabs.allSatisfy { $0.frame.minY == 0 }
+                   && bar.overflowForTesting.isHidden && bar.rowsForTesting.isEmpty,
+                   "Widening must restore all tabs in a single row and dismiss the popup")
+        let click = NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        try expect(tabs[0].menu(for: click) == nil, "Project tabs must not add a context menu")
+        tabs[1].clickForTesting()
+        tabs[1].clickCloseForTesting()
+        try expect(selected == [1] && closed == [1], "Active tab must support collapse and close")
+        configure(0)
+        try expect(heading.project?.name == "AlphaProject" && heading.project?.changes == 2,
+                   "The headings must switch to the current project and its change count")
+        heading.closeButton.performClick(nil)
+        try expect(closed.last == 0, "The restored close button must target the active project")
+        configure(nil)
+        try expect(split.header == nil && split.firstPaneRect.height == split.bounds.height,
+                   "A collapsed project must leave no stale heading or gap")
+        try expect(panel.lastTransitionForTesting == "collapse-instant" && !panel.columnsForTesting.showsSecond,
+                   "Collapsing returns to the start page")
+        configure(2)
+        try expect(!panel.columnsForTesting.showsSecond && heading.pullButton.isHidden
+                   && heading.project?.name == "GammaToolkit" && heading.columnDivider == split.bounds.width,
+                   "A non-repository must have a full-width folder heading and no Git actions")
+        sidebar.setProjects([], active: nil)
+        sidebar.view.layoutSubtreeIfNeeded()
+        try expect(bar.visibleTabsForTesting.isEmpty && bar.overflowForTesting.isHidden,
+                   "Empty windows must not offer stale tabs")
 
-        // 6. Single project when active hides the empty tab bar completely.
-        panel.configure(projects: [sampleProjects[2]], active: 0)
-        panel.view.layoutSubtreeIfNeeded()
-        try expect(!panel.isTabBarShownForTesting,
-                   "Tab bar must be hidden when no inactive projects remain")
-        try expect(!panel.columnsForTesting.showsSecond,
-                   "Non-repo project must hide Git column")
-
-        // 7. Empty projects list hides both tab bar and active row.
-        panel.configure(projects: [], active: nil)
-        panel.view.layoutSubtreeIfNeeded()
-        try expect(!panel.isTabBarShownForTesting && panel.activeRowForTesting == nil,
-                   "Empty projects list must hide both tab bar and active row")
-
-        // 8. Wrapped pill rows keep compact vertical/horizontal gaps, and
-        //    resizing width updates intrinsicContentSize and frame.height.
-        let wrapProjects: [(name: String, branch: String, user: String, changes: Int, path: String)] = [
-            (name: "AA", branch: "", user: "", changes: 0, path: "/tmp/AA"),
-            (name: "BB", branch: "", user: "", changes: 0, path: "/tmp/BB"),
-            (name: "MediumName", branch: "", user: "", changes: 0, path: "/tmp/MediumName"),
-        ]
-        panel.view.frame = NSRect(x: 0, y: 0, width: 170, height: 500)
-        panel.configure(projects: wrapProjects, active: nil)
-        panel.view.layoutSubtreeIfNeeded()
-        panel.view.layoutSubtreeIfNeeded()
-        let wrapFrames = panel.tabBarForTesting.tabFramesForTesting
-        try expect(wrapFrames.count == 3 && wrapFrames[0].minY == wrapFrames[1].minY
-                   && wrapFrames[2].minY > wrapFrames[0].minY,
-                   "Expected AA and BB on row 0 and MediumName wrapped to row 1")
-        try expect(abs(wrapFrames[1].minX - wrapFrames[0].maxX - ProjectTabBar.gap) < 0.5,
-                   "Same-row project pills must be separated by ProjectTabBar.gap")
-        try expect(abs(wrapFrames[2].minY - wrapFrames[0].maxY - ProjectTabBar.gap) < 0.5,
-                   "Wrapped project pill rows must be separated by ProjectTabBar.gap")
-        let twoRowHeight = ProjectTabBar.paddingY * 2 + ProjectTabBar.pillHeight * 2 + ProjectTabBar.gap + 1
-        try expect(abs(panel.tabBarForTesting.frame.height - twoRowHeight) < 1,
-                   "Tab bar frame height must match 2 wrapped pill rows (\(twoRowHeight)), got \(panel.tabBarForTesting.frame.height)")
-
-        // Widen sidebar so all 3 fit on 1 row.
-        panel.view.frame = NSRect(x: 0, y: 0, width: 420, height: 500)
-        panel.view.layoutSubtreeIfNeeded()
-        panel.view.layoutSubtreeIfNeeded()
-        let oneRowHeight = ProjectTabBar.paddingY * 2 + ProjectTabBar.pillHeight + 1
-        try expect(abs(panel.tabBarForTesting.frame.height - oneRowHeight) < 1,
-                   "Widening sidebar must collapse tab bar back to 1 row (\(oneRowHeight)), got \(panel.tabBarForTesting.frame.height)")
-
-        // 9. Hover reset clears pill hover state, and refreshAppearance updates column divider color.
-        panel.tabBarForTesting.pillsForTesting[0].hoverForTesting(true)
-        try expect(panel.tabBarForTesting.pillsForTesting[0].isHoveredForTesting,
-                   "Pill should report hovered before reset")
-        panel.resetHover()
-        try expect(!panel.tabBarForTesting.pillsForTesting[0].isHoveredForTesting,
-                   "resetHover must clear pill hover state")
-
-        let prevOverrides = Settings.shared.themeOverrides
+        let prevPanelPalette = Theme.palette
         defer {
-            Settings.shared.resetThemeOverrides()
-            for (k, v) in prevOverrides { Settings.shared.setThemeOverride(k, rgb: v) }
+            Theme.apply(prevPanelPalette)
             panel.refreshAppearance()
         }
-        Settings.shared.setThemeOverride("divider", rgb: 0x336699)
+        Theme.apply(Theme.palette.id == ThemePalette.githubLight.id ? .paperLight : .githubLight)
         panel.refreshAppearance()
         let divColor = panel.columnsForTesting.dividerColorForTesting.usingColorSpace(.sRGB)
         let expectedColor = Theme.divider.usingColorSpace(.sRGB)

@@ -10,22 +10,9 @@ final class Settings {
     /// The palette to paint, by `ThemePalette.id`. Saved while Puzzle runs,
     /// it is painted at once, like the fonts.
     var theme = ThemePalette.default.id
-    private(set) var themeOverrides: [String: UInt32] = [:]
 
     var resolvedTheme: ThemePalette {
-        (ThemePalette.named(theme) ?? .default).overriding(themeOverrides)
-    }
-
-    func setThemeOverride(_ key: String, rgb: UInt32?) {
-        if let rgb {
-            themeOverrides[key] = rgb & 0xFFFFFF
-        } else {
-            themeOverrides.removeValue(forKey: key)
-        }
-    }
-
-    func resetThemeOverrides() {
-        themeOverrides.removeAll()
+        ThemePalette.named(theme) ?? .default
     }
 
     // Editor (buffer) font
@@ -105,9 +92,8 @@ final class Settings {
         }
         return """
         {
-          "theme": "\(theme)",
-        \(Self.themeOverridesJSON(overrides: themeOverrides)),
-          "buffer_font_family": "\(fontFamily)",
+          "theme": \(Self.jsonString(theme)),
+          "buffer_font_family": \(Self.jsonString(fontFamily)),
           "buffer_font_size": \(num(fontSize)),
           "buffer_font_weight": \(num(fontWeight)),
           "code_line_height": \(num(codeLineHeight)),
@@ -118,7 +104,7 @@ final class Settings {
           "indent_markers": "\(indentMarkers.rawValue)",
           "bracket_match_style": "\(bracketMatchStyle.rawValue)",
           "bracket_match_background": "\(String(format: "#%06X", bracketMatchBackground))",
-          "ui_font_family": "\(uiFontFamily)",
+          "ui_font_family": \(Self.jsonString(uiFontFamily)),
           "ui_font_size": \(num(uiFontSize)),
           "ui_font_weight": \(num(uiFontWeight)),
           "tree_line_height": \(num(treeLineHeight))
@@ -126,18 +112,26 @@ final class Settings {
         """
     }
 
-    private static func themeOverridesJSON(overrides: [String: UInt32]) -> String {
-        guard !overrides.isEmpty else {
-            return "  \"theme_overrides\": {}"
+    private static func jsonString(_ value: String) -> String {
+        if let data = try? JSONEncoder().encode(value),
+           let encoded = String(data: data, encoding: .utf8) {
+            return encoded
         }
-        let entries = overrides.keys.sorted().map { key in
-            "    \"\(key)\": \"\(String(format: "#%06X", overrides[key]! & 0xFFFFFF))\""
-        }.joined(separator: ",\n")
-        return """
-          "theme_overrides": {
-        \(entries)
-          }
-        """
+        var escaped = "\""
+        for scalar in value.unicodeScalars {
+            switch scalar.value {
+            case 0x22: escaped += "\\\""
+            case 0x5C: escaped += "\\\\"
+            case 0x08: escaped += "\\b"
+            case 0x0C: escaped += "\\f"
+            case 0x0A: escaped += "\\n"
+            case 0x0D: escaped += "\\r"
+            case 0x09: escaped += "\\t"
+            case 0x00..<0x20: escaped += String(format: "\\u%04x", scalar.value)
+            default: escaped.unicodeScalars.append(scalar)
+            }
+        }
+        return escaped + "\""
     }
 
     /// Create the file with defaults if it doesn't exist, and return its URL.
@@ -188,7 +182,6 @@ final class Settings {
                     "puzzle: no theme named \"\(v)\"; keeping \(theme)\n".utf8))
             }
         }
-        themeOverrides = Self.colorOverrides(in: json["theme_overrides"] as? [String: Any] ?? [:])
         if let v = json["buffer_font_family"] as? String, !v.isEmpty { fontFamily = v }
         if let v = number("buffer_font_size"), v >= 6, v <= 72 { fontSize = v }
         // Weights are CSS-style: 400 is regular, 700 bold. Validated like every
@@ -252,34 +245,28 @@ final class Settings {
         return UInt32(digits, radix: 16)
     }
 
-    private static func colorOverrides(in raw: [String: Any]) -> [String: UInt32] {
-        guard !raw.isEmpty else { return [:] }
-        var colors: [String: UInt32] = [:]
-        for group in ThemePalette.colorGroups {
-            for field in group.fields {
-                guard let entry = raw[field.name] else { continue }
-                guard let color = rgbColor(entry) else {
-                    FileHandle.standardError.write(Data(
-                        "puzzle: theme_overrides.\(field.name) expects #RRGGBB\n".utf8))
-                    continue
-                }
-                colors[field.name] = color
-            }
+    private static func resolveFont(named name: String, size: CGFloat, weight: CGFloat,
+                                    fallback: NSFont) -> NSFont {
+        let descriptor = NSFontDescriptor(fontAttributes: [.family: name])
+            .matchingFontDescriptor(withMandatoryKeys: [.family])
+        var font = descriptor.flatMap { NSFont(descriptor: $0, size: size) }
+            ?? NSFont(name: name, size: size)
+            ?? fallback
+        if weight >= 600,
+           let bold = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) as NSFont? {
+            font = bold
         }
-        return colors
+        return font
     }
 
     /// Resolve a UI font. `size` is interpreted relative to a 12pt baseline so
     /// the small/large hierarchy is preserved while `ui_font_size` scales it.
     func uiFont(baseline size: CGFloat) -> NSFont {
         let resolved = max(8, uiFontSize + (size - 12))
-        var font = NSFont(name: uiFontFamily, size: resolved)
-            ?? NSFont.systemFont(ofSize: resolved)
-        if uiFontWeight >= 600,
-           let bold = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) as NSFont? {
-            font = bold
-        }
-        return font
+        return Self.resolveFont(
+            named: uiFontFamily, size: resolved, weight: uiFontWeight,
+            fallback: NSFont.systemFont(ofSize: resolved)
+        )
     }
 
     /// Persist current in-memory settings to disk and notify the UI immediately.
@@ -302,13 +289,9 @@ final class Settings {
 
     /// Resolve the configured editor font, honouring weight.
     func editorFont() -> NSFont {
-        let size = fontSize
-        var font = NSFont(name: fontFamily, size: size)
-            ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
-        if fontWeight >= 600 {
-            let manager = NSFontManager.shared
-            if let bold = manager.convert(font, toHaveTrait: .boldFontMask) as NSFont? { font = bold }
-        }
-        return font
+        Self.resolveFont(
+            named: fontFamily, size: fontSize, weight: fontWeight,
+            fallback: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        )
     }
 }

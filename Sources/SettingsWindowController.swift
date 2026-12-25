@@ -1,21 +1,20 @@
 import AppKit
+import CoreText
 
 /// Native GUI Settings window replacing the raw settings.json editor flow.
-/// Every customizable option (theme, fonts, sizes, line heights, colors)
-/// presents recommended presets first and a Custom option at the end.
+/// Every customizable option (theme, fonts, sizes, line heights) presents
+/// recommended presets first and a Custom option at the end.
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     static let shared = SettingsWindowController()
 
     private enum Tab: Int, CaseIterable {
         case appearance = 0
         case editor = 1
-        case colors = 2
 
         var title: String {
             switch self {
             case .appearance: return "外观与界面"
             case .editor: return "编辑器"
-            case .colors: return "配色"
             }
         }
     }
@@ -28,8 +27,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let tabControl = NSSegmentedControl()
     private let scrollView = NSScrollView()
     private let contentStack = NSStackView()
-    private var selectedColorGroupIndex = 0
-    private weak var resetAllColorsButton: NSButton?
     private var settingsObserver: NSObjectProtocol?
     private var isUpdatingInternally = false
 
@@ -84,7 +81,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        NSColorPanel.shared.orderOut(nil)
+        if NSColorPanel.sharedColorPanelExists {
+            NSColorPanel.shared.orderOut(nil)
+        }
     }
 
     // MARK: - Chrome
@@ -181,18 +180,24 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         isUpdatingInternally = false
     }
 
+    var headerTabControlForTesting: NSSegmentedControl { tabControl }
+    func rebuildForTesting() { rebuildActiveTab() }
+
     private func rebuildActiveTab() {
         let savedScrollY = scrollView.contentView.bounds.origin.y
         contentStack.arrangedSubviews.forEach { view in
             contentStack.removeArrangedSubview(view)
             view.removeFromSuperview()
         }
-        window?.appearance = NSAppearance(named: Theme.palette.isDark ? .darkAqua : .aqua)
+        if activeTab != .editor || Settings.shared.bracketMatchStyle != .background,
+           NSColorPanel.sharedColorPanelExists {
+            NSColorPanel.shared.orderOut(nil)
+        }
+        window?.appearance = NSAppearance(named: Settings.shared.resolvedTheme.isDark ? .darkAqua : .aqua)
 
         switch activeTab {
         case .appearance: buildAppearanceTab()
         case .editor: buildEditorTab()
-        case .colors: buildColorsTab()
         }
 
         scrollView.contentView.layoutSubtreeIfNeeded()
@@ -238,7 +243,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             title: "界面字体",
             control: FontPresetControl(
                 currentFont: s.uiFontFamily,
-                presets: Self.installedFontPresets(from: ["Monaco", "Menlo", "SF Mono", "Helvetica Neue", "PingFang SC"]),
+                sectionsProvider: {
+                    Self.fontMenuSections(
+                        recommended: ["Monaco", "Menlo", "SF Mono", "Space Grotesk", "Helvetica Neue", "PingFang SC"],
+                        preferMonospace: false
+                    )
+                },
                 onChange: { [weak self] family in
                     self?.applyChange { Settings.shared.uiFontFamily = family }
                 }
@@ -304,17 +314,25 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             row.distribution = .fillEqually
             row.spacing = 8
             row.translatesAutoresizingMaskIntoConstraints = false
-            for idx in rowStart..<min(rowStart + columns, palettes.count) {
-                let palette = palettes[idx]
-                let card = ThemeCardButton(
-                    palette: palette,
-                    selected: palette.id == selectedID,
-                    onSelect: { [weak self] in
-                        self?.applyChange { Settings.shared.theme = palette.id }
-                        self?.rebuildActiveTab()
-                    }
-                )
-                row.addArrangedSubview(card)
+            for offset in 0..<columns {
+                let idx = rowStart + offset
+                if idx < palettes.count {
+                    let palette = palettes[idx]
+                    let card = ThemeCardButton(
+                        palette: palette,
+                        selected: palette.id == selectedID,
+                        onSelect: { [weak self] in
+                            self?.applyChange { Settings.shared.theme = palette.id }
+                            self?.rebuildActiveTab()
+                        }
+                    )
+                    row.addArrangedSubview(card)
+                } else {
+                    let spacer = NSView()
+                    spacer.translatesAutoresizingMaskIntoConstraints = false
+                    spacer.heightAnchor.constraint(equalToConstant: 62).isActive = true
+                    row.addArrangedSubview(spacer)
+                }
             }
             container.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
@@ -332,7 +350,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             title: "代码字体",
             control: FontPresetControl(
                 currentFont: s.fontFamily,
-                presets: Self.installedFontPresets(from: ["Monaco", "Menlo", "SF Mono", "JetBrains Mono", "Fira Code", "Cascadia Code", "Iosevka"]),
+                sectionsProvider: {
+                    Self.fontMenuSections(
+                        recommended: ["Monaco", "Menlo", "SF Mono", "JetBrains Mono", "Space Mono", "Fira Code", "Cascadia Code", "Iosevka"],
+                        preferMonospace: true
+                    )
+                },
                 onChange: { [weak self] family in
                     self?.applyChange { Settings.shared.fontFamily = family }
                 }
@@ -428,154 +451,93 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         )
     }
 
-    // MARK: - Tab 3: Colors
+    struct FontMenuSection: Equatable {
+        let title: String?
+        let families: [String]
+    }
 
-    private func buildColorsTab() {
-        let s = Settings.shared
-        let basePalette = ThemePalette.named(s.theme) ?? .default
-        let groups = Self.colorGroupsWithCommon()
-
-        // Top toolbar: Group selector + Reset all overrides
-        let topBar = NSStackView()
-        topBar.orientation = .horizontal
-        topBar.alignment = .centerY
-        topBar.spacing = 10
-        topBar.translatesAutoresizingMaskIntoConstraints = false
-
-        let groupLabel = NSTextField(labelWithString: "配色分组：")
-        groupLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        groupLabel.textColor = .secondaryLabelColor
-
-        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
-        popup.controlSize = .regular
-        for group in groups {
-            popup.addItem(withTitle: group.title)
+    /// Query CoreText directly so fonts installed while Puzzle is running appear
+    /// immediately without restarting (NSFontManager caches its family list per process).
+    static func liveInstalledFontFamilies() -> [String] {
+        let raw = (CTFontManagerCopyAvailableFontFamilyNames() as? [String]) ?? []
+        var seen = Set<String>()
+        var unique: [String] = []
+        for family in raw where !family.hasPrefix(".") {
+            let key = family.lowercased()
+            if seen.insert(key).inserted { unique.append(family) }
         }
-        let clampedGroup = max(0, min(selectedColorGroupIndex, groups.count - 1))
-        selectedColorGroupIndex = clampedGroup
-        popup.selectItem(at: clampedGroup)
-        popup.target = self
-        popup.action = #selector(colorGroupChanged(_:))
+        return unique.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
 
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let resetAll = NSButton(title: "重置全部配色", target: self, action: #selector(resetAllColorsClicked))
-        resetAll.bezelStyle = .rounded
-        resetAll.controlSize = .small
-        resetAll.isEnabled = !s.themeOverrides.isEmpty
-        resetAllColorsButton = resetAll
-
-        topBar.addArrangedSubview(groupLabel)
-        topBar.addArrangedSubview(popup)
-        topBar.addArrangedSubview(spacer)
-        topBar.addArrangedSubview(resetAll)
-        contentStack.addArrangedSubview(topBar)
-        pinFullWidth(topBar)
-
-        addSeparator()
-
-        let group = groups[clampedGroup]
-        for field in group.fields {
-            let defaultRGB = basePalette[keyPath: field.path]
-            let overrideRGB = s.themeOverrides[field.name]
-            let activeRGB = overrideRGB ?? defaultRGB
-            let presets = Self.recommendedColors(for: field, basePalette: basePalette)
-
-            let row = ColorPresetRowView(
-                title: field.description,
-                subtitle: field.name,
-                currentRGB: activeRGB,
-                defaultRGB: defaultRGB,
-                isOverridden: overrideRGB != nil,
-                presets: presets,
-                onChange: { [weak self] rgb in
-                    self?.applyChange {
-                        if rgb == defaultRGB {
-                            Settings.shared.setThemeOverride(field.name, rgb: nil)
-                        } else {
-                            Settings.shared.setThemeOverride(field.name, rgb: rgb)
-                        }
-                    }
-                    self?.resetAllColorsButton?.isEnabled = !Settings.shared.themeOverrides.isEmpty
-                },
-                onReset: { [weak self] in
-                    self?.applyChange { Settings.shared.setThemeOverride(field.name, rgb: nil) }
-                    self?.resetAllColorsButton?.isEnabled = !Settings.shared.themeOverrides.isEmpty
-                }
-            )
-            contentStack.addArrangedSubview(row)
-            pinFullWidth(row)
+    static func liveMonospacedFontFamilies() -> Set<String> {
+        let desc = CTFontDescriptorCreateWithAttributes([
+            kCTFontTraitsAttribute: [kCTFontSymbolicTrait: CTFontSymbolicTraits.traitMonoSpace.rawValue]
+        ] as CFDictionary)
+        let matches = (CTFontDescriptorCreateMatchingFontDescriptors(desc, nil) as? [CTFontDescriptor]) ?? []
+        var families = Set<String>()
+        for match in matches {
+            if let family = CTFontDescriptorCopyAttribute(match, kCTFontFamilyNameAttribute) as? String,
+               !family.hasPrefix(".") {
+                families.insert(family.lowercased())
+            }
         }
-    }
-
-    @objc private func colorGroupChanged(_ sender: NSPopUpButton) {
-        selectedColorGroupIndex = max(0, sender.indexOfSelectedItem)
-        rebuildActiveTab()
-    }
-
-    @objc private func resetAllColorsClicked() {
-        applyChange { Settings.shared.resetThemeOverrides() }
-        rebuildActiveTab()
-    }
-
-    /// Prepend a curated "常用配色" group so users can tweak the most common colors
-    /// immediately on opening the Colors tab, followed by all full palette groups.
-    static func colorGroupsWithCommon() -> [(title: String, fields: [ThemePalette.ColorSetting])] {
-        let commonNames = [
-            "editor_background", "panel_background", "foreground", "selection",
-            "cursor", "comment", "syntax_keyword", "syntax_string",
-        ]
-        let allFields = Dictionary(
-            uniqueKeysWithValues: ThemePalette.colorGroups.flatMap(\.fields).map { ($0.name, $0) }
-        )
-        let commonFields = commonNames.compactMap { allFields[$0] }
-        return [("常用配色", commonFields)] + ThemePalette.colorGroups
+        return families
     }
 
     /// Filter recommended font families to those actually installed on this Mac,
     /// always keeping a fallback if none match.
     static func installedFontPresets(from candidates: [String]) -> [String] {
-        let installed = Set(NSFontManager.shared.availableFontFamilies.map { $0.lowercased() })
+        let installed = Set(liveInstalledFontFamilies().map { $0.lowercased() })
         let filtered = candidates.filter { family in
-            installed.contains(family.lowercased()) || NSFont(name: family, size: 12) != nil
+            installed.contains(family.lowercased())
+                || NSFontDescriptor(fontAttributes: [.family: family])
+                    .matchingFontDescriptor(withMandatoryKeys: [.family]) != nil
+                || NSFont(name: family, size: 12) != nil
         }
         return filtered.isEmpty ? [candidates.first ?? "Monaco"] : filtered
     }
 
-    /// Build curated recommended colors for any theme color token, starting with
-    /// the theme's own default and unique hues from other built-in themes + curated accents.
-    private static func recommendedColors(for field: ThemePalette.ColorSetting,
-                                          basePalette: ThemePalette) -> [(name: String, rgb: UInt32)] {
-        var result: [(String, UInt32)] = []
-        var seen: Set<UInt32> = []
-        func appendUnique(_ name: String, _ rgb: UInt32) {
-            let clean = rgb & 0xFFFFFF
-            guard seen.insert(clean).inserted else { return }
-            result.append((name, clean))
+    /// Build grouped font sections: recommended installed presets first, then
+    /// all other live-installed system fonts (split into monospaced + other
+    /// when `preferMonospace` is true) so newly installed fonts always appear.
+    static func fontMenuSections(recommended: [String], preferMonospace: Bool) -> [FontMenuSection] {
+        let allLive = liveInstalledFontFamilies()
+        let installedLower = Set(allLive.map { $0.lowercased() })
+        var used = Set<String>()
+        var top: [String] = []
+        for candidate in recommended {
+            let key = candidate.lowercased()
+            guard !used.contains(key) else { continue }
+            let isAvailable = installedLower.contains(key)
+                || NSFontDescriptor(fontAttributes: [.family: candidate])
+                    .matchingFontDescriptor(withMandatoryKeys: [.family]) != nil
+            if isAvailable {
+                used.insert(key)
+                top.append(candidate)
+            }
+        }
+        if top.isEmpty {
+            let fallback = recommended.first ?? "Monaco"
+            used.insert(fallback.lowercased())
+            top.append(fallback)
         }
 
-        appendUnique("主题默认", basePalette[keyPath: field.path])
-        for palette in ThemePalette.all {
-            appendUnique(palette.id, palette[keyPath: field.path])
+        let remaining = allLive.filter { !used.contains($0.lowercased()) }
+        var sections: [FontMenuSection] = [FontMenuSection(title: nil, families: top)]
+        if preferMonospace {
+            let monoSet = liveMonospacedFontFamilies()
+            let otherMono = remaining.filter { monoSet.contains($0.lowercased()) }
+            let otherAll = remaining.filter { !monoSet.contains($0.lowercased()) }
+            if !otherMono.isEmpty {
+                sections.append(FontMenuSection(title: "其他等宽字体", families: otherMono))
+            }
+            if !otherAll.isEmpty {
+                sections.append(FontMenuSection(title: "其他已安装字体", families: otherAll))
+            }
+        } else if !remaining.isEmpty {
+            sections.append(FontMenuSection(title: "所有已安装字体", families: remaining))
         }
-
-        // Supplement with role-appropriate curated colors if built-in themes share identical values
-        let extras: [(String, UInt32)]
-        switch field.name {
-        case "editor_background", "panel_background", "bar_background", "active_tab", "input_background", "raised_surface":
-            extras = [("纯白", 0xFFFFFF), ("暖纸", 0xFAF8F2), ("米灰", 0xF3F1EC), ("浅灰", 0xF6F8FA), ("淡蓝灰", 0xF0F4F8), ("护眼绿", 0xEFF6EE)]
-        case "selection", "active_row", "hover", "striped_row":
-            extras = [("浅天蓝", 0xC8E1FF), ("柔蓝灰", 0xDEE9ED), ("浅暖灰", 0xEAE8DE), ("薄荷浅", 0xDCEFE6), ("浅琥珀", 0xF6EBD0)]
-        case "cursor", "input_border_focused", "gutter_active":
-            extras = [("海军蓝", 0x0969DA), ("深青蓝", 0x1B365D), ("翡翠绿", 0x1A7F37), ("玫红", 0xB1004D), ("深紫", 0x720EC8), ("琥珀橙", 0xA74200)]
-        default:
-            extras = [("深蓝", 0x004CC8), ("绛红", 0xB1004D), ("森绿", 0x006319), ("紫罗兰", 0x720EC8), ("赭橙", 0x924100), ("深青", 0x005F73)]
-        }
-        for (name, rgb) in extras where result.count < 7 {
-            appendUnique(name, rgb)
-        }
-        return Array(result.prefix(7))
+        return sections
     }
 
     // MARK: - Layout Helpers
@@ -699,7 +661,10 @@ private final class ThemeCardButton: NSView {
     private let isSelected: Bool
     private let onSelect: () -> Void
     private var isHovered = false
+    private var isPressed = false
     private var tracking: NSTrackingArea?
+
+    override var mouseDownCanMoveWindow: Bool { false }
 
     init(palette: ThemePalette, selected: Bool, onSelect: @escaping () -> Void) {
         self.palette = palette
@@ -723,8 +688,14 @@ private final class ThemeCardButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) { isHovered = true; needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { isHovered = false; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false; isPressed = false; needsDisplay = true }
+    override func mouseDown(with event: NSEvent) {
+        isPressed = bounds.contains(convert(event.locationInWindow, from: nil))
+    }
     override func mouseUp(with event: NSEvent) {
+        let wasPressed = isPressed
+        isPressed = false
+        guard wasPressed else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) { onSelect() }
     }
@@ -786,71 +757,637 @@ private final class ThemeCardButton: NSView {
     }
 }
 
-/// Recommended font popup with a "自定义…" option at the end.
-private final class FontPresetControl: NSStackView, NSTextFieldDelegate {
-    private let popup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let customField = NSTextField()
-    private let presets: [String]
-    private let onChange: (String) -> Void
-    private var customSelected = false
+/// Grouped font selector showing recommended presets, all live-installed system
+/// fonts (refreshed lazily on every open), and a "自定义…" option at the end,
+/// inside a bounded-height themed scrollable popover so large font lists never
+/// span the entire screen height.
+final class FontPresetControl: NSStackView, NSTextFieldDelegate, NSPopoverDelegate {
+    static let maxMenuHeight: CGFloat = 320
 
-    init(currentFont: String, presets: [String], onChange: @escaping (String) -> Void) {
-        self.presets = presets
+    private let triggerButton = ThemedFontTriggerButton()
+    private let customField = NSTextField()
+    private let sectionsProvider: () -> [SettingsWindowController.FontMenuSection]
+    private let onChange: (String) -> Void
+    private var selectedFont: String
+    private var customSelected = false
+    private var popover: NSPopover?
+    private var pickerVC: FontPickerMenuViewController?
+
+    init(currentFont: String,
+         sectionsProvider: @escaping () -> [SettingsWindowController.FontMenuSection],
+         onChange: @escaping (String) -> Void) {
+        self.selectedFont = currentFont
+        self.sectionsProvider = sectionsProvider
         self.onChange = onChange
         super.init(frame: .zero)
         orientation = .horizontal
         alignment = .centerY
         spacing = 8
 
-        for font in presets {
-            popup.addItem(withTitle: font)
-        }
-        popup.menu?.addItem(.separator())
-        popup.addItem(withTitle: "自定义…")
-        popup.target = self
-        popup.action = #selector(popupChanged)
+        triggerButton.translatesAutoresizingMaskIntoConstraints = false
+        triggerButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 140).isActive = true
+        triggerButton.widthAnchor.constraint(lessThanOrEqualToConstant: 210).isActive = true
+        triggerButton.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        triggerButton.onClick = { [weak self] in self?.togglePopover() }
 
         customField.placeholderString = "输入已安装字体名并回车"
         customField.font = .systemFont(ofSize: 12)
+        customField.textColor = Theme.foreground
+        customField.backgroundColor = Theme.inputBackground
+        customField.drawsBackground = true
+        customField.isBezeled = true
+        customField.bezelStyle = .roundedBezel
         customField.delegate = self
         customField.translatesAutoresizingMaskIntoConstraints = false
         customField.widthAnchor.constraint(equalToConstant: 170).isActive = true
 
-        if let idx = presets.firstIndex(where: { $0.caseInsensitiveCompare(currentFont) == .orderedSame }) {
-            popup.selectItem(at: idx)
-            customField.isHidden = true
-        } else {
-            popup.selectItem(at: popup.numberOfItems - 1)
-            customField.stringValue = currentFont
-            customField.isHidden = false
-            customSelected = true
-        }
+        syncSelectionState(sections: sectionsProvider(), preserveCustomMode: false)
 
-        addArrangedSubview(popup)
+        addArrangedSubview(triggerButton)
         addArrangedSubview(customField)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    @objc private func popupChanged() {
-        let idx = popup.indexOfSelectedItem
-        if idx < presets.count {
-            customSelected = false
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { closePopover() }
+    }
+
+    private var lastTransientCloseEventNumber: Int?
+
+    deinit {
+        popover?.delegate = nil
+        popover?.close()
+    }
+
+    private func syncSelectionState(sections: [SettingsWindowController.FontMenuSection],
+                                    preserveCustomMode: Bool) {
+        let allFamilies = sections.flatMap(\.families)
+        if !preserveCustomMode,
+           let matched = allFamilies.first(where: {
+               $0.caseInsensitiveCompare(selectedFont) == .orderedSame
+           }) {
+            selectedFont = matched
+            triggerButton.title = matched
             customField.isHidden = true
-            onChange(presets[idx])
+            customSelected = false
         } else {
-            customSelected = true
+            triggerButton.title = "自定义…"
+            if !preserveCustomMode { customField.stringValue = selectedFont }
             customField.isHidden = false
-            window?.makeFirstResponder(customField)
+            customSelected = true
         }
+    }
+
+    private func buildPickerViewController() -> FontPickerMenuViewController {
+        let sections = sectionsProvider()
+        let vc = FontPickerMenuViewController(
+            sections: sections,
+            selectedFamily: customSelected ? nil : selectedFont,
+            isCustomSelected: customSelected,
+            maxHeight: Self.maxMenuHeight
+        )
+        vc.onSelectFamily = { [weak self] family in
+            guard let self else { return }
+            self.selectedFont = family
+            self.customSelected = false
+            self.triggerButton.title = family
+            self.customField.isHidden = true
+            self.closePopover()
+            self.onChange(family)
+        }
+        vc.onSelectCustom = { [weak self] in
+            guard let self else { return }
+            self.customSelected = true
+            self.triggerButton.title = "自定义…"
+            self.customField.isHidden = false
+            self.closePopover()
+            self.window?.makeFirstResponder(self.customField)
+        }
+        vc.onCancel = { [weak self] in
+            self?.closePopover()
+        }
+        return vc
+    }
+
+    private func togglePopover() {
+        if let closedEventNumber = lastTransientCloseEventNumber,
+           NSApp?.currentEvent?.eventNumber == closedEventNumber {
+            lastTransientCloseEventNumber = nil
+            return
+        }
+        lastTransientCloseEventNumber = nil
+        if let popover, popover.isShown {
+            closePopover()
+            return
+        }
+        let vc = buildPickerViewController()
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.animates = true
+        pop.delegate = self
+        pop.contentViewController = vc
+        pop.contentSize = vc.preferredContentSize
+        pop.appearance = NSAppearance(named: Theme.palette.isDark ? .darkAqua : .aqua)
+        pickerVC = vc
+        popover = pop
+        triggerButton.isMenuOpen = true
+        pop.show(relativeTo: triggerButton.bounds, of: triggerButton, preferredEdge: .maxY)
+        vc.scrollSelectedIntoView()
+        vc.focusMenu()
+    }
+
+    private func closePopover() {
+        let closing = popover
+        closing?.delegate = nil
+        popover = nil
+        pickerVC = nil
+        triggerButton.isMenuOpen = false
+        closing?.performClose(nil)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard (notification.object as? NSPopover) === popover else { return }
+        if let event = NSApp?.currentEvent, event.type == .leftMouseDown {
+            lastTransientCloseEventNumber = event.eventNumber
+        }
+        popover = nil
+        pickerVC = nil
+        triggerButton.isMenuOpen = false
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
         guard customSelected else { return }
         let name = customField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if !name.isEmpty {
+            selectedFont = name
             onChange(name)
         }
+    }
+
+    // MARK: - Testing surface
+    var triggerWidthForTesting: CGFloat { triggerButton.frame.width }
+    func buildMenuSnapshotForTesting() -> (height: CGFloat, families: [String], headers: [String], endsWithCustom: Bool, topInsetAfterLayout: CGFloat) {
+        let vc = buildPickerViewController()
+        _ = vc.view
+        vc.view.layoutSubtreeIfNeeded()
+        return (vc.preferredContentSize.height, vc.familiesForTesting, vc.headersForTesting,
+                vc.endsWithCustomForTesting, vc.topInsetForTesting)
+    }
+}
+
+private final class ThemedFontTriggerButton: NSView {
+    var onClick: (() -> Void)?
+    var title: String = "" {
+        didSet {
+            setAccessibilityLabel(title)
+            invalidateIntrinsicContentSize()
+            needsDisplay = true
+        }
+    }
+    var isMenuOpen = false { didSet { needsDisplay = true } }
+
+    private var isHovered = false
+    private var isPressed = false
+    private var tracking: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 36, 49, 76, 125: // Return, Space, keypad Enter, Down
+            onClick?()
+        default:
+            super.keyDown(with: event)
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.popUpButton)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize {
+        let font = NSFont.systemFont(ofSize: 12)
+        let w = ceil((title as NSString).size(withAttributes: [.font: font]).width)
+        return NSSize(width: min(210, max(140, w + 34)), height: 26)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeInKeyWindow],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false; isPressed = false; needsDisplay = true }
+    override func mouseDown(with event: NSEvent) {
+        isPressed = bounds.contains(convert(event.locationInWindow, from: nil))
+        needsDisplay = true
+    }
+    override func mouseUp(with event: NSEvent) {
+        let was = isPressed
+        isPressed = false
+        needsDisplay = true
+        if was, bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+        let fill: NSColor = isMenuOpen ? Theme.selectedControl
+            : (isPressed || isHovered ? Theme.hover : Theme.panelBackground)
+        fill.setFill()
+        path.fill()
+        let stroke: NSColor = isMenuOpen ? Theme.cursor
+            : (isHovered ? Theme.inputBorderFocused : Theme.border)
+        stroke.setStroke()
+        path.lineWidth = 1
+        path.stroke()
+
+        let font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: isMenuOpen ? Theme.selectedControlText : Theme.foreground,
+            .paragraphStyle: paragraph,
+        ]
+        let textRect = NSRect(x: 9, y: ((bounds.height - 16) / 2).rounded(),
+                              width: max(0, bounds.width - 28), height: 16)
+        (title as NSString).draw(in: textRect, withAttributes: attrs)
+
+        if let chevron = Theme.symbol("chevron.up.chevron.down", pointSize: 9, weight: .semibold) {
+            let iconRect = NSRect(x: bounds.width - 18, y: ((bounds.height - 11) / 2).rounded(),
+                                  width: 11, height: 11)
+            SidebarCellDrawing.image(chevron, tint: Theme.dimText, in: iconRect)
+        }
+    }
+}
+
+/// Bounded-height scrollable font menu presented in an `NSPopover`.
+private final class FontPickerMenuViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
+    enum Row {
+        case header(String)
+        case family(String)
+        case separator
+        case custom
+    }
+
+    var onSelectFamily: ((String) -> Void)?
+    var onSelectCustom: (() -> Void)?
+    var onCancel: (() -> Void)?
+
+    private static let menuWidth: CGFloat = 236
+    private static let familyRowHeight: CGFloat = 24
+    private static let headerRowHeight: CGFloat = 22
+    private static let separatorRowHeight: CGFloat = 9
+    private static let verticalPadding: CGFloat = 6
+
+    private let rows: [Row]
+    private let selectedFamily: String?
+    private let isCustomSelected: Bool
+    private let tableView = FontMenuTableView()
+    private let scrollView = NSScrollView()
+    private var scrollObserver: NSObjectProtocol?
+
+    deinit {
+        if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
+    }
+
+    init(sections: [SettingsWindowController.FontMenuSection],
+         selectedFamily: String?,
+         isCustomSelected: Bool,
+         maxHeight: CGFloat) {
+        self.selectedFamily = selectedFamily
+        self.isCustomSelected = isCustomSelected
+
+        var built: [Row] = []
+        for (idx, section) in sections.enumerated() where !section.families.isEmpty {
+            if idx > 0 { built.append(.separator) }
+            if let title = section.title { built.append(.header(title)) }
+            for family in section.families { built.append(.family(family)) }
+        }
+        built.append(.separator)
+        built.append(.custom)
+        self.rows = built
+
+        super.init(nibName: nil, bundle: nil)
+
+        let totalHeight = Self.verticalPadding * 2 + built.reduce(CGFloat(0)) { sum, row in
+            sum + Self.height(for: row)
+        }
+        self.preferredContentSize = NSSize(
+            width: Self.menuWidth,
+            height: min(maxHeight, max(64, totalHeight))
+        )
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private static func height(for row: Row) -> CGFloat {
+        switch row {
+        case .header: return headerRowHeight
+        case .family, .custom: return familyRowHeight
+        case .separator: return separatorRowHeight
+        }
+    }
+
+    override func loadView() {
+        let root = FlatView(frame: NSRect(origin: .zero, size: preferredContentSize))
+        root.fillColor = Theme.editorBackground
+
+        tableView.headerView = nil
+        tableView.style = .plain
+        tableView.rowSizeStyle = .custom
+        tableView.backgroundColor = Theme.editorBackground
+        tableView.gridStyleMask = []
+        tableView.intercellSpacing = .zero
+        tableView.selectionHighlightStyle = .none
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.target = self
+        tableView.action = #selector(rowClicked)
+        tableView.onActivateRow = { [weak self] row in self?.activateRow(row) }
+        tableView.onCancel = { [weak self] in self?.onCancel?() }
+        tableView.isSelectableRow = { [weak self] row in
+            guard let self, self.rows.indices.contains(row) else { return false }
+            switch self.rows[row] {
+            case .family, .custom: return true
+            case .header, .separator: return false
+            }
+        }
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("font"))
+        col.resizingMask = .autoresizingMask
+        tableView.addTableColumn(col)
+
+        PuzzleScroller.adopt(scrollView)
+        scrollView.documentView = tableView
+        scrollView.hasVerticalScroller = true
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = Theme.editorBackground
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsets(top: Self.verticalPadding, left: 0,
+                                                bottom: Self.verticalPadding, right: 0)
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView,
+            queue: .main
+        ) { [weak self] _ in
+            self?.tableView.refreshHover()
+        }
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        root.addSubview(scrollView)
+        NSLayoutConstraint.activate([
+            scrollView.topAnchor.constraint(equalTo: root.topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+        self.view = root
+    }
+
+    func focusMenu() {
+        _ = view
+        view.window?.makeFirstResponder(tableView)
+    }
+
+    func scrollSelectedIntoView() {
+        _ = view
+        guard let idx = rows.firstIndex(where: { isRowSelected($0) }) else { return }
+        tableView.layoutSubtreeIfNeeded()
+        tableView.scrollRowToVisible(idx)
+    }
+
+    private func isRowSelected(_ row: Row) -> Bool {
+        switch row {
+        case .family(let name):
+            guard !isCustomSelected, let selectedFamily else { return false }
+            return name.caseInsensitiveCompare(selectedFamily) == .orderedSame
+        case .custom:
+            return isCustomSelected
+        case .header, .separator:
+            return false
+        }
+    }
+
+    @objc private func rowClicked() {
+        activateRow(tableView.clickedRow)
+    }
+
+    private func activateRow(_ row: Int) {
+        guard rows.indices.contains(row) else { return }
+        switch rows[row] {
+        case .family(let name): onSelectFamily?(name)
+        case .custom: onSelectCustom?()
+        case .header, .separator: break
+        }
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        rows.indices.contains(row) ? Self.height(for: rows[row]) : Self.familyRowHeight
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        let id = NSUserInterfaceItemIdentifier("font-menu-row")
+        let rowView = (tableView.makeView(withIdentifier: id, owner: self) as? FontMenuRowView)
+            ?? FontMenuRowView()
+        rowView.identifier = id
+        rowView.isMenuSelected = rows.indices.contains(row) && isRowSelected(rows[row])
+        rowView.isMenuHovered = self.tableView.hoveredRow == row
+        return rowView
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard rows.indices.contains(row) else { return nil }
+        let id = NSUserInterfaceItemIdentifier("font-menu-cell")
+        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? FontMenuCellView)
+            ?? FontMenuCellView()
+        cell.identifier = id
+        cell.configure(row: rows[row], selected: isRowSelected(rows[row]))
+        return cell
+    }
+
+    // MARK: - Testing surface
+    var familiesForTesting: [String] {
+        rows.compactMap { if case .family(let name) = $0 { return name } else { return nil } }
+    }
+    var headersForTesting: [String] {
+        rows.compactMap { if case .header(let title) = $0 { return title } else { return nil } }
+    }
+    var endsWithCustomForTesting: Bool {
+        if case .custom = rows.last { return true }
+        return false
+    }
+    var topInsetForTesting: CGFloat { scrollView.contentInsets.top }
+}
+
+private final class FontMenuTableView: NSTableView {
+    var isSelectableRow: ((Int) -> Bool)?
+    var onActivateRow: ((Int) -> Void)?
+    var onCancel: (() -> Void)?
+    private(set) var hoveredRow = -1
+    private var tracking: NSTrackingArea?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero,
+                                  options: [.mouseEnteredAndExited, .mouseMoved, .activeInActiveApp, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { updateHover(with: event) }
+    override func mouseMoved(with event: NSEvent) { updateHover(with: event) }
+    override func mouseExited(with event: NSEvent) { setHoveredRow(-1) }
+
+    func refreshHover() {
+        guard let window else { setHoveredRow(-1); return }
+        let pt = convert(window.pointerLocation, from: nil)
+        guard visibleRect.contains(pt) else { setHoveredRow(-1); return }
+        let candidate = row(at: pt)
+        let valid = candidate >= 0 && (isSelectableRow?(candidate) == true) ? candidate : -1
+        setHoveredRow(valid)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 125: stepRow(by: 1)   // Down
+        case 126: stepRow(by: -1)  // Up
+        case 36, 49, 76:           // Return, Space, keypad Enter
+            if hoveredRow >= 0, isSelectableRow?(hoveredRow) == true {
+                onActivateRow?(hoveredRow)
+            }
+        case 53:                   // Escape
+            onCancel?()
+        default:
+            super.keyDown(with: event)
+        }
+    }
+
+    private func stepRow(by delta: Int) {
+        guard numberOfRows > 0 else { return }
+        var idx = hoveredRow < 0 ? (delta > 0 ? -1 : numberOfRows) : hoveredRow
+        for _ in 0..<numberOfRows {
+            idx += delta
+            if idx < 0 || idx >= numberOfRows { return }
+            if isSelectableRow?(idx) == true {
+                setHoveredRow(idx)
+                scrollRowToVisible(idx)
+                return
+            }
+        }
+    }
+
+    private func updateHover(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let candidate = row(at: pt)
+        let valid = candidate >= 0 && (isSelectableRow?(candidate) == true) ? candidate : -1
+        setHoveredRow(valid)
+    }
+
+    private func setHoveredRow(_ next: Int) {
+        guard next != hoveredRow else { return }
+        let prev = hoveredRow
+        hoveredRow = next
+        if prev >= 0, prev < numberOfRows {
+            (rowView(atRow: prev, makeIfNecessary: false) as? FontMenuRowView)?.isMenuHovered = false
+        }
+        if next >= 0, next < numberOfRows {
+            (rowView(atRow: next, makeIfNecessary: false) as? FontMenuRowView)?.isMenuHovered = true
+        }
+    }
+}
+
+private final class FontMenuRowView: NSTableRowView {
+    var isMenuSelected = false { didSet { if oldValue != isMenuSelected { needsDisplay = true } } }
+    var isMenuHovered = false { didSet { if oldValue != isMenuHovered { needsDisplay = true } } }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        Theme.editorBackground.setFill()
+        bounds.fill()
+        guard isMenuSelected || isMenuHovered else { return }
+        let pill = bounds.insetBy(dx: 5, dy: 1)
+        let path = NSBezierPath(roundedRect: pill, xRadius: 5, yRadius: 5)
+        (isMenuSelected ? Theme.selectedControl : Theme.hover).setFill()
+        path.fill()
+    }
+
+    override func drawSelection(in dirtyRect: NSRect) {}
+}
+
+private final class FontMenuCellView: NSTableCellView {
+    private var row: FontPickerMenuViewController.Row = .separator
+    private var isSelectedRow = false
+
+    override var isFlipped: Bool { true }
+
+    func configure(row: FontPickerMenuViewController.Row, selected: Bool) {
+        self.row = row
+        self.isSelectedRow = selected
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        switch row {
+        case .separator:
+            Theme.divider.setFill()
+            NSRect(x: 10, y: floor(bounds.midY), width: max(0, bounds.width - 20), height: 1).fill()
+        case .header(let title):
+            let font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: Theme.dimText]
+            (title as NSString).draw(
+                in: NSRect(x: 12, y: ((bounds.height - 13) / 2).rounded(),
+                           width: max(0, bounds.width - 24), height: 14),
+                withAttributes: attrs
+            )
+        case .family(let name):
+            drawSelectableItem(title: name)
+        case .custom:
+            drawSelectableItem(title: "自定义…")
+        }
+    }
+
+    private func drawSelectableItem(title: String) {
+        if isSelectedRow, let check = Theme.symbol("checkmark", pointSize: 10, weight: .semibold) {
+            let checkRect = NSRect(x: 10, y: ((bounds.height - 11) / 2).rounded(), width: 11, height: 11)
+            SidebarCellDrawing.image(check, tint: Theme.selectedControlText, in: checkRect)
+        }
+        let font = NSFont.systemFont(ofSize: 12, weight: isSelectedRow ? .semibold : .regular)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: isSelectedRow ? Theme.selectedControlText : Theme.foreground,
+            .paragraphStyle: paragraph,
+        ]
+        (title as NSString).draw(
+            in: NSRect(x: 26, y: ((bounds.height - 15) / 2).rounded(),
+                       width: max(0, bounds.width - 36), height: 16),
+            withAttributes: attrs
+        )
     }
 }
 
@@ -1161,7 +1698,10 @@ private final class SwatchCircleButton: NSView {
     private let isDefault: Bool
     private let onSelect: () -> Void
     private var isHovered = false
+    private var isPressed = false
     private var tracking: NSTrackingArea?
+
+    override var mouseDownCanMoveWindow: Bool { false }
 
     init(rgb: UInt32, name: String, isSelected: Bool, isDefault: Bool, onSelect: @escaping () -> Void) {
         self.rgb = rgb & 0xFFFFFF
@@ -1187,8 +1727,14 @@ private final class SwatchCircleButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) { isHovered = true; needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { isHovered = false; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false; isPressed = false; needsDisplay = true }
+    override func mouseDown(with event: NSEvent) {
+        isPressed = bounds.contains(convert(event.locationInWindow, from: nil))
+    }
     override func mouseUp(with event: NSEvent) {
+        let wasPressed = isPressed
+        isPressed = false
+        guard wasPressed else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) { onSelect() }
     }
@@ -1199,7 +1745,7 @@ private final class SwatchCircleButton: NSView {
         NSColor(srgbHex: rgb).setFill()
         circle.fill()
 
-        NSColor.black.withAlphaComponent(0.18).setStroke()
+        NSColor.labelColor.withAlphaComponent(0.22).setStroke()
         circle.lineWidth = 0.75
         circle.stroke()
 

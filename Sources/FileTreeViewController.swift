@@ -1,6 +1,6 @@
 import AppKit
 
-private final class PendingTreePlaceholder {}
+private final class StaleTreePlaceholder {}
 
 private enum FileTreeRowLayout {
     /// Keep the original slot width so shrinking the chevron does not shift the
@@ -18,28 +18,7 @@ private enum FileTreeRowLayout {
     }
 }
 
-private final class PendingTreeEdit {
-    enum Kind { case file, folder, rename }
-    let kind: Kind
-    let parent: FileNode?
-    let original: FileNode?
-    let initialName: String
-    let insertionIndex: Int
-    let placeholder = PendingTreePlaceholder()
-    var didFocus = false
-
-    init(kind: Kind, parent: FileNode?, original: FileNode?, initialName: String,
-         insertionIndex: Int = 0) {
-        self.kind = kind
-        self.parent = parent
-        self.original = original
-        self.initialName = initialName
-        self.insertionIndex = insertionIndex
-    }
-}
-
 private final class FileTreeOutlineView: NSOutlineView, PointerHoverRefreshing {
-    var contextMenuProvider: ((Int) -> NSMenu?)?
     private var hoverTrackingArea: NSTrackingArea?
     private(set) var hoverTrackingAreaInstallCountForTesting = 0
     private(set) var hoveredRow = -1
@@ -117,9 +96,6 @@ private final class FileTreeOutlineView: NSOutlineView, PointerHoverRefreshing {
         guard next != hoveredRow else { return }
         let previous = hoveredRow
         hoveredRow = next
-        // Bounded against the row count as it is now, not as it was when the
-        // hover was recorded: switching to a smaller tree leaves this pointing
-        // at a row that no longer exists, and asking for one raises.
         if previous >= 0, previous < numberOfRows {
             (rowView(atRow: previous, makeIfNecessary: false) as? TreeRowView)?.isHovered = false
         }
@@ -128,35 +104,16 @@ private final class FileTreeOutlineView: NSOutlineView, PointerHoverRefreshing {
         }
     }
 
-    override func menu(for event: NSEvent) -> NSMenu? {
-        let point = convert(event.locationInWindow, from: nil)
-        return contextMenuProvider?(row(at: point))
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        let clickedRow = row(at: point)
-        if clickedRow >= 0,
-           let editor = view(atColumn: 0, row: clickedRow,
-                             makeIfNecessary: false) as? InlineTreeNameCell {
-            editor.focus(selectAll: false)
-            return
-        }
-        super.mouseDown(with: event)
-    }
-
+    /// Context menu has been intentionally removed from the file tree.
+    override func menu(for event: NSEvent) -> NSMenu? { nil }
 }
 
 /// Sidebar showing the project directory as a lazy NSOutlineView tree.
 final class FileTreeViewController: NSViewController {
     var onOpenFile: ((URL) -> Void)?
-    var onGitHistory: ((URL) -> Void)?
-    var onFileSystemChanged: (() -> Void)?
-    var canMutatePath: ((URL) -> Bool)?
-    var onPathRenamed: ((URL, URL) -> Void)?
-    var onPathDeleted: ((URL) -> Void)?
 
     private var outlineView: FileTreeOutlineView!
+    private var scrollView: NSScrollView!
     private var root: FileNode?
     /// Relative paths (from root) that git reports as modified/untracked.
     private var dirtyPaths: Set<String> = []
@@ -165,24 +122,18 @@ final class FileTreeViewController: NSViewController {
     /// something under it differs — git reports files, never their folders.
     private var dirtyDirectories: Set<String> = []
     private var untrackedDirectories: Set<String> = []
-    /// What Git ignores — files, and folders ignored whole. Drawn dimmed, as
-    /// Zed does: there, but not part of the project's work.
+    /// What Git ignores — files, and folders ignored whole. Drawn dimmed.
     private var ignoredPaths: Set<String> = []
     /// The file open in the active editor pane — gets a persistent background.
     private var activeURL: URL?
-    private var pendingEdit: PendingTreeEdit?
-    private var deferredTreeReload = false
     private var treeResyncScheduled = false
+    private var pendingExpansions: [ObjectIdentifier: UUID] = [:]
     /// Stands in for a child that has gone away between AppKit asking how many
     /// there are and which one. Never part of the tree, so it cannot recurse.
-    private let staleChild = PendingTreePlaceholder()
-    private var deferredDiskRefresh = false
+    private let staleChild = StaleTreePlaceholder()
 
     override func loadView() {
         outlineView = FileTreeOutlineView()
-        outlineView.contextMenuProvider = { [weak self] row in
-            self?.contextMenu(forRow: row)
-        }
         outlineView.dataSource = self
         outlineView.delegate = self
         outlineView.headerView = nil
@@ -202,61 +153,39 @@ final class FileTreeViewController: NSViewController {
         column.resizingMask = .autoresizingMask
         outlineView.addTableColumn(column)
         outlineView.outlineTableColumn = column
-        // The column stays as wide as the list. AppKit otherwise widens it as
-        // folders open, to fit their depth, and the rows ran on past the
-        // panel's edge, taking the right side of the open file's frame.
         outlineView.autoresizesOutlineColumn = false
 
-        let scrollView = NSScrollView()
+        scrollView = NSScrollView()
         PuzzleScroller.adopt(scrollView)
         scrollView.documentView = outlineView
         scrollView.hasVerticalScroller = true
         scrollView.drawsBackground = true
         scrollView.backgroundColor = Theme.panelBackground
         scrollView.scrollerKnobStyle = .light
-        // Full-size windows otherwise let NSScrollView apply titlebar safe-area
-        // insets of its own, pulling the first tree row back above our 32pt gap.
-        // Insets and scrollers both come from `PuzzleScroller.adopt` above.
-
         self.view = scrollView
     }
 
     /// Forget the project, for a window that has just closed its last one.
     func clearRoot() {
-        cancelPendingEdit()
-        deferredTreeReload = false
-        deferredDiskRefresh = false
         forgetStatus()
+        pendingExpansions.removeAll()
         root = nil
         outlineView.reloadData()
     }
 
     func setRoot(_ url: URL) {
-        cancelPendingEdit()
-        deferredTreeReload = false
-        deferredDiskRefresh = false
-        // Another project's changes and ignored paths are relative paths too:
-        // kept, they coloured this project's files at the same paths until its
-        // own status came back — seconds, in a large repository.
         if root?.url.standardizedFileURL != url.standardizedFileURL { forgetStatus() }
+        pendingExpansions.removeAll()
         root = FileNode(url: url, isDirectory: true)
         outlineView.reloadData()
         if let root {
             outlineView.expandItem(root)
         }
-        // Deliberately not faded in. The Projects panel already slides the
-        // rows when a project is opened or swapped, and this tree is inside
-        // what it slides: a fade on top of that movement arrives a beat late
-        // and drags the old rows along behind it.
     }
 
     /// Refresh from disk, keeping expansion where possible.
     func refresh() {
-        guard pendingEdit == nil else {
-            deferredTreeReload = true
-            deferredDiskRefresh = true
-            return
-        }
+        pendingExpansions.removeAll()
         root?.invalidate()
         outlineView.reloadData()
     }
@@ -265,14 +194,9 @@ final class FileTreeViewController: NSViewController {
     /// nodes keep their identity, so expanded folders and hover state survive.
     func refresh(changedURLs: [URL]) {
         guard let root, !changedURLs.isEmpty else { return }
-        guard pendingEdit == nil else {
-            deferredTreeReload = true
-            deferredDiskRefresh = true
-            return
-        }
 
         let rootPath = root.url.standardizedFileURL.path
-        let rootPrefix = rootPath + "/"
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
         var affected: [FileNode] = []
         var seen = Set<ObjectIdentifier>()
         for changedURL in changedURLs {
@@ -294,8 +218,16 @@ final class FileTreeViewController: NSViewController {
             }
         }
         guard !affected.isEmpty else { return }
-        affected.forEach { $0.refreshChildren() }
-        affected.forEach { reloadChildren(of: $0) }
+        // A change during a read invalidates that snapshot, not the user's click.
+        let loaded = affected.filter { node in
+            if pendingExpansions[ObjectIdentifier(node)] != nil {
+                loadAndExpand(node)
+                return false
+            }
+            return node.hasLoadedChildren
+        }
+        loaded.forEach { $0.refreshChildren() }
+        loaded.forEach { reloadChildren(of: $0) }
         refreshActiveRowBackgrounds()
     }
 
@@ -314,14 +246,6 @@ final class FileTreeViewController: NSViewController {
     var activeURLForTesting: URL? { activeURL }
     func activeStateForTesting(at row: Int) -> Bool? {
         (outlineView.rowView(atRow: row, makeIfNecessary: true) as? TreeRowView)?.isActiveFile
-    }
-
-    /// Row index for a URL, or nil if not currently displayed.
-    /// How AppKit names this node's parent slot. The project's own folder is
-    /// not a row, so anything inside it is a *top-level* item, which AppKit
-    /// spells `nil`.
-    private func outlineParent(_ node: FileNode) -> FileNode? {
-        node === root ? nil : node
     }
 
     /// Reload a node's children. The project's own folder is not a row, so
@@ -348,13 +272,10 @@ final class FileTreeViewController: NSViewController {
 
     // MARK: - Regression-test surface
 
-    /// Distance from one file row to the next: its height plus the gap AppKit
-    /// leaves between rows. Compared against the git panel's.
     var rowPitchForTesting: CGFloat {
         _ = view
         return Theme.treeRowHeight() + outlineView.intercellSpacing.height
     }
-    func contextMenuForTesting(row: Int) -> NSMenu? { contextMenu(forRow: row) }
     var rowCountForTesting: Int { outlineView.numberOfRows }
     var outlineViewForTesting: NSOutlineView { outlineView }
     var verticalScrollerForTesting: NSScroller? { outlineView.enclosingScrollView?.verticalScroller }
@@ -363,55 +284,17 @@ final class FileTreeViewController: NSViewController {
         guard let item = outlineView.item(atRow: row) else { return }
         outlineView.expandItem(item)
     }
-    /// Counts `reloadItem` calls, so a test can tell a deferred reload from one
-    /// that happened inside AppKit's own.
-    private(set) var reloadCountForTesting = 0
-    /// The colour a row draws its name in, which is how a change shows.
+    func toggleRowForTesting(_ row: Int) {
+        guard let node = nodeForTesting(at: row), node.isDirectory else { return }
+        toggleDirectory(node)
+    }
+    var pendingExpansionCountForTesting: Int { pendingExpansions.count }
     func statusColorForTesting(at row: Int) -> NSColor? {
         guard let node = outlineView.item(atRow: row) as? FileNode else { return nil }
         return statusColor(for: node)
     }
-
-    var pendingEditRowForTesting: Int? {
-        guard let edit = pendingEdit else { return nil }
-        let item: Any = edit.original ?? edit.placeholder
-        let row = outlineView.row(forItem: item)
-        return row >= 0 ? row : nil
-    }
-    var pendingEditorVerticalCenterErrorForTesting: CGFloat? {
-        guard let row = pendingEditRowForTesting,
-              let cell = outlineView.view(atColumn: 0, row: row,
-                                          makeIfNecessary: true) as? InlineTreeNameCell else {
-            return nil
-        }
-        return cell.verticalCenterErrorForTesting
-    }
-    var pendingEditorHasIconForTesting: Bool? {
-        guard let row = pendingEditRowForTesting,
-              let cell = outlineView.view(atColumn: 0, row: row,
-                                          makeIfNecessary: true) as? InlineTreeNameCell else {
-            return nil
-        }
-        return cell.hasIconForTesting
-    }
-    var pendingEditorTextColorForTesting: NSColor? {
-        guard let row = pendingEditRowForTesting,
-              let cell = outlineView.view(atColumn: 0, row: row,
-                                          makeIfNecessary: true) as? InlineTreeNameCell else {
-            return nil
-        }
-        return cell.textColorForTesting
-    }
-    var pendingEditorBackgroundForTesting: NSColor? {
-        guard let row = pendingEditRowForTesting,
-              let cell = outlineView.view(atColumn: 0, row: row,
-                                          makeIfNecessary: true) as? InlineTreeNameCell else {
-            return nil
-        }
-        return cell.backgroundColorForTesting
-    }
     var automaticallyAdjustsInsetsForTesting: Bool {
-        (view as? NSScrollView)?.automaticallyAdjustsContentInsets ?? true
+        scrollView?.automaticallyAdjustsContentInsets ?? true
     }
     var hoverTrackingAreaInstallCountForTesting: Int {
         outlineView.updateTrackingAreas()
@@ -443,24 +326,11 @@ final class FileTreeViewController: NSViewController {
 
     /// Redraw after a theme / settings change.
     func refreshAppearance() {
+        scrollView.backgroundColor = Theme.panelBackground
         outlineView.backgroundColor = Theme.panelBackground
         if outlineView.numberOfRows > 0 {
             outlineView.noteHeightOfRows(withIndexesChanged:
                 IndexSet(integersIn: 0..<outlineView.numberOfRows))
-        }
-        guard pendingEdit == nil else {
-            deferredTreeReload = true
-            if let row = pendingEditRowForTesting,
-               let cell = outlineView.view(atColumn: 0, row: row,
-                                           makeIfNecessary: false) as? InlineTreeNameCell {
-                cell.refreshAppearance()
-            }
-            for row in 0..<outlineView.numberOfRows {
-                outlineView.rowView(atRow: row, makeIfNecessary: false)?.needsDisplay = true
-                outlineView.view(atColumn: 0, row: row, makeIfNecessary: false)?.needsDisplay = true
-            }
-            outlineView.needsDisplay = true
-            return
         }
         outlineView.reloadData()
         refreshActiveRowBackgrounds()
@@ -473,10 +343,6 @@ final class FileTreeViewController: NSViewController {
         ignoredPaths = ignored
         dirtyDirectories = Self.ancestors(of: modified)
         untrackedDirectories = Self.ancestors(of: untracked)
-        guard pendingEdit == nil else {
-            deferredTreeReload = true
-            return
-        }
         outlineView.reloadData()
     }
 
@@ -488,7 +354,6 @@ final class FileTreeViewController: NSViewController {
         ignoredPaths = []
     }
 
-    /// Every directory prefix of the given paths.
     private static func ancestors(of paths: Set<String>) -> Set<String> {
         var out: Set<String> = []
         for path in paths {
@@ -504,8 +369,6 @@ final class FileTreeViewController: NSViewController {
         return out
     }
 
-    /// Colour for a row: untracked reads as "new", modified as "changed", and a
-    /// folder inherits from whatever is inside it.
     private func statusColor(for node: FileNode) -> NSColor? {
         guard let path = relativePath(for: node) else { return nil }
         if node.isDirectory {
@@ -518,7 +381,13 @@ final class FileTreeViewController: NSViewController {
         return nil
     }
 
-    /// Ignored itself, or inside a folder that is.
+    private func statusBadge(for node: FileNode) -> (letter: String, color: NSColor)? {
+        guard !node.isDirectory, let path = relativePath(for: node) else { return nil }
+        if untrackedPaths.contains(path) { return ("A", Theme.green) }
+        if dirtyPaths.contains(path) { return ("M", Theme.yellow) }
+        return nil
+    }
+
     private func isIgnored(_ node: FileNode) -> Bool {
         guard !ignoredPaths.isEmpty, let path = relativePath(for: node) else { return false }
         if ignoredPaths.contains(path) { return true }
@@ -530,7 +399,6 @@ final class FileTreeViewController: NSViewController {
         return false
     }
 
-    /// A change's colour first; otherwise ignored files read dimmed.
     private func titleColor(for node: FileNode) -> NSColor {
         statusColor(for: node) ?? (isIgnored(node) ? Theme.dimText : Theme.foreground)
     }
@@ -544,16 +412,12 @@ final class FileTreeViewController: NSViewController {
         return titleColor(for: node)
     }
 
-    /// A commit row, rather than the open editor tab, owns the sidebar's
-    /// selected background until another file is brought forward.
     func clearSelectedFile() {
         let previousURL = activeURL
         activeURL = nil
         refreshActiveFilePresentation(previousURL: previousURL)
     }
 
-    /// Expand ancestors and select the row for `url` (keeps the tree in sync
-    /// with the active editor tab). Does not trigger onOpenFile.
     func selectFile(_ url: URL) {
         let previousURL = activeURL
         activeURL = url.standardizedFileURL
@@ -562,7 +426,6 @@ final class FileTreeViewController: NSViewController {
         let rootPath = root.url.standardizedFileURL.path
         let target = url.standardizedFileURL
         let prefix = rootPath + "/"
-        // Files outside the project (e.g. settings.json) just clear the highlight.
         guard target.path.hasPrefix(prefix) else { refreshActiveRowBackgrounds(); return }
         _ = revealAndSelect(target, below: root, rootPath: rootPath)
     }
@@ -577,9 +440,6 @@ final class FileTreeViewController: NSViewController {
             let name = String(comp)
             var child = current.children.first(where: { $0.name == name })
             if child == nil {
-                // The open request can beat the FSEvent for a newly created
-                // file. Refresh only the missing item's parent, preserving all
-                // other node identities and expansion state.
                 current.refreshChildren()
                 reloadChildren(of: current)
                 child = current.children.first(where: { $0.name == name })
@@ -592,7 +452,6 @@ final class FileTreeViewController: NSViewController {
         guard row >= 0 else { return false }
         outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         refreshActiveRowBackgrounds()
-        // Bring the active file into view (it may be far down / newly expanded).
         outlineView.scrollRowToVisible(row)
         return true
     }
@@ -607,8 +466,6 @@ final class FileTreeViewController: NSViewController {
         refreshActiveRowBackgrounds()
     }
 
-    /// `rowViewForItem:` only runs when a row view is created, so rows that are
-    /// already on screen keep a stale `isActiveFile`. Update them in place.
     private func refreshActiveRowBackgrounds() {
         outlineView.enumerateAvailableRowViews { view, rowIndex in
             guard let rowView = view as? TreeRowView else { return }
@@ -632,17 +489,50 @@ final class FileTreeViewController: NSViewController {
         return rel
     }
 
-    /// Toggle a folder with the disclosure animated.
-    ///
-    /// Only from a click. The `expandItem` calls elsewhere in this file are
-    /// part of rebuilding the tree — restoring what was open after a reload,
-    /// revealing a file someone asked for — and animating those would mean
-    /// watching a tree unfold itself on every refresh.
+    private func node(for url: URL) -> FileNode? {
+        guard let root else { return nil }
+        let rootPath = root.url.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        if path == rootPath { return root }
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        guard path.hasPrefix(prefix) else { return nil }
+        var current = root
+        for component in path.dropFirst(prefix.count).split(separator: "/") {
+            guard let child = current.loadedChild(named: String(component)) else {
+                return nil
+            }
+            current = child
+        }
+        return current
+    }
+
     private func toggleDirectory(_ node: FileNode) {
-        if outlineView.isItemExpanded(node) {
-            outlineView.animator().collapseItem(node)
+        if pendingExpansions.removeValue(forKey: ObjectIdentifier(node)) != nil {
+            updateFolderIcon(node, expanded: false)
+        } else if outlineView.isItemExpanded(node) {
+            outlineView.collapseItem(node)
+        } else if node.hasLoadedChildren {
+            outlineView.expandItem(node)
         } else {
-            outlineView.animator().expandItem(node)
+            loadAndExpand(node)
+        }
+    }
+
+    private func loadAndExpand(_ node: FileNode) {
+        let id = ObjectIdentifier(node)
+        let token = UUID()
+        pendingExpansions[id] = token
+        updateFolderIcon(node, expanded: true)
+        let directory = node.url
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let entries = FileNode.readEntries(of: directory)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pendingExpansions[id] == token else { return }
+                self.pendingExpansions[id] = nil
+                guard self.outlineView.row(forItem: node) >= 0 else { return }
+                node.installChildren(entries)
+                self.outlineView.expandItem(node)
+            }
         }
     }
 
@@ -658,423 +548,35 @@ final class FileTreeViewController: NSViewController {
     @objc private func handleClick() {
         guard let node = outlineView.item(atRow: outlineView.clickedRow) as? FileNode else { return }
         if node.isDirectory {
-            // Single click toggles a directory (and repaints its icon).
             toggleDirectory(node)
         } else {
             onOpenFile?(node.url)
         }
     }
-
-    private func contextMenu(forRow row: Int) -> NSMenu? {
-        guard let node = row >= 0 ? outlineView.item(atRow: row) as? FileNode : root else {
-            return nil
-        }
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        let actions: [(String, Selector)] = [
-            ("New File", #selector(newFileAction(_:))),
-            ("New Folder", #selector(newFolderAction(_:))),
-            ("Rename", #selector(renameAction(_:))),
-            ("Duplicate", #selector(duplicateAction(_:))),
-            ("Reveal in Finder", #selector(revealInFinderAction(_:))),
-            ("Copy Path", #selector(copyPathAction(_:))),
-            ("Copy Relative Path", #selector(copyRelativePathAction(_:))),
-            ("Git History", #selector(gitHistoryAction(_:))),
-            ("Delete", #selector(deleteAction(_:))),
-        ]
-        for (index, action) in actions.enumerated() {
-            if index == 2 || index == 4 || index == 7 || index == 8 {
-                menu.addItem(.separator())
-            }
-            let item = NSMenuItem(title: action.0, action: action.1, keyEquivalent: "")
-            item.target = self
-            // Keep a stable path, not the node object. A git/file refresh can
-            // rebuild the whole node tree while the menu is open.
-            item.representedObject = node.url as NSURL
-            if action.0 == "Rename" || action.0 == "Delete" {
-                item.isEnabled = node !== root
-            } else if action.0 == "Git History" {
-                item.isEnabled = !node.isDirectory
-            }
-            menu.addItem(item)
-        }
-        return menu
-    }
-
-    private func menuNode(_ sender: Any?) -> FileNode? {
-        guard let url = (sender as? NSMenuItem)?.representedObject as? URL else { return nil }
-        return node(for: url)
-    }
-
-    private func node(for url: URL) -> FileNode? {
-        guard let root else { return nil }
-        let rootPath = root.url.standardizedFileURL.path
-        let path = url.standardizedFileURL.path
-        if path == rootPath { return root }
-        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
-        guard path.hasPrefix(prefix) else { return nil }
-        var current = root
-        for component in path.dropFirst(prefix.count).split(separator: "/") {
-            guard let child = current.children.first(where: { $0.name == String(component) }) else {
-                return nil
-            }
-            current = child
-        }
-        return current
-    }
-
-    @objc private func newFileAction(_ sender: Any?) {
-        guard let node = menuNode(sender) else { return }
-        let parent = node.isDirectory ? node : node.parent
-        guard let parent else { return }
-        beginCreate(kind: .file, parent: parent, after: node.isDirectory ? nil : node)
-    }
-
-    @objc private func newFolderAction(_ sender: Any?) {
-        guard let node = menuNode(sender) else { return }
-        let parent = node.isDirectory ? node : node.parent
-        guard let parent else { return }
-        beginCreate(kind: .folder, parent: parent, after: node.isDirectory ? nil : node)
-    }
-
-    @objc private func renameAction(_ sender: Any?) {
-        guard let node = menuNode(sender), node !== root else { return }
-        guard canMutate(node.url, verb: "rename") else { return }
-        cancelPendingEdit()
-        pendingEdit = PendingTreeEdit(kind: .rename, parent: node.parent,
-                                      original: node, initialName: node.name)
-        outlineView.reloadItem(node)
-        focusPendingEditor()
-    }
-
-    @objc private func revealInFinderAction(_ sender: Any?) {
-        guard let node = menuNode(sender) else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([node.url])
-    }
-
-    @objc private func copyPathAction(_ sender: Any?) {
-        guard let node = menuNode(sender) else { return }
-        copyToPasteboard(node.url.path)
-    }
-
-    @objc private func copyRelativePathAction(_ sender: Any?) {
-        guard let node = menuNode(sender), let root else { return }
-        let rootPath = root.url.standardizedFileURL.resolvingSymlinksInPath().path
-        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
-        let path = node.url.standardizedFileURL.resolvingSymlinksInPath().path
-        copyToPasteboard(path.hasPrefix(prefix)
-                         ? String(path.dropFirst(prefix.count)) : path)
-    }
-
-    private func copyToPasteboard(_ text: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-    }
-
-    /// `name copy.swift`, then `name copy 2.swift`, so repeating it never fails.
-    @objc private func duplicateAction(_ sender: Any?) {
-        guard let node = menuNode(sender), node !== root else { return }
-        let base = (node.name as NSString).deletingPathExtension
-        let ext = (node.name as NSString).pathExtension
-        let parent = node.url.deletingLastPathComponent()
-        var candidate = "\(base) copy"
-        var counter = 2
-        while FileManager.default.fileExists(
-            atPath: parent.appendingPathComponent(ext.isEmpty ? candidate
-                                                  : candidate + "." + ext).path) {
-            candidate = "\(base) copy \(counter)"
-            counter += 1
-        }
-        let destination = parent.appendingPathComponent(
-            ext.isEmpty ? candidate : candidate + "." + ext)
-        do {
-            try FileManager.default.copyItem(at: node.url, to: destination)
-            reloadAfterMutation(parent: node.parent, selecting: destination)
-        } catch {
-            presentFileError(title: "Duplicate failed", error: error)
-        }
-    }
-
-    @objc private func gitHistoryAction(_ sender: Any?) {
-        guard let node = menuNode(sender), !node.isDirectory else { return }
-        onGitHistory?(node.url)
-    }
-
-    @objc private func deleteAction(_ sender: Any?) {
-        guard let node = menuNode(sender), node !== root else { return }
-        guard canMutate(node.url, verb: "delete") else { return }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "Delete “\(node.name)”?"
-        let kind = node.isDirectory ? "folder and everything inside it" : "file"
-        alert.informativeText = "\(node.url.path)\n\nThe \(kind) will be moved to Trash and removed from the project. Open tabs at this path will close. Recovery is possible only while the item remains in Trash."
-        alert.addButton(withTitle: "Delete")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        do {
-            try FileManager.default.trashItem(at: node.url, resultingItemURL: nil)
-            onPathDeleted?(node.url)
-            reloadAfterMutation(parent: node.parent, selecting: nil)
-        } catch {
-            presentFileError(title: "Delete failed", error: error)
-        }
-    }
-
-    private func canMutate(_ url: URL, verb: String) -> Bool {
-        guard canMutatePath?(url) != false else {
-            let alert = NSAlert()
-            alert.messageText = "Cannot \(verb) \(url.lastPathComponent)"
-            alert.informativeText = "Save or close modified files at this location first."
-            alert.runModal()
-            return false
-        }
-        return true
-    }
-
-    private func beginCreate(kind: PendingTreeEdit.Kind, parent: FileNode,
-                             after anchor: FileNode?) {
-        cancelPendingEdit()
-        // Load and expose the parent before adding the synthetic child. Using
-        // insertItems makes the edit row appear deterministically instead of
-        // relying on reloadItem to notice a changed child count.
-        outlineView.expandItem(parent)
-        var insertionIndex = 0
-        if let anchor, anchor.parent === parent,
-           let index = parent.children.firstIndex(where: { $0 === anchor }) {
-            insertionIndex = index + 1
-        }
-        pendingEdit = PendingTreeEdit(kind: kind, parent: parent,
-                                      original: nil, initialName: "",
-                                      insertionIndex: insertionIndex)
-        outlineView.insertItems(at: IndexSet(integer: insertionIndex),
-                                inParent: outlineParent(parent), withAnimation: [])
-        focusPendingEditor()
-    }
-
-    private func focusPendingEditor() {
-        guard let pendingEdit else { return }
-        // A context-menu action can run while AppKit is still unwinding menu
-        // tracking. Retry after menu tracking has fully restored the key view.
-        focusPendingEditor(pendingEdit, after: 0.05)
-        focusPendingEditor(pendingEdit, after: 0.25)
-    }
-
-    private func focusPendingEditor(_ pendingEdit: PendingTreeEdit,
-                                    after delay: TimeInterval) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak pendingEdit] in
-            guard let self, let pendingEdit, self.pendingEdit === pendingEdit,
-                  !pendingEdit.didFocus else { return }
-            self.outlineView.layoutSubtreeIfNeeded()
-            let item: Any = pendingEdit.original ?? pendingEdit.placeholder
-            let row = self.outlineView.row(forItem: item)
-            guard row >= 0 else { return }
-            self.outlineView.scrollRowToVisible(row)
-            self.outlineView.layoutSubtreeIfNeeded()
-            guard let cell = self.outlineView.view(atColumn: 0, row: row,
-                                                   makeIfNecessary: true)
-                    as? InlineTreeNameCell else { return }
-            if cell.focus(selectAll: pendingEdit.kind == .rename) {
-                pendingEdit.didFocus = true
-            }
-        }
-    }
-
-    private func cancelPendingEdit() {
-        guard let edit = pendingEdit else { return }
-        pendingEdit = nil
-        if let original = edit.original {
-            outlineView.reloadItem(original)
-        } else if let parent = edit.parent {
-            outlineView.removeItems(at: IndexSet(integer: edit.insertionIndex),
-                                    inParent: outlineParent(parent), withAnimation: [])
-        }
-        applyDeferredTreeReloadIfNeeded()
-    }
-
-    @discardableResult
-    private func completePendingEdit(_ rawName: String) -> Bool {
-        guard let edit = pendingEdit, let parent = edit.parent else { return false }
-        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard Self.validFileName(name) else {
-            presentFileError(title: "Invalid name",
-                             message: "Enter a name that does not contain ‘/’.")
-            focusPendingEditor()
-            return false
-        }
-
-        let destination = parent.url.appendingPathComponent(name,
-                                                             isDirectory: edit.kind == .folder)
-        // On a case-insensitive volume `fileExists` matches the item being
-        // renamed, so compare file identity rather than paths: otherwise
-        // Readme.md -> README.md reports a clash with itself.
-        if FileManager.default.fileExists(atPath: destination.path),
-           !Self.isSameFile(destination, edit.original?.url) {
-            presentFileError(title: "Name already exists",
-                             message: "An item named \(name) already exists here.")
-            focusPendingEditor()
-            return false
-        }
-
-        do {
-            switch edit.kind {
-            case .file:
-                guard FileManager.default.createFile(atPath: destination.path,
-                                                     contents: Data()) else {
-                    throw CocoaError(.fileWriteUnknown)
-                }
-            case .folder:
-                try FileManager.default.createDirectory(at: destination,
-                                                        withIntermediateDirectories: false)
-            case .rename:
-                guard let original = edit.original else { return false }
-                if original.url.standardizedFileURL != destination.standardizedFileURL {
-                    try Self.move(original.url, to: destination)
-                    onPathRenamed?(original.url, destination)
-                }
-            }
-            pendingEdit = nil
-            reloadAfterMutation(parent: parent, selecting: destination)
-            applyDeferredTreeReloadIfNeeded()
-            if edit.kind == .file { onOpenFile?(destination) }
-            return true
-        } catch {
-            presentFileError(title: "File operation failed", error: error)
-            focusPendingEditor()
-            return false
-        }
-    }
-
-    /// Same item on disk, whatever the path spelling — the only reliable test
-    /// on a case-insensitive volume.
-    private static func isSameFile(_ lhs: URL, _ rhs: URL?) -> Bool {
-        guard let rhs else { return false }
-        if lhs.standardizedFileURL == rhs.standardizedFileURL { return true }
-        guard let left = try? lhs.resourceValues(forKeys: [.fileResourceIdentifierKey])
-                .fileResourceIdentifier,
-              let right = try? rhs.resourceValues(forKeys: [.fileResourceIdentifierKey])
-                .fileResourceIdentifier else { return false }
-        return left.isEqual(right)
-    }
-
-    /// `moveItem` refuses a rename that only changes case on a case-insensitive
-    /// volume, because the destination "already exists" — it is the same file.
-    /// Go through a temporary name in that case.
-    private static func move(_ source: URL, to destination: URL) throws {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: destination.path), isSameFile(destination, source) else {
-            try fm.moveItem(at: source, to: destination)
-            return
-        }
-        let staging = destination.deletingLastPathComponent()
-            .appendingPathComponent(".puzzle-rename-\(UUID().uuidString)")
-        try fm.moveItem(at: source, to: staging)
-        do {
-            try fm.moveItem(at: staging, to: destination)
-        } catch {
-            // Put it back rather than leaving the file under a hidden name.
-            try? fm.moveItem(at: staging, to: source)
-            throw error
-        }
-    }
-
-    /// Rename through the same path the inline editor uses.
-    @discardableResult
-    func renameForTesting(_ url: URL, to name: String) -> Bool {
-        _ = view
-        guard let node = self.node(for: url) else { return false }
-        cancelPendingEdit()
-        pendingEdit = PendingTreeEdit(kind: .rename, parent: node.parent,
-                                      original: node, initialName: node.name)
-        return completePendingEdit(name)
-    }
-
-    private static func validFileName(_ name: String) -> Bool {
-        !name.isEmpty && name != "." && name != ".." && !name.contains("/")
-            && !name.contains("\0")
-    }
-
-    private func reloadAfterMutation(parent: FileNode?, selecting url: URL?) {
-        parent?.invalidate()
-        if let parent {
-            reloadChildren(of: parent)
-            outlineView.expandItem(parent)
-        } else {
-            refresh()
-        }
-        if let url, let row = row(for: url) {
-            outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            outlineView.scrollRowToVisible(row)
-        }
-        onFileSystemChanged?()
-    }
-
-    private func applyDeferredTreeReloadIfNeeded() {
-        guard deferredTreeReload else { return }
-        let refreshDisk = deferredDiskRefresh
-        deferredTreeReload = false
-        deferredDiskRefresh = false
-        if refreshDisk { root?.invalidate() }
-        outlineView.backgroundColor = Theme.panelBackground
-        outlineView.reloadData()
-        if let root { outlineView.expandItem(root) }
-        if outlineView.numberOfRows > 0 {
-            outlineView.noteHeightOfRows(withIndexesChanged:
-                IndexSet(integersIn: 0..<outlineView.numberOfRows))
-        }
-        refreshActiveRowBackgrounds()
-    }
-
-    private func presentFileError(title: String, error: Error) {
-        presentFileError(title: title, message: error.localizedDescription)
-    }
-
-    private func presentFileError(title: String, message: String) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.runModal()
-    }
 }
 
 extension FileTreeViewController: NSOutlineViewDataSource {
-    /// The project's own folder is not a row: the project list above the tree
-    /// already names it, and repeating it cost a row and a level of indent on
-    /// everything inside. The top level of the tree is what the project
-    /// contains.
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
         guard let node = (item as? FileNode) ?? root, node.isDirectory else { return 0 }
-        let extra = pendingEdit?.original == nil && pendingEdit?.parent === node ? 1 : 0
-        return node.children.count + extra
+        return node.children.count
     }
 
     func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
         guard let node = (item as? FileNode) ?? root else { return staleChild }
-        var wanted = index
-        if let pending = pendingEdit, pending.original == nil, pending.parent === node {
-            let insertion = min(pending.insertionIndex, node.children.count)
-            if index == insertion { return pending.placeholder }
-            wanted = index < insertion ? index : index - 1
-        }
-        // A data source must never trap. AppKit can ask for a child the model
-        // has already dropped — a file-system refresh landing mid-reload — and
-        // dying on the subscript is the worst possible answer. Hand back a
-        // placeholder and put the tree back in step on the next turn.
-        guard node.children.indices.contains(wanted) else {
+        guard node.children.indices.contains(index) else {
             scheduleTreeResync()
             return staleChild
         }
-        return node.children[wanted]
+        return node.children[index]
     }
 
-    /// Rebuild once the current AppKit traversal is over.
     private func scheduleTreeResync() {
         guard !treeResyncScheduled else { return }
         treeResyncScheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.treeResyncScheduled = false
-            guard self.isViewLoaded, self.pendingEdit == nil else { return }
+            guard self.isViewLoaded else { return }
             self.outlineView.reloadData()
             self.refreshActiveRowBackgrounds()
         }
@@ -1087,45 +589,6 @@ extension FileTreeViewController: NSOutlineViewDataSource {
 
 extension FileTreeViewController: NSOutlineViewDelegate {
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
-        if let pending = pendingEdit,
-           item as AnyObject === pending.placeholder
-            || pending.original.map({ item as AnyObject === $0 }) == true {
-            let id = NSUserInterfaceItemIdentifier("inline-name")
-            let cell = (outlineView.makeView(withIdentifier: id, owner: self)
-                        as? InlineTreeNameCell) ?? InlineTreeNameCell()
-            cell.identifier = id
-            let icon: SidebarIcon
-            switch pending.kind {
-            case .file:
-                icon = .newItem(folder: false)
-            case .folder:
-                icon = .newItem(folder: true)
-            case .rename:
-                // A rename keeps the row's own icon, so the file being renamed
-                // stays recognisable while its name is being typed over.
-                if let original = pending.original {
-                    let expanded = outlineView.isItemExpanded(original)
-                    icon = original.isDirectory
-                        ? .folder(original.url, expanded: expanded)
-                        : .file(original.url)
-                } else {
-                    icon = .newItem(folder: false)
-                }
-            }
-            let isDirectory = pending.kind == .folder || pending.original?.isDirectory == true
-            let expanded = pending.original.map { outlineView.isItemExpanded($0) } ?? false
-            let disclosure = isDirectory
-                ? Theme.symbol(expanded ? "chevron.down" : "chevron.right", pointSize: 9)
-                : nil
-            cell.configure(value: pending.initialName,
-                           disclosure: disclosure,
-                           icon: icon,
-                           onSubmit: { [weak self] in
-                               self?.completePendingEdit($0) ?? false
-                           },
-                           onCancel: { [weak self] in self?.cancelPendingEdit() })
-            return cell
-        }
         guard let node = item as? FileNode else { return nil }
         let id = NSUserInterfaceItemIdentifier("cell")
         let cell: FileTreeCell
@@ -1136,63 +599,55 @@ extension FileTreeViewController: NSOutlineViewDelegate {
             cell.identifier = id
         }
 
-        // Directories show open/closed state through the icon as well as the
-        // disclosure triangle.
+        let expanded = node.isDirectory && (outlineView.isItemExpanded(node)
+            || pendingExpansions[ObjectIdentifier(node)] != nil)
         let icon: SidebarIcon = node.isDirectory
-            ? .folder(node.url, expanded: outlineView.isItemExpanded(node))
-            : .file(node.url)
-
-        let expanded = node.isDirectory && outlineView.isItemExpanded(node)
+            ? .folder(node.url, expanded: expanded) : .file(node.url)
         let disclosure = node.isDirectory
             ? Theme.symbol(expanded ? "chevron.down" : "chevron.right", pointSize: 9)
             : nil
+        let badge = statusBadge(for: node)
         cell.configure(title: node.name, disclosure: disclosure,
                        icon: icon,
-                       titleColor: titleColor(for: node), dimmed: isIgnored(node))
+                       titleColor: titleColor(for: node), dimmed: isIgnored(node),
+                       statusLetter: badge?.letter, statusBadgeColor: badge?.color)
         return cell
     }
 
-    /// Driven by the exact `tree_line_height` point value in settings.json.
     func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
-        return Theme.treeRowHeight()
+        Theme.treeRowHeight()
     }
 
-    // Repaint the folder row so its icon reflects the new open/closed state.
     func outlineViewItemDidExpand(_ notification: Notification) {
-        reloadRow(from: notification)
+        guard let node = notification.userInfo?["NSObject"] as? FileNode else { return }
+        pendingExpansions[ObjectIdentifier(node)] = nil
+        updateFolderIcon(node, expanded: true)
     }
+
     func outlineViewItemDidCollapse(_ notification: Notification) {
-        reloadRow(from: notification)
-    }
-    private func reloadRow(from notification: Notification) {
-        guard let item = notification.userInfo?["NSObject"] else { return }
-        // AppKit posts expand/collapse from *inside* `reloadItem(_:reloadChildren:)`.
-        // Reloading again here re-enters that call while its row bookkeeping is
-        // half built, and the data source is then asked for children the model
-        // no longer has — an index-out-of-range crash, reproduced from a file
-        // system event arriving while a folder was being re-expanded. Freeing
-        // the collapsed subtree has the same problem: it mutates the model
-        // AppKit is walking. Both wait until AppKit has finished.
+        guard let node = notification.userInfo?["NSObject"] as? FileNode else { return }
+        updateFolderIcon(node, expanded: false)
+        // Let AppKit finish removing rows before discarding their backing nodes.
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.isViewLoaded else { return }
-            if let node = item as? FileNode, !self.outlineView.isItemExpanded(node) {
-                node.releaseChildren()
-            }
-            self.reloadCountForTesting += 1
-            self.outlineView.reloadItem(item)
-            self.refreshActiveRowBackgrounds()
+            guard let self, !self.outlineView.isItemExpanded(node) else { return }
+            node.releaseChildren()
         }
     }
 
-    /// Called whenever a row view is put on a row, reused ones included — the
-    /// one place a row's depth is sure to be current.
+    // Rows entering the viewport get their own active state from rowViewForItem.
+    // Only the folder's two glyphs change on the row that stays in place.
+    private func updateFolderIcon(_ node: FileNode, expanded: Bool) {
+        let row = outlineView.row(forItem: node)
+        guard row >= 0,
+              let cell = outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? FileTreeCell
+        else { return }
+        cell.updateFolderIcon(node.url, expanded: expanded)
+    }
+
     func outlineView(_ outlineView: NSOutlineView, didAdd rowView: NSTableRowView, forRow row: Int) {
         (rowView as? TreeRowView)?.guideXs = guideXs(forRow: row)
     }
 
-    /// Where each folder above `row` draws its chevron's centre, outermost
-    /// first: the folder's cell starts one indent further in per level, and
-    /// the chevron sits at a fixed place inside its cell.
     private func guideXs(forRow row: Int) -> [CGFloat] {
         let level = outlineView.level(forRow: row)
         guard level > 0 else { return [] }
@@ -1202,7 +657,6 @@ extension FileTreeViewController: NSOutlineViewDelegate {
         return (0..<level).map { origin + CGFloat($0) * indent + chevron }
     }
 
-    /// The chevron's centre on a row, in the outline's coordinates.
     func chevronCentreForTesting(row: Int) -> CGFloat {
         outlineView.frameOfCell(atColumn: 0, row: row).minX
             + FileTreeRowLayout.disclosureX + FileTreeRowLayout.disclosureSize / 2
@@ -1236,18 +690,29 @@ private final class FileTreeCell: DrawnSidebarCell {
     private var disclosure: NSImage?
     private var icon: SidebarIcon?
     private var titleColor = NSColor.clear
-    /// Ignored by Git: the icon is drawn faded with the name.
     private var dimmed = false
+    private var statusLetter: String?
+    private var statusBadgeColor: NSColor?
     var titleColorForTesting: NSColor { titleColor }
+
+    func updateFolderIcon(_ url: URL, expanded: Bool) {
+        disclosure = Theme.symbol(expanded ? "chevron.down" : "chevron.right", pointSize: 9)
+        icon = .folder(url, expanded: expanded)
+        needsDisplay = true
+    }
 
     func configure(title: String, disclosure: NSImage?,
                    icon: SidebarIcon?,
-                   titleColor: NSColor, dimmed: Bool = false) {
+                   titleColor: NSColor, dimmed: Bool = false,
+                   statusLetter: String? = nil,
+                   statusBadgeColor: NSColor? = nil) {
         self.title = title
         self.disclosure = disclosure
         self.icon = icon
         self.titleColor = titleColor
         self.dimmed = dimmed
+        self.statusLetter = statusLetter
+        self.statusBadgeColor = statusBadgeColor
         toolTip = title
         exposeToAccessibility(title)
         needsDisplay = true
@@ -1267,297 +732,22 @@ private final class FileTreeCell: DrawnSidebarCell {
                                     size: FileTreeRowLayout.iconSize,
                                     in: bounds),
                                 opacity: dimmed ? 0.45 : 1)
+        let badgeRoom: CGFloat = statusLetter != nil ? 18 : 5
+        let titleStart = FileTreeRowLayout.titleX
         SidebarCellDrawing.text(title, font: font, color: titleColor,
                                 baseline: baseline,
-                                in: NSRect(x: FileTreeRowLayout.titleX, y: 0,
-                                           width: max(0, bounds.width - FileTreeRowLayout.titleX - 5),
+                                in: NSRect(x: titleStart, y: 0,
+                                           width: max(0, bounds.width - titleStart - badgeRoom),
                                            height: bounds.height),
                                 lineBreak: .byTruncatingMiddle)
-    }
-}
-
-private final class InlineTreeTextView: NSTextView {
-    var onResign: (() -> Void)?
-    var onLayoutInvalidated: (() -> Void)?
-    var nominalFont: NSFont = Theme.uiFont(12)
-    var topShift: CGFloat = 0
-    private var lastBaselineOffset: CGFloat?
-    private var containerTopOffset: CGFloat = 0 {
-        didSet {
-            guard containerTopOffset != oldValue else { return }
-            invalidateTextContainerOrigin()
-            refreshInsertionPointIfNeeded()
-            needsDisplay = true
+        if let statusLetter, let statusBadgeColor {
+            let badgeFont = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .semibold)
+            SidebarCellDrawing.text(statusLetter, font: badgeFont, color: statusBadgeColor,
+                                    baseline: baseline,
+                                    in: NSRect(x: bounds.width - 18, y: 0, width: 12, height: bounds.height),
+                                    alignment: .right)
         }
     }
-
-    override var textContainerOrigin: NSPoint {
-        NSPoint(x: 0, y: containerTopOffset)
-    }
-
-    override func resignFirstResponder() -> Bool {
-        let resigned = super.resignFirstResponder()
-        if resigned { onResign?() }
-        return resigned
-    }
-
-    override func didChangeText() {
-        super.didChangeText()
-        if hasMarkedText() {
-            ensureNominalTypingFont()
-        } else {
-            reapplyNominalFont()
-        }
-        onLayoutInvalidated?()
-    }
-
-    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
-        if hasMarkedText() {
-            ensureNominalTypingFont()
-        } else {
-            reapplyNominalFont()
-        }
-        onLayoutInvalidated?()
-    }
-
-    override func unmarkText() {
-        super.unmarkText()
-        reapplyNominalFont()
-        onLayoutInvalidated?()
-    }
-
-    override func setSelectedRanges(_ ranges: [NSValue],
-                                    affinity: NSSelectionAffinity,
-                                    stillSelecting flag: Bool) {
-        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: flag)
-        ensureNominalTypingFont()
-    }
-
-    func reapplyNominalFont() {
-        if let textStorage, textStorage.length > 0 {
-            textStorage.addAttribute(.font, value: nominalFont,
-                                     range: NSRange(location: 0, length: textStorage.length))
-        }
-        ensureNominalTypingFont()
-    }
-
-    private func ensureNominalTypingFont() {
-        if (typingAttributes[.font] as? NSFont) != nominalFont {
-            typingAttributes[.font] = nominalFont
-        }
-    }
-
-    private func refreshInsertionPointIfNeeded() {
-        if shouldDrawInsertionPoint {
-            updateInsertionPointStateAndRestartTimer(false)
-        }
-    }
-
-    /// Fallback glyphs can raise TextKit's baseline above the configured
-    /// font's own metrics. Measure the actual first line, including after an
-    /// edit adds or removes such a glyph.
-    private var firstLineBaselineOffset: CGFloat? {
-        guard let layoutManager, let textContainer else { return nil }
-        layoutManager.ensureLayout(for: textContainer)
-        guard layoutManager.numberOfGlyphs > 0 else {
-            return layoutManager.extraLineFragmentRect.minY
-                + layoutManager.defaultBaselineOffset(for: nominalFont)
-        }
-        let fragment = layoutManager.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil)
-        return fragment.minY + layoutManager.location(forGlyphAt: 0).y
-    }
-
-    func updateVerticalAlignment(in rowBounds: NSRect) {
-        guard let baselineOffset = firstLineBaselineOffset else { return }
-        let baseline = SidebarCellDrawing.centeredBaseline(for: nominalFont, in: rowBounds)
-        let idealTop = ((baseline - baselineOffset) * 2).rounded() / 2
-        topShift = min(0, idealTop)
-        let previousContainerOffset = containerTopOffset
-        containerTopOffset = max(0, idealTop)
-        if lastBaselineOffset != baselineOffset {
-            lastBaselineOffset = baselineOffset
-            if containerTopOffset == previousContainerOffset {
-                refreshInsertionPointIfNeeded()
-            }
-        }
-    }
-
-    func verticalCenterError(in rowBounds: NSRect) -> CGFloat? {
-        guard let superview, let baselineOffset = firstLineBaselineOffset else { return nil }
-        let drawnBaseline = convert(NSPoint(x: textContainerOrigin.x,
-                                            y: textContainerOrigin.y + baselineOffset),
-                                    to: superview).y
-        return abs(drawnBaseline - SidebarCellDrawing.centeredBaseline(for: nominalFont, in: rowBounds))
-    }
-}
-
-private final class InlineTreeNameCell: NSTableCellView, NSTextViewDelegate {
-    private let editor = InlineTreeTextView(frame: .zero)
-    private var editorTopConstraint: NSLayoutConstraint!
-    private var onSubmit: ((String) -> Bool)?
-    private var onCancel: (() -> Void)?
-    private var submitting = false
-    private var cancelling = false
-    private var editingSessionStarted = false
-    private var disclosure: NSImage?
-    private var icon: SidebarIcon?
-
-    override var isOpaque: Bool { true }
-    override var isFlipped: Bool { true }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        clipsToBounds = true
-        editor.isEditable = true
-        editor.isSelectable = true
-        editor.drawsBackground = false
-        editor.isRichText = false
-        editor.isVerticallyResizable = false
-        editor.isHorizontallyResizable = false
-        editor.textContainer?.widthTracksTextView = true
-        editor.textContainer?.lineFragmentPadding = 0
-        let initialFont = Theme.uiFont(12)
-        editor.nominalFont = initialFont
-        editor.font = initialFont
-        editor.typingAttributes[.font] = initialFont
-        editor.textColor = Theme.foreground
-        editor.insertionPointColor = Theme.cursor
-        editor.selectedTextAttributes = [.backgroundColor: Theme.selection]
-        editor.delegate = self
-        editor.onResign = { [weak self] in self?.editorDidResign() }
-        editor.onLayoutInvalidated = { [weak self] in self?.needsLayout = true }
-        editor.setAccessibilityLabel("File name")
-        editor.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(editor)
-        editorTopConstraint = editor.topAnchor.constraint(equalTo: topAnchor)
-        NSLayoutConstraint.activate([
-            editor.leadingAnchor.constraint(equalTo: leadingAnchor,
-                                             constant: FileTreeRowLayout.titleX),
-            editor.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            editorTopConstraint,
-            editor.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    func configure(value: String,
-                   disclosure: NSImage?,
-                   icon: SidebarIcon?,
-                   onSubmit: @escaping (String) -> Bool,
-                   onCancel: @escaping () -> Void) {
-        editingSessionStarted = false
-        if editor.hasMarkedText() {
-            editor.unmarkText()
-            editor.inputContext?.discardMarkedText()
-        }
-        let resolvedFont = Theme.uiFont(12)
-        editor.nominalFont = resolvedFont
-        editor.string = value
-        editor.reapplyNominalFont()
-        editor.textColor = Theme.foreground
-        editor.insertionPointColor = Theme.cursor
-        editor.selectedTextAttributes = [.backgroundColor: Theme.selection]
-        self.disclosure = disclosure
-        self.icon = icon
-        self.onSubmit = onSubmit
-        self.onCancel = onCancel
-        submitting = false
-        cancelling = false
-        needsLayout = true
-        needsDisplay = true
-    }
-
-    func refreshAppearance() {
-        let resolvedFont = Theme.uiFont(12)
-        editor.nominalFont = resolvedFont
-        editor.reapplyNominalFont()
-        editor.textColor = Theme.foreground
-        editor.insertionPointColor = Theme.cursor
-        editor.selectedTextAttributes = [.backgroundColor: Theme.selection]
-        needsLayout = true
-        needsDisplay = true
-    }
-
-    override func layout() {
-        super.layout()
-        editor.updateVerticalAlignment(in: bounds)
-        if editorTopConstraint.constant != editor.topShift {
-            editorTopConstraint.constant = editor.topShift
-            super.layout()
-        }
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        // The row the name is typed into is a text field like the search box,
-        // and is painted like one: the panel behind it, then the field itself
-        // inset from the icon so the disclosure arrow and the file icon stay on
-        // the row's own background rather than inside the box.
-        Theme.panelBackground.setFill()
-        bounds.fill()
-        // The field is exactly the row: same height as every file line, square
-        // corners. A shorter rounded pill floated inside the row and made the
-        // list jump where it should have stayed still.
-        let box = NSRect(x: FileTreeRowLayout.titleX - 4, y: 0,
-                         width: max(0, bounds.width - FileTreeRowLayout.titleX + 2),
-                         height: bounds.height).insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(rect: box)
-        Theme.inputBackground.setFill()
-        path.fill()
-        Theme.inputBorderFocused.setStroke()
-        path.lineWidth = 1
-        path.stroke()
-        SidebarCellDrawing.image(disclosure, tint: Theme.dimText,
-                                 in: FileTreeRowLayout.centeredRect(
-                                    x: FileTreeRowLayout.disclosureX,
-                                    size: FileTreeRowLayout.disclosureSize,
-                                    in: bounds))
-        SidebarCellDrawing.icon(icon,
-                                in: FileTreeRowLayout.centeredRect(
-                                    x: FileTreeRowLayout.iconX,
-                                    size: FileTreeRowLayout.iconSize,
-                                    in: bounds))
-    }
-
-    @discardableResult
-    func focus(selectAll: Bool) -> Bool {
-        guard let window, window.makeFirstResponder(editor) else { return false }
-        editingSessionStarted = window.firstResponder === editor
-        let length = (editor.string as NSString).length
-        editor.setSelectedRange(selectAll
-            ? NSRange(location: 0, length: length)
-            : NSRange(location: length, length: 0))
-        return editingSessionStarted
-    }
-
-    func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        switch selector {
-        case #selector(NSResponder.insertNewline(_:)):
-            submitting = true
-            if onSubmit?(editor.string) != true { submitting = false }
-            return true
-        case #selector(NSResponder.cancelOperation(_:)):
-            cancelling = true
-            onCancel?()
-            return true
-        default:
-            return false
-        }
-    }
-
-    private func editorDidResign() {
-        if editingSessionStarted && !submitting && !cancelling { onCancel?() }
-        editingSessionStarted = false
-    }
-
-    var verticalCenterErrorForTesting: CGFloat? {
-        layoutSubtreeIfNeeded()
-        return editor.verticalCenterError(in: bounds)
-    }
-    var hasIconForTesting: Bool { icon != nil }
-    var backgroundColorForTesting: NSColor { Theme.inputBackground }
-    var textColorForTesting: NSColor? { editor.textColor }
 }
 
 /// Tree row, framed for the file open in the active pane.

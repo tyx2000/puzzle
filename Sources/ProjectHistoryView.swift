@@ -1,5 +1,26 @@
 import AppKit
 
+/// Fixed above the scroll view so the title stays visible while paging through commits.
+private final class HistoryHeading: NSView {
+    static let title = "Commit History"
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Theme.panelBackground.setFill()
+        bounds.fill()
+        Theme.divider.setFill()
+        NSRect(x: 0, y: bounds.maxY - 1, width: bounds.width, height: 1).fill()
+        SidebarCellDrawing.image(Theme.symbol("clock.arrow.circlepath", pointSize: 12),
+                                 tint: Theme.dimText,
+                                 in: NSRect(x: 8, y: bounds.midY - 7, width: 14, height: 14))
+        let rect = NSRect(x: 27, y: 0, width: max(0, bounds.width - 35), height: bounds.height)
+        let font = Theme.uiFont(12)
+        let width = (Self.title as NSString).size(withAttributes: [.font: font]).width
+        SidebarCellDrawing.text(width <= rect.width ? Self.title : "History",
+                                font: font, color: Theme.foreground, in: rect)
+    }
+}
+
 /// The current branch's commits, under the changes of the same project.
 ///
 /// One line per commit, its files underneath when it is opened — the rows the
@@ -35,6 +56,7 @@ final class ProjectHistoryViewController: NSViewController {
         case base(String)
     }
 
+    private let heading = HistoryHeading()
     private let table = GitTableView()
     private var directory: URL?
     /// A commit's file whose diff the open tab shows, by the commit's short
@@ -125,6 +147,12 @@ final class ProjectHistoryViewController: NSViewController {
         let root = FlatView()
         root.fillColor = Theme.panelBackground
 
+        heading.translatesAutoresizingMaskIntoConstraints = false
+        heading.setAccessibilityElement(true)
+        heading.setAccessibilityRole(.staticText)
+        heading.setAccessibilityLabel(HistoryHeading.title)
+        root.addSubview(heading)
+
         table.headerView = nil
         table.style = .plain
         table.rowSizeStyle = .custom
@@ -162,7 +190,11 @@ final class ProjectHistoryViewController: NSViewController {
         NSLayoutConstraint.activate(ProjectChangesViewController.placeEmptyNote(
             emptyNote, over: scroll, padding: 0))
         NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: root.topAnchor),
+            heading.topAnchor.constraint(equalTo: root.topAnchor),
+            heading.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            heading.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            heading.heightAnchor.constraint(equalToConstant: ProjectRowView.height),
+            scroll.topAnchor.constraint(equalTo: heading.bottomAnchor),
             scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
@@ -439,11 +471,17 @@ final class ProjectHistoryViewController: NSViewController {
 
     func refreshFonts() {
         guard isViewLoaded else { return }
+        heading.needsDisplay = true
+        (view as? FlatView)?.fillColor = Theme.panelBackground
+        table.backgroundColor = Theme.panelBackground
+        table.enclosingScrollView?.backgroundColor = Theme.panelBackground
         emptyNote.font = Theme.uiFont(11)
         table.reloadData()
     }
 
     // MARK: - Regression-test surface
+
+    var headingForTesting: NSView { heading }
 
     var rowCountForTesting: Int {
         _ = view

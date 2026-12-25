@@ -32,7 +32,6 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
     private var welcome: WelcomeView?
     private var tabRowHeight = EditorTabBar.defaultRowHeight
     private var tabLeadingInset: CGFloat = 0
-    private var fileHistories: [URL: FileHistoryModel] = [:]
     private static let openingTerminalHeight: CGFloat = 230
     private static let minimumTerminalHeight: CGFloat = 90
     private static let maximumTerminalShare: CGFloat = 0.75
@@ -244,7 +243,6 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
         let pane = EditorPaneViewController()
         pane.setTabRowHeight(tabRowHeight)
         pane.repositoryRoot = repositoryRoot
-        pane.fileHistoryProvider = { [weak self] url in self?.fileHistories[url] }
         pane.onEditorFocus = { [weak self, weak pane] in
             if let pane { self?.setActivePane(pane) }
         }
@@ -291,10 +289,9 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
             guard let pane else { return }
             DocumentStore.shared.registerOpen(url, owner: pane)
         }
-        pane.onTabClosed = { [weak self, weak pane] url in
+        pane.onTabClosed = { [weak pane] url in
             guard let pane else { return }
             DocumentStore.shared.unregisterOpen(url, owner: pane)
-            if let self, !self.openURLs.contains(url) { self.fileHistories.removeValue(forKey: url) }
         }
         pane.canSplitRight = { [weak self] url in
             self?.canSplit(url) ?? false
@@ -649,21 +646,17 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
         return true
     }
 
-    /// What a project switch keeps of the editor: the columns' tabs, and the
-    /// model behind each file-history tab among them. A diff tab is rebuilt
-    /// from its URL; a history tab's URL names no query to rebuild it from.
+    /// What a project switch keeps of the editor: the columns' tabs. A diff
+    /// tab is rebuilt from its URL.
     struct TabSession {
         var columns: [EditorPaneViewController.TabSession] = []
         var activeColumn = 0
-        var histories: [URL: FileHistoryModel] = [:]
         var isEmpty: Bool { columns.allSatisfy(\.isEmpty) }
     }
 
     func tabSession() -> TabSession {
-        let open = Set(openURLs)
         return TabSession(columns: panes.map { $0.tabSession() },
-                          activeColumn: pane.flatMap { panes.firstIndex(of: $0) } ?? 0,
-                          histories: fileHistories.filter { open.contains($0.key) })
+                          activeColumn: pane.flatMap { panes.firstIndex(of: $0) } ?? 0)
     }
 
     /// Put back the tabs a project had when the window left it. A file
@@ -672,12 +665,6 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
     func restoreTabs(_ session: TabSession) {
         guard isViewLoaded, !session.isEmpty else { return }
         let editorHadFocus = (view.window?.firstResponder as? NSView)?.isDescendant(of: editorSplit) == true
-        for (url, model) in session.histories where fileHistories[url] == nil {
-            fileHistories[url] = model
-            DocumentStore.shared.setVirtualDocument(url: url, text: "",
-                                                    displayName: model.displayName,
-                                                    rebuildable: false)
-        }
         updatingColumns = true
         while panes.count < session.columns.count {
             _ = addPane(at: panes.count)
@@ -720,39 +707,6 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
     func open(url: URL, replacingContent: Bool = false, atLastChange: Bool = false) {
         pane?.open(url: url, replacingContent: replacingContent, atLastChange: atLastChange)
         updatePlaceholder()
-    }
-
-    func showFileHistory(_ model: FileHistoryModel) {
-        fileHistories[model.tabURL] = model
-        // A tiny virtual document gives the existing tab/document lifecycle a
-        // stable identity; the pane replaces its text area with FileHistoryView.
-        DocumentStore.shared.setVirtualDocument(
-            url: model.tabURL, text: "", displayName: model.displayName, rebuildable: false)
-        open(url: model.tabURL, replacingContent: true)
-    }
-
-    func canMutatePath(_ base: URL) -> Bool {
-        let path = base.standardizedFileURL.path
-        let prefix = path.hasSuffix("/") ? path : path + "/"
-        for url in openURLs {
-            let candidate = url.standardizedFileURL.path
-            guard candidate == path || candidate.hasPrefix(prefix) else { continue }
-            if DocumentStore.shared.cachedDocument(for: url)?.isModified == true {
-                return false
-            }
-        }
-        return true
-    }
-
-    func pathRenamed(from oldURL: URL, to newURL: URL) {
-        panes.forEach { $0.pathRenamed(from: oldURL, to: newURL) }
-        onActiveDocumentChanged?(pane?.currentURL)
-    }
-
-    func pathDeleted(_ url: URL) {
-        panes.forEach { $0.pathDeleted(url) }
-        updatePlaceholder()
-        onActiveDocumentChanged?(pane?.currentURL)
     }
     func save() { pane?.save() }
     func newUntitledFile() { pane?.newUntitledFile(); updatePlaceholder() }

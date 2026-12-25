@@ -84,8 +84,7 @@ enum Theme {
     @discardableResult
     static func apply(_ newPalette: ThemePalette) -> Bool {
         let changed = swatchLock.withLock {
-            guard newPalette.id != palette.id
-                    || newPalette.appliedOverrides != palette.appliedOverrides else { return false }
+            guard newPalette.id != palette.id else { return false }
             palette = newPalette
             for swatch in swatches { swatch.colour = swatch.resolve(newPalette) }
             return true
@@ -266,7 +265,10 @@ enum Theme {
     /// UI font for the left panel / tabs / panels. `size` is a 12pt-baseline
     /// hint; `ui_font_size` in settings.json scales the whole hierarchy.
     static func uiFont(_ size: CGFloat = 12) -> NSFont {
-        Settings.shared.uiFont(baseline: size)
+        if let cached = cachedUIFonts[size] { return cached }
+        let f = Settings.shared.uiFont(baseline: size)
+        cachedUIFonts[size] = f
+        return f
     }
 
     /// Exact file-tree row height in points.
@@ -311,6 +313,7 @@ enum Theme {
     // NSParagraphStyle object retained by every attribute run in every buffer.
     // Cache them and invalidate when settings change.
     private static var cachedFont: NSFont?
+    private static var cachedUIFonts: [CGFloat: NSFont] = [:]
     private static var cachedParagraph: NSParagraphStyle?
     private static var cachedCharWidth: CGFloat?
     private static var cachedSpaceWidth: CGFloat?
@@ -321,6 +324,7 @@ enum Theme {
     /// Called from Settings.reload() so cached metrics don't go stale.
     static func invalidateCaches() {
         cachedFont = nil
+        cachedUIFonts.removeAll()
         cachedParagraph = nil
         cachedCharWidth = nil
         cachedSpaceWidth = nil

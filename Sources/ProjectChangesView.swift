@@ -481,11 +481,6 @@ extension ProjectChangesViewController: NSTableViewDataSource, NSTableViewDelega
 /// The strip over a project's changes: a one-line message, then Commit and
 /// Push. Laid out by hand so a column dragged narrower than the two buttons
 /// squeezes the message to nothing rather than breaking a constraint.
-///
-/// The message takes the Git panel's box as its model: set apart by its fill
-/// alone, no frame, running out to the edges of the region it sits in. The
-/// fill is the whole strip's, buttons included; they draw no shape of their
-/// own, only the area a click lands in when the pointer is over them.
 final class ProjectCommitBar: NSView {
     /// The height of a project row, so the strip reads as one more of them.
     static let height: CGFloat = 32
@@ -498,6 +493,7 @@ final class ProjectCommitBar: NSView {
     /// The Git panel's progress band, along the strip's lower edge.
     let progress = GitProgressShimmerView()
     private let box = CommitLineBox()
+    private let actionDivider = FlatView()
 
     override var isFlipped: Bool { true }
 
@@ -512,12 +508,13 @@ final class ProjectCommitBar: NSView {
         commitButton.style = .plain
         pushButton.style = .plain
         progress.isHidden = true
-        [box, commitButton, pushButton, progress].forEach(addSubview)
+        [box, actionDivider, commitButton, pushButton, progress].forEach(addSubview)
         refreshAppearance()
     }
     required init?(coder: NSCoder) { fatalError("not used") }
 
     func refreshAppearance() {
+        actionDivider.fillColor = Theme.divider
         field.refreshAppearance()
         commitButton.invalidateIntrinsicContentSize()
         pushButton.invalidateIntrinsicContentSize()
@@ -528,6 +525,9 @@ final class ProjectCommitBar: NSView {
     override func draw(_ dirtyRect: NSRect) {
         Theme.activeTab.setFill()
         bounds.fill()
+        Theme.divider.setFill()
+        NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+        NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
     }
 
     override func layout() {
@@ -543,18 +543,20 @@ final class ProjectCommitBar: NSView {
             button.frame = NSRect(x: x, y: top, width: width, height: height)
             x -= Self.gap
         }
-        box.frame = NSRect(x: 0, y: 0, width: max(0, x), height: bounds.height)
-        progress.frame = NSRect(x: 0, y: bounds.height - 2, width: bounds.width, height: 2)
+        box.frame = NSRect(x: 0, y: 1, width: max(0, x - 1), height: max(0, bounds.height - 2))
+        actionDivider.isHidden = box.frame.width == 0
+        actionDivider.frame = NSRect(x: box.frame.maxX, y: 1, width: 1, height: box.frame.height)
+        progress.frame = NSRect(x: 0, y: bounds.height - 3, width: bounds.width, height: 2)
     }
 
+    var actionDividerForTesting: NSView { actionDivider }
     var messageBoxFrameForTesting: NSRect { box.frame }
     var messageBoxForTesting: NSView { box }
     var progressFrameForTesting: NSRect { progress.frame }
     var clipsProgressForTesting: Bool { clipsToBounds && progress.clipsToBounds }
 }
 
-/// Where the one-line message sits. It draws nothing: the strip under it is
-/// the Git panel's message fill, and nothing is drawn around it.
+/// The editable part of the strip, up to the divider before Commit.
 final class CommitLineBox: NSView {
     /// Where the text starts, the same distance in as the Git panel's box sets
     /// its own (a 4pt inset and the text view's 5pt line padding); the field
@@ -630,14 +632,58 @@ final class CommitLineField: NSTextField, NSTextFieldDelegate {
         ])
     }
 
-    /// What is in the field right now, read from the field editor while
-    /// typing: asking the field would have it take the edit in first, and this
-    /// is asked from inside a draw.
-    private var currentText: String { currentEditor()?.string ?? stringValue }
+    // Input methods update the field editor before the field sends textDidChange.
+    // Redraw the entire hint even when only the first marked glyph changed.
+    private var showsPlaceholder: Bool {
+        guard let editor = currentEditor() as? NSTextView else { return stringValue.isEmpty }
+        return !editor.hasMarkedText() && editor.string.isEmpty
+    }
+
+    deinit {
+        stopObservingEditor()
+    }
+
+    fileprivate func observeEditor(_ editor: NSText) {
+        stopObservingEditor()
+        guard let storage = (editor as? NSTextView)?.textStorage else { return }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(editorDidEdit(_:)),
+            name: NSTextStorage.didProcessEditingNotification, object: storage)
+    }
+
+    private func stopObservingEditor() {
+        NotificationCenter.default.removeObserver(
+            self, name: NSTextStorage.didProcessEditingNotification, object: nil)
+    }
+
+    @objc private func editorDidEdit(_ notification: Notification) {
+        guard currentEditor() != nil else {
+            stopObservingEditor()
+            return
+        }
+        needsDisplay = true
+    }
+
+    @discardableResult
+    override func abortEditing() -> Bool {
+        stopObservingEditor()
+        return super.abortEditing()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { stopObservingEditor() }
+    }
+
+    override func textDidEndEditing(_ notification: Notification) {
+        stopObservingEditor()
+        super.textDidEndEditing(notification)
+        needsDisplay = true
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard currentText.isEmpty, let cell else { return }
+        guard showsPlaceholder, let cell else { return }
         let line = cell.titleRect(forBounds: bounds)
         // The field editor sets its text in from the line's edge by its
         // container's padding.
@@ -647,7 +693,7 @@ final class CommitLineField: NSTextField, NSTextFieldDelegate {
                              options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
 
-    var drawsPlaceholderForTesting: Bool { currentText.isEmpty }
+    var drawsPlaceholderForTesting: Bool { showsPlaceholder }
     /// Where the field editor sits, and the line the text is set on, both in
     /// the field's coordinates — nil when nobody is typing.
     var editorLineForTesting: (editor: NSRect, line: NSRect)? {
@@ -750,12 +796,14 @@ final class CenteredTextFieldCell: NSTextFieldCell {
 
     override func edit(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText,
                        delegate: Any?, event: NSEvent?) {
+        (controlView as? CommitLineField)?.observeEditor(textObj)
         super.edit(withFrame: titleRect(forBounds: rect), in: controlView, editor: textObj,
                    delegate: delegate, event: event)
     }
 
     override func select(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText,
                          delegate: Any?, start selStart: Int, length selLength: Int) {
+        (controlView as? CommitLineField)?.observeEditor(textObj)
         super.select(withFrame: titleRect(forBounds: rect), in: controlView, editor: textObj,
                      delegate: delegate, start: selStart, length: selLength)
     }

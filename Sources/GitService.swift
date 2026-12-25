@@ -44,6 +44,9 @@ enum GitService {
             /// Previous path for a porcelain rename/copy record. Paths exposed
             /// by Status are always relative to the opened project.
             let originalPath: String?
+            /// Working-tree line delta against HEAD (or line count for untracked text files).
+            var additions: Int? = nil
+            var deletions: Int? = nil
             var indexStatus: Character { code.first ?? " " }
             var worktreeStatus: Character { code.count > 1 ? Array(code)[1] : " " }
             var isStaged: Bool { indexStatus != " " && indexStatus != "?" }
@@ -593,7 +596,7 @@ enum GitService {
     /// repository's root and user name are resolved once per project rather
     /// than per refresh. A git subprocess costs ~65 ms here whatever it asks
     /// for, and a status refresh runs on every save.
-    static func status(in directory: URL) -> Status {
+    static func status(in directory: URL, includeDiffStats: Bool = true) -> Status {
         guard let info = repositoryInfo(for: directory) else {
             return Status(branch: "", entries: [], isRepo: false)
         }
@@ -610,7 +613,122 @@ enum GitService {
         }
         var status = parseStatus(result.out, prefix: info.prefix)
         status.userName = info.userName
+        if includeDiffStats, !status.entries.isEmpty {
+            let hasHead = !status.head.isEmpty && status.head != "(initial)"
+            status.entries = attachDiffStats(status.entries, in: directory,
+                                             prefix: info.prefix, hasHead: hasHead)
+        }
         return status
+    }
+
+    /// Attach diff stats to an already-fetched `Status` without re-running `git status`.
+    static func withDiffStats(_ status: Status, in directory: URL) -> Status {
+        guard status.isRepo, !status.entries.isEmpty,
+              let info = repositoryInfo(for: directory) else { return status }
+        var copy = status
+        let hasHead = !copy.head.isEmpty && copy.head != "(initial)"
+        copy.entries = attachDiffStats(copy.entries, in: directory,
+                                       prefix: info.prefix, hasHead: hasHead)
+        return copy
+    }
+
+    /// Populate per-file `+N / -M` line counts for working-tree changes in one
+    /// fast `git diff --numstat -z` call, plus capped line counts for untracked text files.
+    static func attachDiffStats(_ entries: [Status.Entry], in directory: URL,
+                                prefix: String, hasHead: Bool,
+                                maxUntrackedFiles: Int = 200,
+                                maxUntrackedTotalBytes: Int = 4 * 1024 * 1024) -> [Status.Entry] {
+        var counts: [String: (add: Int, del: Int)] = [:]
+        if entries.contains(where: { !$0.isUntracked }) {
+            let diffArgs = hasHead
+                ? ["diff", "--no-relative", "--numstat", "-z", "HEAD", "--", "."]
+                : ["diff", "--no-relative", "--cached", "--numstat", "-z", "--", "."]
+            let diff = run(diffArgs, in: directory)
+            if diff.code == 0, !diff.out.isEmpty {
+                counts = parseNumstat(diff.out, prefix: prefix)
+            }
+        }
+        var scannedUntrackedFiles = 0
+        var scannedUntrackedBytes = 0
+        func scanLinesWithBudget(at url: URL) -> Int? {
+            guard scannedUntrackedFiles < maxUntrackedFiles,
+                  scannedUntrackedBytes < maxUntrackedTotalBytes else { return nil }
+            let remaining = maxUntrackedTotalBytes - scannedUntrackedBytes
+            guard let result = countTextLines(at: url, maxBytes: min(262_144, remaining)) else {
+                return nil
+            }
+            scannedUntrackedFiles += 1
+            scannedUntrackedBytes += result.bytes
+            return result.lines
+        }
+        return entries.map { entry in
+            var copy = entry
+            if !hasHead && entry.indexStatus == "A" && entry.worktreeStatus != " " {
+                // Before the first commit, --cached describes the index only.
+                // Count the current file if it changed again after staging.
+                let lines = entry.worktreeStatus == "D" ? 0 :
+                    scanLinesWithBudget(at: directory.appendingPathComponent(entry.path))
+                copy.additions = lines
+                copy.deletions = lines == nil ? nil : 0
+            } else if let stat = counts[entry.path] {
+                copy.additions = stat.add
+                copy.deletions = stat.del
+            } else if entry.isUntracked {
+                if let lines = scanLinesWithBudget(at: directory.appendingPathComponent(entry.path)) {
+                    copy.additions = lines
+                    copy.deletions = 0
+                }
+            }
+            return copy
+        }
+    }
+
+    /// Parse `git diff --numstat -z` output into project-relative path -> (additions, deletions).
+    static func parseNumstat(_ output: String, prefix: String) -> [String: (add: Int, del: Int)] {
+        var result: [String: (add: Int, del: Int)] = [:]
+        let tokens = output.split(separator: "\0", omittingEmptySubsequences: false)
+        var i = 0
+        while i < tokens.count {
+            let token = String(tokens[i])
+            i += 1
+            guard !token.isEmpty else { continue }
+            let parts = token.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+            guard parts.count >= 2,
+                  let add = Int(parts[0]),
+                  let del = Int(parts[1]) else {
+                // Binary files emit "-\t-\tpath"; renames with empty third field consume 2 extra NUL tokens.
+                if parts.count >= 3, parts[2].isEmpty { i += 2 }
+                continue
+            }
+            let repoPath: String
+            if parts.count == 3, !parts[2].isEmpty {
+                repoPath = String(parts[2])
+            } else if i + 1 < tokens.count {
+                // Rename/copy format in `-z`: "<add>\t<del>\t\0<old>\0<new>\0"
+                repoPath = String(tokens[i + 1])
+                i += 2
+            } else {
+                continue
+            }
+            if let projectPath = projectRelativePath(repoPath, prefix: prefix) {
+                result[projectPath] = (add, del)
+            }
+        }
+        return result
+    }
+
+    private static func countTextLines(at url: URL, maxBytes: Int = 262_144) -> (lines: Int, bytes: Int)? {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize, size <= maxBytes else { return nil }
+        guard size > 0 else { return (0, 0) }
+        guard let data = try? Data(contentsOf: url),
+              data.count <= maxBytes,
+              !data.contains(0) else { return nil }
+        var lines = 0
+        for byte in data where byte == 0x0A { lines += 1 }
+        if data.last != 0x0A { lines += 1 }
+        return (lines, data.count)
     }
 
     /// Porcelain v2 records, NUL separated, mapped back onto the two-character
@@ -1088,7 +1206,7 @@ enum GitService {
     static func unstageIgnoredAdditions(in directory: URL,
                                         status snapshot: Status? = nil)
         -> (out: String, err: String, code: Int32) {
-        let additions = (snapshot ?? status(in: directory)).entries
+        let additions = (snapshot ?? status(in: directory, includeDiffStats: false)).entries
             .filter { $0.indexStatus == "A" }
             .map(\.path)
         guard !additions.isEmpty else { return ("", "", 0) }

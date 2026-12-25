@@ -4,23 +4,27 @@ A tiny AppKit code editor in Swift, styled after Zed, with real tree-sitter
 syntax highlighting. **~3.9 MB app bundle, ~60 MB RAM.**
 
 ## Features
-- **Zed-style layout and light themes** — choose a palette in `settings.json`.
-  Paper Light is the default. Font and exact code/tree row heights are configurable.
-  Zed-style header (tabs beside the traffic lights), the branch beside
-  the project name, editor tabs with an active accent, compact file tree with
-  Material Icon Theme file/folder icons + git-dirty markers, aligned gutter,
-  current-line highlight. Fully flat — no Liquid Glass.
+- **Workspace and themes** — flat panels and dividers separate the project
+  sidebar from the editor. Paper Light is the default theme.
 - **Tree ↔ tab sync** — the active tab's file gets a persistent background row in
   the tree; the tree also shows git-dirty coloring.
-- **Status bar** — open a project, find a recent project, open a new window, or
-  search from the left. The right shows the editor's `line:column` and toggles
-  a shell below the editor, started in the current project directory.
-- **File tabs** — row height follows the window traffic lights and wraps when
-  needed; active tabs use the same edge-to-edge background rule as the panel
-  action buttons. Double-click a file tab or choose **Split Right** from its
-  context menu to open the file in a new column.
-- **Project sidebar** — each open project remembers its sidebar width. Switching
-  projects animates the change, and the saved widths survive a restart.
+- **Status bar** — open a project, search or open Settings from the bottom left.
+  Click the project name for files, the Git icon to pull, or the branch to
+  open Git. The right shows the caret position, document
+  details and a terminal toggle.
+- **File tabs** — tabs sit flush beside the window controls and wrap as needed.
+  Double-click a file tab or choose **Split Right** from its context menu to
+  open it in a new column.
+- **Project sidebar** — project tabs share one row beside the window controls.
+  Hover over **…** for overflowed projects. Use either row to switch projects
+  or close one with ×. Click the active tab to collapse the project.
+  The file tree shows the project name above the files. The Changes heading
+  shows the branch, Git user and change count. Drag the divider anywhere along
+  its height to resize the panes. Each project remembers its sidebar width
+  across restarts.
+- **Project changes** — enter a message, commit and push from one row. Changed
+  files show line counts when available. Hover a row to discard changes or open
+  the source file. Hover a filename to see its full path.
 - **Search panel** — results grouped per file (name + folder) with line numbers
   and the match highlighted; click a file to open it, a line to jump to it.
 - **Git panel** — flat Changes / Branch / History tabs, automatically staged changed
@@ -30,11 +34,12 @@ syntax highlighting. **~3.9 MB app bundle, ~60 MB RAM.**
   accent colours, keeps the first-parent track's colour, and connects
   through expanded files and paginated commits. Wide graphs scroll horizontally;
   expanded files retain their hover-only button for opening the current source.
-- **Project history** — under a project's changes, the commits of the branch
-  checked out. The branch it was started from is named on a rule above that
-  branch's commits, which are drawn a step back; a click on the rule folds them
-  away. The branch's copy on its remote is labelled with the remote's name.
-- **Settings** — the gear at the top right opens `~/.config/puzzle/settings.json`.
+- **Project history** — each commit takes one line. The author and timestamp
+  adapt to the column width. Hover over a commit for a two-column
+  list of its message, ID, author, email, date, branches and tags. Click the base branch divider to fold
+  or reveal inherited commits.
+- **Settings** — click the gear at the bottom left or press ⌘, to open Settings.
+  The font picker scrolls within a maximum height of 320pt.
   Editor font:
   `buffer_font_family`, `buffer_font_size`, `buffer_font_weight`,
   `code_line_height`, `tab_size`. Panel/UI
@@ -67,7 +72,7 @@ syntax highlighting. **~3.9 MB app bundle, ~60 MB RAM.**
 - **C completion** — `.c` and `.h` files use `clangd` from the app's PATH, with
   the active Xcode toolchain as a fallback. Use ↑↓ to choose a result, Tab or Return
   to insert it, and Esc to dismiss. The list stays open
-  while editing the same prefix. Set `show_completion` to `false` to turn it off.
+  while editing the same prefix.
 - **Find in folder** — project-wide search via ripgrep (built-in fallback).
 - **Git** — branch beside the project name, dirty files marked in the tree,
   per-line gutter marks with revert, and a git panel (⌘3).
@@ -149,21 +154,24 @@ build.sh            compiles C + Swift, builds the icon, bundles queries, signs
 ```
 
 ## settings.json
-Opened by the gear button; created on first use at `~/.config/puzzle/settings.json`
-with every property documented inline. Keys and defaults:
+Puzzle stores preferences in `~/.config/puzzle/settings.json`. The selected theme
+supplies the interface and syntax colours. Legacy `theme_overrides` values are
+ignored, and saved `raft-light` and `raft-dark` selections resolve to `paper-light`.
 
 | key | default | controls |
 |---|---|---|
 | `theme` | `"paper-light"` | colour theme for the window and editor |
-| `theme_overrides` | `{}` | optional `#RRGGBB` colours for the selected theme, with examples in settings |
 | `buffer_font_family` | `"Monaco"` | code font in the editor |
 | `buffer_font_size` | `12` | code font size (6–72) |
 | `buffer_font_weight` | `400` | code weight; 600+ renders bold |
 | `code_line_height` | `27` | exact code-row height in points (8–200) |
 | `tab_size` | `4` | tab width in characters (1–16) |
+| `auto_save` | `true` | auto-save modified files on focus loss, tab switch, or close |
+| `show_inline_blame` | `true` | show inline Git blame on the active line |
+| `zebra_stripes` | `true` | alternate faint row bands in the editor |
+| `indent_markers` | `"none"` | indentation markers (`"guides"`, `"dots"`, or `"none"`) |
 | `bracket_match_style` | `"guide"` | show matching brackets and tags with a guide, background, or none |
 | `bracket_match_background` | `"#92C900"` | custom `#RRGGBB` colour for background matching |
-| `format_on_save` | `true` | run the language formatter on explicit save (⌘S) |
 | `ui_font_family` | `"Monaco"` | font for tree / tabs / panels |
 | `ui_font_size` | `12` | base UI size; scales the whole panel hierarchy (8–32) |
 | `ui_font_weight` | `400` | UI weight; 600+ renders bold |

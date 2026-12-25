@@ -14,64 +14,64 @@ struct ThemePalette {
     let isDark: Bool
 
     // Surfaces
-    private(set) var editorBackground: UInt32
-    private(set) var panelBackground: UInt32
-    private(set) var barBackground: UInt32
-    private(set) var scrollerKnob: UInt32
-    private(set) var scrollerSlot: UInt32
-    private(set) var border: UInt32
-    private(set) var selection: UInt32
-    private(set) var lineHighlight: UInt32
-    private(set) var activeTab: UInt32
-    private(set) var selectedControl: UInt32
-    private(set) var selectedControlText: UInt32
-    private(set) var inactiveTab: UInt32
-    private(set) var hover: UInt32
-    private(set) var stripedRow: UInt32
-    private(set) var activeRow: UInt32
+    let editorBackground: UInt32
+    let panelBackground: UInt32
+    let barBackground: UInt32
+    let scrollerKnob: UInt32
+    let scrollerSlot: UInt32
+    let border: UInt32
+    let selection: UInt32
+    let lineHighlight: UInt32
+    let activeTab: UInt32
+    let selectedControl: UInt32
+    let selectedControlText: UInt32
+    let inactiveTab: UInt32
+    let hover: UInt32
+    let stripedRow: UInt32
+    let activeRow: UInt32
 
     // Text
-    private(set) var foreground: UInt32
-    private(set) var dimText: UInt32
-    private(set) var gutter: UInt32
-    private(set) var gutterActive: UInt32
-    private(set) var cursor: UInt32
-    private(set) var folderClosed: UInt32
+    let foreground: UInt32
+    let dimText: UInt32
+    let gutter: UInt32
+    let gutterActive: UInt32
+    let cursor: UInt32
+    let folderClosed: UInt32
 
     // Inputs
-    private(set) var inputBackground: UInt32
-    private(set) var inputBorder: UInt32
-    private(set) var inputBorderFocused: UInt32
-    private(set) var toggleActiveBackground: UInt32
+    let inputBackground: UInt32
+    let inputBorder: UInt32
+    let inputBorderFocused: UInt32
+    let toggleActiveBackground: UInt32
 
     // Diffs
-    private(set) var diffAddedText: UInt32
-    private(set) var diffRemovedText: UInt32
-    private(set) var raisedSurface: UInt32
-    private(set) var raisedEdge: UInt32
-    private(set) var diffAddedBackground: UInt32
-    private(set) var diffRemovedBackground: UInt32
-    private(set) var diffAddedWordBackground: UInt32
-    private(set) var diffRemovedWordBackground: UInt32
+    let diffAddedText: UInt32
+    let diffRemovedText: UInt32
+    let raisedSurface: UInt32
+    let raisedEdge: UInt32
+    let diffAddedBackground: UInt32
+    let diffRemovedBackground: UInt32
+    let diffAddedWordBackground: UInt32
+    let diffRemovedWordBackground: UInt32
 
     // Accent hues
-    private(set) var red: UInt32
-    private(set) var green: UInt32
-    private(set) var yellow: UInt32
-    private(set) var orange: UInt32
-    private(set) var blue: UInt32
-    private(set) var purple: UInt32
-    private(set) var cyan: UInt32
-    private(set) var comment: UInt32
-    private(set) var punct: UInt32
+    let red: UInt32
+    let green: UInt32
+    let yellow: UInt32
+    let orange: UInt32
+    let blue: UInt32
+    let purple: UInt32
+    let cyan: UInt32
+    let comment: UInt32
+    let punct: UInt32
 
     struct SyntaxColors {
-        fileprivate(set) var keyword: UInt32
-        fileprivate(set) var type: UInt32
-        fileprivate(set) var function: UInt32
-        fileprivate(set) var constant: UInt32
-        fileprivate(set) var string: UInt32
-        fileprivate(set) var property: UInt32
+        let keyword: UInt32
+        let type: UInt32
+        let function: UInt32
+        let constant: UInt32
+        let string: UInt32
+        let property: UInt32
 
         // Keep roles recognizable when switching between light themes.
         static let light = SyntaxColors(
@@ -79,27 +79,17 @@ struct ThemePalette {
             constant: 0x004cc8, string: 0x006319, property: 0x005f73)
     }
 
-    private(set) var syntax: SyntaxColors
+    let syntax: SyntaxColors
 
-    private(set) var appliedOverrides: [String: UInt32] = [:]
-    private var customMatchLineStart: UInt32?
-    private var customMatchLineEnd: UInt32?
-    private var customDivider: UInt32?
-    private var customIndentGuide: UInt32?
+    private var customDivider: UInt32? = nil
 
     // The active pair's line
     /// The two hues the line between a matched pair runs through, from its
     /// opening end to its closing one: two of the palette's own, its accent
     /// and a neighbour, so the line reads as the theme's.
     let matchLine: (start: KeyPath<ThemePalette, UInt32>, end: KeyPath<ThemePalette, UInt32>)
-    private(set) var matchLineStart: UInt32 {
-        get { customMatchLineStart ?? softened(self[keyPath: matchLine.start]) }
-        set { customMatchLineStart = newValue }
-    }
-    private(set) var matchLineEnd: UInt32 {
-        get { customMatchLineEnd ?? softened(self[keyPath: matchLine.end]) }
-        set { customMatchLineEnd = newValue }
-    }
+    var matchLineStart: UInt32 { softened(self[keyPath: matchLine.start]) }
+    var matchLineEnd: UInt32 { softened(self[keyPath: matchLine.end]) }
     /// How far the line's hues are taken toward the code area. At full
     /// strength they are the colours code is read in, and a line round a
     /// scope that loud shouts over the code it marks; taken too far, it is
@@ -116,9 +106,8 @@ struct ThemePalette {
     /// code — taken most of the way back into the panel it crosses: regions
     /// still read as apart, but the line is not looked at. `border` keeps its
     /// strength for outlines, where it is the edge of a thing to press.
-    private(set) var divider: UInt32 {
-        get { customDivider ?? mixed(border, into: panelBackground, keeping: Self.dividerStrength) }
-        set { customDivider = newValue }
+    var divider: UInt32 {
+        customDivider ?? mixed(border, into: panelBackground, keeping: Self.dividerStrength)
     }
     /// How much of its contrast with the panel a divider keeps.
     static let dividerStrength = 0.35
@@ -126,16 +115,8 @@ struct ThemePalette {
     /// tree and in the code alike: half, taken back as a divider is.
     static let indentGuideStrength = 0.5 * dividerStrength
 
-    /// The example shows the guide composited on the editor background. When
-    /// drawing the default guide, keep the alpha so row stripes show through.
-    private(set) var indentGuide: UInt32 {
-        get { customIndentGuide ?? mixed(gutter, into: editorBackground, keeping: Self.indentGuideStrength) }
-        set { customIndentGuide = newValue }
-    }
-
     var indentGuideInk: (rgb: UInt32, alpha: CGFloat) {
-        if let customIndentGuide { return (customIndentGuide, 1) }
-        return (gutter, Self.indentGuideStrength)
+        (gutter, Self.indentGuideStrength)
     }
 
     /// `colour` taken toward `ground`, keeping `share` of the difference.
@@ -163,6 +144,7 @@ struct ThemePalette {
         "ayu-dark": .paperLight, "ayu-light": .paperBright,
         "kami": .paperWarm, "kami-dark": .paperLight,
         "material-teal": .paperLight, "material-indigo": .paperLight, "material-you": .paperLight,
+        "raft-light": .default, "raft-dark": .default,
     ]
 
     /// Resolve a configured name, including display names from older settings.
@@ -179,104 +161,6 @@ struct ThemePalette {
         value.lowercased()
             .split(whereSeparator: { $0 == " " || $0 == "_" || $0 == "-" })
             .joined(separator: "-")
-    }
-}
-
-extension ThemePalette {
-    struct ColorSetting {
-        let name: String
-        let path: WritableKeyPath<ThemePalette, UInt32>
-        let description: String
-
-        fileprivate init(_ name: String, _ path: WritableKeyPath<ThemePalette, UInt32>,
-                         _ description: String) {
-            self.name = name
-            self.path = path
-            self.description = description
-        }
-    }
-
-    // The same list applies overrides and documents their examples in settings.
-    static let colorGroups: [(title: String, fields: [ColorSetting])] = [
-        ("语法高亮", [
-            .init("syntax_keyword", \.syntax.keyword, "关键字和三元运算符"),
-            .init("syntax_type", \.syntax.type, "类型名和构造器"),
-            .init("syntax_function", \.syntax.function, "函数名和方法名"),
-            .init("syntax_constant", \.syntax.constant, "数字、布尔值、常量及参数"),
-            .init("syntax_string", \.syntax.string, "字符串文字"),
-            .init("syntax_property", \.syntax.property, "属性、成员和对象键"),
-            .init("comment", \.comment, "代码注释"),
-            .init("punctuation", \.punct, "普通标点和括号字符"),
-        ]),
-        ("界面和交互状态", [
-            .init("editor_background", \.editorBackground, "代码编辑区底色"),
-            .init("panel_background", \.panelBackground, "侧边栏和面板底色"),
-            .init("bar_background", \.barBackground, "顶部栏及标签栏底色"),
-            .init("scroller_knob", \.scrollerKnob, "滚动条滑块颜色"),
-            .init("scroller_slot", \.scrollerSlot, "滚动条轨道颜色"),
-            .init("border", \.border, "控件边框及默认分隔线的基色"),
-            .init("selection", \.selection, "编辑器文本选区底色"),
-            .init("line_highlight", \.lineHighlight, "差异对比分块标题和 Git 列表悬停底色"),
-            .init("active_tab", \.activeTab, "活动标签及部分可用控件底色"),
-            .init("selected_control", \.selectedControl, "选中控件底色"),
-            .init("selected_control_text", \.selectedControlText, "选中控件文字颜色"),
-            .init("inactive_tab", \.inactiveTab, "非活动标签及部分不可用控件底色"),
-            .init("hover", \.hover, "鼠标悬停时的底色"),
-            .init("striped_row", \.stripedRow, "编辑器和列表的交替行底色"),
-            .init("active_row", \.activeRow, "列表选中行和状态徽标底色"),
-        ]),
-        ("文字、行号与光标", [
-            .init("foreground", \.foreground, "普通代码和部分界面文字颜色"),
-            .init("dim_text", \.dimText, "次要文字和提示颜色"),
-            .init("gutter", \.gutter, "非活动行号及默认缩进标记颜色"),
-            .init("gutter_active", \.gutterActive, "活动行号和强调提示颜色"),
-            .init("cursor", \.cursor, "编辑器光标的颜色，也用于生成当前行底色"),
-            .init("folder_closed", \.folderClosed, "收起的文件夹图标颜色"),
-        ]),
-        ("输入控件", [
-            .init("input_background", \.inputBackground, "输入框底色"),
-            .init("input_border", \.inputBorder, "输入框边框颜色"),
-            .init("input_border_focused", \.inputBorderFocused, "输入框聚焦时的边框颜色"),
-            .init("toggle_active_background", \.toggleActiveBackground, "搜索选项开关启用时的底色"),
-        ]),
-        ("Git 差异", [
-            .init("diff_added_text", \.diffAddedText, "新增行的文字颜色"),
-            .init("diff_removed_text", \.diffRemovedText, "删除行的文字颜色"),
-            .init("raised_surface", \.raisedSurface, "差异浮层底色"),
-            .init("raised_edge", \.raisedEdge, "差异浮层边缘颜色"),
-            .init("diff_added_background", \.diffAddedBackground, "新增行的底色"),
-            .init("diff_removed_background", \.diffRemovedBackground, "删除行的底色"),
-            .init("diff_added_word_background", \.diffAddedWordBackground, "行内新增片段的底色"),
-            .init("diff_removed_word_background", \.diffRemovedWordBackground, "行内删除片段的底色"),
-        ]),
-        ("共用强调色", [
-            .init("red", \.red, "标签、内置变量、普通搜索匹配线等共用红色"),
-            .init("green", \.green, "Git 新增和未跟踪状态等共用绿色"),
-            .init("yellow", \.yellow, "语法注解、当前搜索匹配线等共用黄色"),
-            .init("orange", \.orange, "Git 分离 HEAD 和图线等共用橙色"),
-            .init("blue", \.blue, "链接、Git 修改状态等共用蓝色"),
-            .init("purple", \.purple, "远端分支、部分编辑器标记等共用紫色"),
-            .init("cyan", \.cyan, "运算符、转义字符和特殊标点等共用青色"),
-        ]),
-        ("分隔线与引导线", [
-            .init("divider", \.divider, "面板和布局区域之间的细分隔线"),
-            .init("match_line_start", \.matchLineStart, "括号匹配引导线的起始颜色"),
-            .init("match_line_end", \.matchLineEnd, "括号匹配引导线的结束颜色"),
-            .init("indent_guide", \.indentGuide, "代码区和文件树的缩进线颜色"),
-        ]),
-    ]
-
-    func overriding(_ colors: [String: UInt32]) -> ThemePalette {
-        guard !colors.isEmpty else { return self }
-        var result = self
-        for group in Self.colorGroups {
-            for field in group.fields {
-                guard let color = colors[field.name] else { continue }
-                result[keyPath: field.path] = color
-                result.appliedOverrides[field.name] = color
-            }
-        }
-        return result
     }
 }
 

@@ -19,6 +19,9 @@ final class WorkspaceStatusBar: FlatView {
 
     let openButton = StatusBarButton("Open Project", symbol: "folder")
     let searchButton = StatusBarButton("Search", symbol: "magnifyingglass")
+    let settingsButton = StatusBarButton("Settings (⌘,)", symbol: "gearshape")
+    let projectButton = StatusBarTextButton("")
+    let pullButton = StatusPullButton(frame: .zero)
     let gitBranchButton = StatusBarTextButton("")
     let filePathButton = StatusBarTextButton("")
     let symbolButton = StatusBarTextButton("")
@@ -34,19 +37,20 @@ final class WorkspaceStatusBar: FlatView {
     private let rule = FlatView()
 
     var buttons: [StatusBarButton] {
-        [openButton, searchButton, terminalButton]
+        [openButton, searchButton, settingsButton, terminalButton]
     }
     var metadataButtons: [StatusBarTextButton] {
         [wrapButton, readOnlyButton, encodingButton, lineEndingButton, indentButton, languageButton]
     }
     private var leftTextButtons: [StatusBarTextButton] {
-        [gitBranchButton, filePathButton, symbolButton]
+        [projectButton, gitBranchButton, filePathButton, symbolButton]
     }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
-        let actions = NSStackView(views: [openButton, searchButton, gitBranchButton, filePathButton, symbolButton])
+        let actions = NSStackView(views: [openButton, searchButton, settingsButton, projectButton, pullButton,
+                                         gitBranchButton, filePathButton, symbolButton])
         let editorDetails = NSStackView(views: [
             caretLabel, fileStatsLabel, wrapButton, readOnlyButton, indentButton, lineEndingButton,
             encodingButton, languageButton, terminalButton,
@@ -65,6 +69,13 @@ final class WorkspaceStatusBar: FlatView {
         fileStatsLabel.alignment = .right
         fileStatsLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         fileStatsLabel.isHidden = true
+        projectButton.isHidden = true
+        pullButton.isHidden = true
+        for button in [projectButton, gitBranchButton] {
+            button.setContentCompressionResistancePriority(.init(500), for: .horizontal)
+            button.widthAnchor.constraint(lessThanOrEqualToConstant: 168).isActive = true
+        }
+        actions.setCustomSpacing(2, after: pullButton)
         gitBranchButton.isHidden = true
         gitBranchButton.toolTip = "Open Git Panel"
         filePathButton.isHidden = true
@@ -109,14 +120,24 @@ final class WorkspaceStatusBar: FlatView {
         terminalButton.isEnabled = available
     }
 
-    func showGitStatus(branch: String?, changes: Int) {
+    func showProject(_ url: URL?) {
+        projectButton.labelText = url?.lastPathComponent ?? ""
+        projectButton.toolTip = url.map { $0.path + "\nShow Files" }
+        projectButton.isHidden = url == nil
+        showGitStatus(branch: nil, changes: 0)
+        pullButton.isSyncing = false
+    }
+
+    func showGitStatus(branch: String?, changes: Int, user: String = "") {
+        pullButton.isHidden = branch?.isEmpty ?? true
         guard let branch, !branch.isEmpty else {
             gitBranchButton.isHidden = true
             gitBranchButton.labelText = ""
             return
         }
         gitBranchButton.isHidden = false
-        gitBranchButton.labelText = changes > 0 ? "⎇ \(branch) •\(changes)" : "⎇ \(branch)"
+        gitBranchButton.labelText = changes > 0 ? "\(branch) •\(changes)" : branch
+        gitBranchButton.toolTip = [branch, user, "Open Git Panel"].filter { !$0.isEmpty }.joined(separator: "\n")
         gitBranchButton.isOn = changes > 0
     }
 
@@ -224,6 +245,7 @@ final class WorkspaceStatusBar: FlatView {
         fileStatsLabel.font = statFont
         fileStatsLabel.textColor = Theme.dimText
         buttons.forEach { $0.refreshAppearance() }
+        pullButton.needsDisplay = true
         leftTextButtons.forEach { $0.refreshAppearance() }
         metadataButtons.forEach { $0.refreshAppearance() }
         invalidateIntrinsicContentSize()
@@ -468,6 +490,132 @@ final class StatusBarTextButton: NSButton {
         let rect = NSRect(x: ((bounds.width - size.width) / 2).rounded(),
                           y: ((bounds.height - size.height) / 2).rounded(),
                           width: ceil(size.width), height: ceil(size.height))
-        (labelText as NSString).draw(in: rect, withAttributes: attrs)
+        if rect.width > bounds.width {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byTruncatingMiddle
+            let clipped = NSRect(x: 3, y: rect.minY, width: max(0, bounds.width - 6), height: rect.height)
+            var truncated = attrs
+            truncated[.paragraphStyle] = paragraph
+            (labelText as NSString).draw(in: clipped, withAttributes: truncated)
+        } else {
+            (labelText as NSString).draw(in: rect, withAttributes: attrs)
+        }
     }
+}
+
+/// Pull the current repository. The Git mark also indicates a running sync.
+final class StatusPullButton: NSButton {
+    static let iconSize: CGFloat = 14
+    private static let branchIcon = "git"
+    var isSyncing = false {
+        didSet { if oldValue != isSyncing { syncingChanged() } }
+    }
+    static let sweepPeriod: TimeInterval = 1
+    private var sweepStarted: Date?
+    private var sweepTimer: Timer?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        isBordered = false
+        title = ""
+        setAccessibilityLabel("Pull")
+        toolTip = pullHint
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
+    required init?(coder: NSCoder) { fatalError("not used") }
+    override var intrinsicContentSize: NSSize { NSSize(width: 18, height: 22) }
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = NSRect(x: bounds.midX - 7, y: bounds.midY - 7, width: 14, height: 14)
+        Self.gitMark(syncingAt: sweepPhase, syncing: isSyncing).draw(in: rect)
+    }
+
+    private var reducesMotion: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    private func syncingChanged() {
+        if isSyncing, window != nil, !isHiddenOrHasHiddenAncestor, !reducesMotion {
+            startSweep()
+        } else {
+            stopSweep()
+        }
+        toolTip = pullHint
+        needsDisplay = true
+    }
+
+    private func startSweep() {
+        guard sweepTimer == nil else { return }
+        sweepStarted = Date()
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.needsDisplay = true
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        sweepTimer = timer
+    }
+
+    private func stopSweep() {
+        sweepTimer?.invalidate()
+        sweepTimer = nil
+        sweepStarted = nil
+    }
+
+    /// How far down the mark the band is, 0 at the top to 1 past the bottom.
+    private var sweepPhase: CGFloat? {
+        guard let sweepStarted else { return nil }
+        let elapsed = Date().timeIntervalSince(sweepStarted)
+        return CGFloat(elapsed.truncatingRemainder(dividingBy: Self.sweepPeriod)
+                        / Self.sweepPeriod)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncingChanged()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        syncingChanged()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        syncingChanged()
+    }
+
+    deinit { sweepTimer?.invalidate() }
+
+    /// The Git mark as it stands: itself, or — while its project syncs —
+    /// dimmed, with a band of light at `phase` of the way down. No band when
+    /// the system asks for less motion: the dimmed mark says it on its own.
+    /// `base` draws the mark; a test hands in a shape of its own.
+    static func gitMark(syncingAt phase: CGFloat?, syncing: Bool,
+                        base: @escaping (NSRect) -> Void = {
+                            SidebarCellDrawing.icon(.material(branchIcon), in: $0)
+                        }) -> NSImage {
+        let size = NSSize(width: iconSize, height: iconSize)
+        return NSImage(size: size, flipped: true) { rect in
+            base(rect)
+            guard syncing, let context = NSGraphicsContext.current else { return true }
+            // Only where the mark is: the rest of the square stays clear.
+            context.compositingOperation = .sourceAtop
+            NSColor.black.withAlphaComponent(0.3).setFill()
+            rect.fill(using: .sourceAtop)
+            guard let phase else { return true }
+            let band = rect.height * 0.8
+            let light = Theme.cursor.blended(withFraction: 0.55, of: .white) ?? Theme.cursor
+            NSGradient(colors: [light.withAlphaComponent(0),
+                                light.withAlphaComponent(0.9),
+                                light.withAlphaComponent(0)])?
+                .draw(in: NSRect(x: 0, y: -band + (rect.height + band) * phase,
+                                 width: rect.width, height: band),
+                      angle: 90)
+            return true
+        }
+    }
+
+    private var pullHint: String {
+        isSyncing ? "Syncing with the remote…" : "Pull from the remote (fast-forward only)"
+    }
+
 }

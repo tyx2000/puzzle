@@ -567,13 +567,15 @@ final class GitPanelViewController: NSViewController {
         let historyDepth = historyLimit
         gitQueue.async { [weak self] in
             guard let self else { return }
-            var status = GitService.status(in: directory)
+            var status = GitService.status(in: directory, includeDiffStats: false)
             if status.isRepo,
                status.entries.contains(where: {
                    $0.isUntracked || $0.worktreeStatus != " " || $0.indexStatus == "A"
                }) {
                 GitService.stageAll(in: directory)
                 status = GitService.status(in: directory)
+            } else {
+                status = GitService.withDiffStats(status, in: directory)
             }
             DispatchQueue.main.async {
                 guard self.directory == directory else { return }

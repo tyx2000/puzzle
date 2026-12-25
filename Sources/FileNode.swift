@@ -34,15 +34,32 @@ final class FileNode {
     var url: URL {
         if let rootURL { return rootURL }
         guard let parent else { return URL(fileURLWithPath: name) }
-        return parent.url.appendingPathComponent(name)
+        return parent.url.appendingPathComponent(name, isDirectory: isDirectory)
+    }
+
+    /// Only immutable names and flags cross from the directory reader to AppKit.
+    struct Entry: Sendable {
+        let name: String
+        let isDirectory: Bool
+    }
+
+    var hasLoadedChildren: Bool { loadedChildren != nil }
+
+    /// Look up an already-loaded direct child without reading from disk.
+    func loadedChild(named name: String) -> FileNode? {
+        loadedChildren?.first { $0.name == name }
+    }
+
+    func installChildren(_ entries: [Entry]) {
+        guard loadedChildren == nil else { return }
+        loadedChildren = entries.map { FileNode(name: $0.name, isDirectory: $0.isDirectory, parent: self) }
     }
 
     /// Directory children, loaded on first access and cached.
     var children: [FileNode] {
         if let loadedChildren { return loadedChildren }
-        let loaded = Self.loadChildren(of: url, parent: self)
-        loadedChildren = loaded
-        return loaded
+        installChildren(Self.readEntries(of: url))
+        return loadedChildren ?? []
     }
 
     /// Drop the cache so the next access re-reads from disk.
@@ -56,10 +73,11 @@ final class FileNode {
     /// expanded folders and made active-row updates unreliable.
     func refreshChildren() {
         guard let existing = loadedChildren else { return }
-        let refreshed = Self.loadChildren(of: url, parent: self)
+        let refreshed = Self.readEntries(of: url)
         let reusable = Dictionary(grouping: existing) { "\($0.isDirectory):\($0.name)" }
         loadedChildren = refreshed.map { candidate in
-            reusable["\(candidate.isDirectory):\(candidate.name)"]?.first ?? candidate
+            reusable["\(candidate.isDirectory):\(candidate.name)"]?.first
+                ?? FileNode(name: candidate.name, isDirectory: candidate.isDirectory, parent: self)
         }
     }
 
@@ -80,7 +98,7 @@ final class FileNode {
         ".git", ".svn", ".hg", "CVS", ".DS_Store", "Thumbs.db",
     ]
 
-    private static func loadChildren(of directory: URL, parent: FileNode) -> [FileNode] {
+    static func readEntries(of directory: URL) -> [Entry] {
         let fm = FileManager.default
         // Dotfiles are shown. `.skipsHiddenFiles` hid every one of them —
         // .gitignore, .eslintrc.js, .env, .storybook — which in a JS project is
@@ -91,13 +109,13 @@ final class FileNode {
             options: []
         ) else { return [] }
 
-        let nodes: [FileNode] = entries.compactMap { url -> FileNode? in
+        let nodes: [Entry] = entries.compactMap { url -> Entry? in
             guard !excludedNames.contains(url.lastPathComponent) else { return nil }
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
             // Keep only the name: the URLs handed back by
             // `contentsOfDirectory(includingPropertiesForKeys:)` also carry a
             // cached resource-value dictionary, which is pure overhead to retain.
-            return FileNode(name: url.lastPathComponent, isDirectory: isDir, parent: parent)
+            return Entry(name: url.lastPathComponent, isDirectory: isDir)
         }
 
         // Directories first, then files, each alphabetical (case-insensitive).

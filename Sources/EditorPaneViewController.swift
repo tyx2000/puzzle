@@ -41,8 +41,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// A tab was closed here. The container decides whether the buffer is still
     /// open elsewhere before releasing it — a pane can't see its siblings.
     var onTabClosed: ((URL) -> Void)?
-    /// Supplied by the editor container for synthetic file-history tabs.
-    var fileHistoryProvider: ((URL) -> FileHistoryModel?)?
     var canSplitRight: ((URL) -> Bool)?
     var onSplitRight: ((URL) -> Void)?
 
@@ -168,9 +166,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     private var markdownPreview: MarkdownPreviewView?
     private var largeFilePreview: LargeFilePreviewView?
     private var pdfThumbnailsVisible = true
-    /// Shown instead of the text view for a file-history table tab.
-    private var fileHistoryView: FileHistoryView?
-    private var fileHistoryScrollPositions: [URL: NSPoint] = [:]
 
     /// Fold identities are pane-local, but survive switching between tabs.
     private var foldedBlocks: [URL: Set<Int>] = [:]
@@ -952,7 +947,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     var diffHeaderIsVisibleForTesting: Bool { !diffHeader.isHidden }
     var sideBySideVisibleForTesting: Bool { sideBySideDiff.map { !$0.isHidden } ?? false }
     var hasSideBySideDiffViewForTesting: Bool { sideBySideDiff != nil }
-    var fileHistoryViewForTesting: FileHistoryView? { fileHistoryView }
     var sideBySideBlockForTesting: Int { sideBySideDiff?.currentBlockForTesting ?? -1 }
     var sideBySideGeometryForTesting: (rows: Int, contentHeight: CGFloat, scrollOffset: CGFloat)? {
         sideBySideDiff?.geometryForTesting
@@ -1204,22 +1198,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         return pdfPreview
     }
 
-    private func ensureFileHistoryView() -> FileHistoryView {
-        if let fileHistoryView { return fileHistoryView }
-        let history = FileHistoryView()
-        history.translatesAutoresizingMaskIntoConstraints = false
-        history.isHidden = true
-        view.addSubview(history)
-        NSLayoutConstraint.activate([
-            history.topAnchor.constraint(equalTo: diffHeader.bottomAnchor),
-            history.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            history.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            history.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-        ])
-        fileHistoryView = history
-        return history
-    }
-
     // MARK: - Find bar
 
     func showFindBar(seed: String? = nil, replacing: Bool = false) {
@@ -1294,56 +1272,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         openURLs.append(url)
         onTabOpened?(url)
         activate(index: openURLs.count - 1)
-    }
-
-    func pathRenamed(from oldBase: URL, to newBase: URL) {
-        saveFindState()
-        let oldPath = oldBase.standardizedFileURL.path
-        let oldPrefix = oldPath.hasSuffix("/") ? oldPath : oldPath + "/"
-        var replacements: [(index: Int, old: URL, new: URL)] = []
-        for (index, url) in openURLs.enumerated() {
-            let path = url.standardizedFileURL.path
-            if path == oldPath {
-                replacements.append((index, url, newBase))
-            } else if path.hasPrefix(oldPrefix) {
-                let suffix = String(path.dropFirst(oldPrefix.count))
-                replacements.append((index, url, newBase.appendingPathComponent(suffix)))
-            }
-        }
-        guard !replacements.isEmpty else { return }
-
-        let activeWasReplaced = replacements.contains { $0.index == activeIndex }
-        if activeWasReplaced { detachFromDocument() }
-        for replacement in replacements {
-            moveState(from: replacement.old, to: replacement.new)
-            onTabClosed?(replacement.old)
-            openURLs[replacement.index] = replacement.new
-            onTabOpened?(replacement.new)
-        }
-        invalidateBlame()
-        if activeWasReplaced, let activeIndex {
-            activate(index: activeIndex)
-        } else {
-            reloadTabs()
-        }
-    }
-
-    func pathDeleted(_ base: URL) {
-        let path = base.standardizedFileURL.path
-        let prefix = path.hasSuffix("/") ? path : path + "/"
-        let matching = openURLs.indices.filter {
-            let candidate = openURLs[$0].standardizedFileURL.path
-            return candidate == path || candidate.hasPrefix(prefix)
-        }
-        for index in matching.reversed() { close(index: index) }
-    }
-
-    private func moveState(from oldURL: URL, to newURL: URL) {
-        if let value = findStates.removeValue(forKey: oldURL) { findStates[newURL] = value }
-        if findBarURL == oldURL { findBarURL = newURL }
-        if let value = selections.removeValue(forKey: oldURL) { selections[newURL] = value }
-        if lineActivatedURLs.remove(oldURL) != nil { lineActivatedURLs.insert(newURL) }
-        if let value = foldedBlocks.removeValue(forKey: oldURL) { foldedBlocks[newURL] = value }
     }
 
     /// Point this pane's layout manager at the (possibly new) storage for `url`.
@@ -1534,21 +1462,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         if !doc.isPDF {
             releasePDFPreview()
         }
-        // Synthetic file-history tabs use a real four-column table. Keep this
-        // check ahead of images/text so only one primary content view is shown.
-        let historyModel = fileHistoryProvider?(url)
-        if fileHistoryView?.tabURL != historyModel?.tabURL { releaseFileHistoryView() }
-        if let historyModel {
-            let history = ensureFileHistoryView()
-            history.configure(historyModel)
-            history.isHidden = false
-            hidePreviews()
-            scrollView.isHidden = true
-            showDiffHeader(for: nil)
-            if let position = fileHistoryScrollPositions.removeValue(forKey: url) {
-                history.scrollPosition = position
-            }
-        } else if let source = doc.previewImage {
+        if let source = doc.previewImage {
             releaseMediaPreview()
             releasePDFPreview()
             releaseMarkdownPreview()
@@ -1663,7 +1577,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             if closedURLs.count > Self.reopenableTabs { closedURLs.removeFirst() }
         }
         selections.removeValue(forKey: url)
-        fileHistoryScrollPositions.removeValue(forKey: url)
         findStates.removeValue(forKey: url)
         lineActivatedURLs.remove(url)
         foldedBlocks.removeValue(forKey: url)
@@ -1679,7 +1592,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             textView.updateCodeBlocks([], resetFolds: false)
             textView.updateJSXTagMatches([])
             hidePreviews()
-            releaseFileHistoryView()
             releaseSideBySideDiff()
             scrollView.isHidden = false
             refreshGitLineChanges()
@@ -1756,7 +1668,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         var urls: [URL] = []
         var activeURL: URL?
         var selections: [URL: NSRange] = [:]
-        var fileHistoryScrollPositions: [URL: NSPoint] = [:]
         var wrapsCode = false
         var isEmpty: Bool { urls.isEmpty }
     }
@@ -1764,13 +1675,8 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     func tabSession() -> TabSession {
         if let url = currentURL { selections[url] = textView.selectedRange() }
         let open = Set(openURLs)
-        var historyPositions = fileHistoryScrollPositions
-        if let history = fileHistoryView, let url = history.tabURL {
-            historyPositions[url] = history.scrollPosition
-        }
         return TabSession(urls: openURLs, activeURL: currentURL,
                           selections: selections.filter { open.contains($0.key) },
-                          fileHistoryScrollPositions: historyPositions.filter { open.contains($0.key) },
                           wrapsCode: wrapsCode)
     }
 
@@ -1787,7 +1693,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             openURLs.append(url)
             closedURLs.removeAll { $0 == url }
             if let selection = session.selections[url] { selections[url] = selection }
-            fileHistoryScrollPositions[url] = session.fileHistoryScrollPositions[url]
             onTabOpened?(url)
         }
         activate(index: session.activeURL.flatMap { openURLs.firstIndex(of: $0) }
@@ -1820,7 +1725,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         saveFindState()
         closed.forEach {
             selections.removeValue(forKey: $0)
-            fileHistoryScrollPositions.removeValue(forKey: $0)
             findStates.removeValue(forKey: $0)
             lineActivatedURLs.remove($0)
             foldedBlocks.removeValue(forKey: $0)
@@ -2033,7 +1937,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         }
         let nonTextViews: [NSView?] = [
             sideBySideDiff, markdownPreview, pdfPreview, largeFilePreview,
-            fileHistoryView, imagePreview, mediaPreview, placeholder,
+            imagePreview, mediaPreview, placeholder,
         ]
         for candidate in nonTextViews {
             if let candidate, !candidate.isHidden, candidate.acceptsFirstResponder,
@@ -2357,11 +2261,9 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         let urls = openURLs
         openURLs.removeAll()
         activeIndex = nil
-        releaseFileHistoryView()
         releaseSideBySideDiff()
         discardGitBaseline()
         selections.removeAll()
-        fileHistoryScrollPositions.removeAll()
         findStates.removeAll()
         restoreFindState(for: nil)
         lineActivatedURLs.removeAll()
@@ -2406,17 +2308,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         sideBySideDiff = nil
     }
 
-    private func releaseFileHistoryView() {
-        guard let history = fileHistoryView else { return }
-        if let url = history.tabURL, openURLs.contains(url) {
-            fileHistoryScrollPositions[url] = history.scrollPosition
-        }
-        history.clear()
-        history.isHidden = true
-        history.removeFromSuperview()
-        fileHistoryView = nil
-    }
-
     private func hidePreviews() {
         releasePlaceholder()
         releasePDFPreview()
@@ -2438,7 +2329,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         if largeFilePreview?.isHidden != false { releaseLargeFilePreview() }
         if pdfPreview?.isHidden != false { releasePDFPreview() }
         if sideBySideDiff?.isHidden != false { releaseSideBySideDiff() }
-        if fileHistoryView?.isHidden != false { releaseFileHistoryView() }
         if findBar.isHidden { findBar.clearHighlights() }
         discardGitBaseline()
     }
@@ -2467,6 +2357,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.selectedTextAttributes = [.backgroundColor: Theme.selection]
         scrollView.backgroundColor = Theme.editorBackground
         findBar.refreshAppearance()
+        findBar.refreshFonts()
         diffHeader.refreshAppearance()
         sideBySideDiff?.refreshAppearance()
         imagePreview?.refreshFonts()
