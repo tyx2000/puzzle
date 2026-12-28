@@ -8,7 +8,9 @@ final class MarkdownPreviewView: FlatView, NSTextViewDelegate {
 
     private let scrollView = NSScrollView()
     private let textView = NSTextView()
-    private var currentSource: String = ""
+    private weak var sourceDocument: Document?
+    private var renderedRevision = -1
+    private var standaloneSource: String?
     private var currentDocumentURL: URL?
 
     override init(frame frameRect: NSRect) {
@@ -68,20 +70,42 @@ final class MarkdownPreviewView: FlatView, NSTextViewDelegate {
         }
     }
 
+    /// Display a read-only Markdown `Document` without copying its full text
+    /// into a duplicate `String` buffer.
+    func show(document: Document) {
+        let rev = document.textRevision
+        let changed = sourceDocument !== document
+            || renderedRevision != rev
+            || currentDocumentURL != document.url
+        sourceDocument = document
+        standaloneSource = nil
+        renderedRevision = rev
+        currentDocumentURL = document.url
+        guard changed else { return }
+        render(source: document.text)
+        scrollView.contentView.scroll(to: .zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
     func show(markdown: String, documentURL: URL) {
-        let changed = currentSource != markdown || currentDocumentURL != documentURL
-        currentSource = markdown
+        let changed = standaloneSource != markdown || currentDocumentURL != documentURL
+        sourceDocument = nil
+        renderedRevision = -1
+        standaloneSource = markdown
         currentDocumentURL = documentURL
         guard changed else { return }
-        render()
+        render(source: markdown)
         scrollView.contentView.scroll(to: .zero)
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
     func clear() {
-        currentSource = ""
+        sourceDocument = nil
+        renderedRevision = -1
+        standaloneSource = nil
         currentDocumentURL = nil
         textView.textStorage?.setAttributedString(NSAttributedString())
+        MarkdownSyntaxTree.releaseTransientMemory()
     }
 
     func refreshFonts() {
@@ -93,13 +117,15 @@ final class MarkdownPreviewView: FlatView, NSTextViewDelegate {
             .underlineStyle: NSUnderlineStyle.single.rawValue,
             .cursor: NSCursor.pointingHand,
         ]
-        if !currentSource.isEmpty { render() }
+        if let source = sourceDocument?.text ?? standaloneSource, !source.isEmpty {
+            render(source: source)
+        }
     }
 
     var renderedTextForTesting: String { textView.string }
 
-    private func render() {
-        let rendered = Self.renderAttributedString(currentSource, documentURL: currentDocumentURL)
+    private func render(source: String) {
+        let rendered = Self.renderAttributedString(source, documentURL: currentDocumentURL)
         textView.textStorage?.setAttributedString(rendered)
         updateReadingInsets()
     }
@@ -137,8 +163,13 @@ final class MarkdownPreviewView: FlatView, NSTextViewDelegate {
             return out
         }
 
-        // Group inline nodes by their parent range for fast lookup.
-        let inlines = tree.inlines
+        // Sort inline nodes once so every block binary-searches its slice in O(log I).
+        let inlines = tree.inlines.sorted {
+            if $0.range.location != $1.range.location {
+                return $0.range.location < $1.range.location
+            }
+            return $0.range.length > $1.range.length
+        }
 
         func appendBlock(_ node: MarkdownNode, indent: CGFloat, inQuote: Bool) {
             switch node.type {
@@ -358,9 +389,6 @@ final class MarkdownPreviewView: FlatView, NSTextViewDelegate {
                                      paragraphStyle: NSParagraphStyle,
                                      documentURL: URL?) -> NSAttributedString {
         guard range.length > 0, NSMaxRange(range) <= ns.length else { return NSAttributedString() }
-        let relevant = allInlines.filter {
-            $0.range.location >= range.location && NSMaxRange($0.range) <= NSMaxRange(range)
-        }
         let result = NSMutableAttributedString()
         let baseAttrs: [NSAttributedString.Key: Any] = [
             .font: baseFont,
@@ -370,14 +398,20 @@ final class MarkdownPreviewView: FlatView, NSTextViewDelegate {
         var cursor = range.location
         let end = NSMaxRange(range)
 
-        // Walk top-level inline nodes; on equal start offset, prefer the outer (longer) node first.
-        let sorted = relevant.sorted {
-            if $0.range.location != $1.range.location {
-                return $0.range.location < $1.range.location
+        // Binary-search the first inline node starting at or after `range.location`.
+        var low = 0
+        var high = allInlines.count
+        while low < high {
+            let mid = (low + high) / 2
+            if allInlines[mid].range.location < range.location {
+                low = mid + 1
+            } else {
+                high = mid
             }
-            return $0.range.length > $1.range.length
         }
-        for node in sorted {
+        for index in low..<allInlines.count {
+            let node = allInlines[index]
+            if node.range.location >= end { break }
             guard node.range.location >= cursor, NSMaxRange(node.range) <= end else { continue }
             if node.range.location > cursor {
                 let gap = ns.substring(with: NSRange(location: cursor, length: node.range.location - cursor))

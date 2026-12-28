@@ -85,7 +85,7 @@ enum SideBySideDiff {
             let line = String(rawLine)
             if line.hasPrefix("@@") {
                 flushChanges()
-                if let start = hunkStart(line) {
+                if let start = DiffHighlighter.hunkStart(line) {
                     oldNext = start.old
                     newNext = start.new
                     inHunk = true
@@ -122,15 +122,6 @@ enum SideBySideDiff {
         }
         flushChanges()
         return rows
-    }
-
-    /// `@@ -12,7 +14,9 @@ func f()` → (12, 14).
-    private static func hunkStart(_ line: String) -> (old: Int, new: Int)? {
-        let parts = line.split(separator: " ")
-        guard parts.count >= 3, parts[1].hasPrefix("-"), parts[2].hasPrefix("+"),
-              let old = Int(parts[1].dropFirst().prefix { $0 != "," }),
-              let new = Int(parts[2].dropFirst().prefix { $0 != "," }) else { return nil }
-        return (old, new)
     }
 
     /// Indices where a run of changed rows begins — what the ↑↓ buttons step

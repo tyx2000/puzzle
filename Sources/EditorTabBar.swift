@@ -11,7 +11,6 @@ final class EditorTabBar: NSView {
     var onCloseRight: ((Int) -> Void)?
     var onCloseAll: (() -> Void)?
 
-
     var paneActive = true { didSet { updateDividerColor() } }
     var showsColumnFocus = false { didSet { updateDividerColor() } }
 
@@ -25,7 +24,6 @@ final class EditorTabBar: NSView {
     private var pills: [TabPillView] = []
     /// 1pt bottom divider matching SidebarViewController.titleSeparator.
     private let bottomDivider = FlatView()
-    private var activeIndex = -1
     /// Fallback until the owning window reports its traffic-light geometry.
     static let defaultRowHeight: CGFloat = 32
     private(set) var rowHeight: CGFloat = EditorTabBar.defaultRowHeight
@@ -77,7 +75,6 @@ final class EditorTabBar: NSView {
         pills.forEach { $0.needsDisplay = true }
     }
 
-    var titlesForTesting: [String] { pills.map(\.titleForTesting) }
     var pillsForTesting: [TabPillView] { pills }
     var tabFramesForTesting: [NSRect] { pills.map(\.frame) }
     var bottomDividerForTesting: FlatView { bottomDivider }
@@ -93,7 +90,6 @@ final class EditorTabBar: NSView {
             addSubview(pill)
             pills.append(pill)
         }
-        activeIndex = active
         for (index, tab) in tabs.enumerated() {
             let pill = pills[index]
             if pill.tabPath != tab.path { pill.resetHover() }
@@ -323,8 +319,7 @@ final class TabPillView: NSView {
             Theme.rowHighlightTint.setFill()
             bounds.fill()
         } else if hoverAlpha > 0.005 {
-            let hoverStrength: CGFloat = Theme.palette.isDark ? 0.075 : 0.055
-            Theme.foreground.withAlphaComponent(hoverStrength * hoverAlpha).setFill()
+            Theme.foreground.withAlphaComponent(0.055 * hoverAlpha).setFill()
             bounds.fill()
         }
     }
@@ -409,15 +404,4 @@ final class TabPillView: NSView {
     @objc private func closeRightAction() { onCloseRight?() }
     @objc private func closeAllAction() { onCloseAll?() }
 
-    static func contextMenuTitlesForTesting(canCloseOthers: Bool,
-                                            canCloseRight: Bool) -> [String] {
-        let pill = TabPillView()
-        pill.canCloseOthers = canCloseOthers
-        pill.canCloseRight = canCloseRight
-        let event = NSEvent.mouseEvent(
-            with: .rightMouseDown, location: .zero, modifierFlags: [],
-            timestamp: 0, windowNumber: 0, context: nil,
-            eventNumber: 0, clickCount: 1, pressure: 1)!
-        return pill.menu(for: event)?.items.map(\.title) ?? []
-    }
 }

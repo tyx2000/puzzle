@@ -235,15 +235,6 @@ final class FileTreeViewController: NSViewController {
     var openRowIndex: Int? { activeURL.flatMap(row(for:)) }
     var openRowTable: NSTableView { outlineView }
 
-    /// Row index currently painted as the active file (nil if none on screen).
-    var activeHighlightedRow: Int? {
-        var found: Int?
-        outlineView.enumerateAvailableRowViews { view, index in
-            if (view as? TreeRowView)?.isActiveFile == true { found = index }
-        }
-        return found
-    }
-    var activeURLForTesting: URL? { activeURL }
     func activeStateForTesting(at row: Int) -> Bool? {
         (outlineView.rowView(atRow: row, makeIfNecessary: true) as? TreeRowView)?.isActiveFile
     }
@@ -272,35 +263,18 @@ final class FileTreeViewController: NSViewController {
 
     // MARK: - Regression-test surface
 
-    var rowPitchForTesting: CGFloat {
-        _ = view
-        return Theme.treeRowHeight() + outlineView.intercellSpacing.height
-    }
     var rowCountForTesting: Int { outlineView.numberOfRows }
     var outlineViewForTesting: NSOutlineView { outlineView }
-    var verticalScrollerForTesting: NSScroller? { outlineView.enclosingScrollView?.verticalScroller }
     func nodeForTesting(at row: Int) -> FileNode? { outlineView.item(atRow: row) as? FileNode }
-    func expandRowForTesting(_ row: Int) {
-        guard let item = outlineView.item(atRow: row) else { return }
-        outlineView.expandItem(item)
-    }
     func toggleRowForTesting(_ row: Int) {
         guard let node = nodeForTesting(at: row), node.isDirectory else { return }
         toggleDirectory(node)
     }
     var pendingExpansionCountForTesting: Int { pendingExpansions.count }
-    func statusColorForTesting(at row: Int) -> NSColor? {
-        guard let node = outlineView.item(atRow: row) as? FileNode else { return nil }
-        return statusColor(for: node)
-    }
-    var automaticallyAdjustsInsetsForTesting: Bool {
-        scrollView?.automaticallyAdjustsContentInsets ?? true
-    }
     var hoverTrackingAreaInstallCountForTesting: Int {
         outlineView.updateTrackingAreas()
         return outlineView.hoverTrackingAreaInstallCountForTesting
     }
-    var hoveredRowForTesting: Int { outlineView.hoveredRow }
     func setHoveredRowForTesting(_ row: Int) { outlineView.setHoveredRowForTesting(row) }
     var hoverTargetRectForTesting: NSRect? { outlineView.hoverTargetRectForTesting }
     var displayedHoverRectForTesting: NSRect? { outlineView.displayedHoverRectForTesting }
@@ -311,12 +285,6 @@ final class FileTreeViewController: NSViewController {
     }
     func advanceHoverForTesting(elapsed: TimeInterval) {
         outlineView.advanceHoverForTesting(elapsed: elapsed)
-    }
-    var firstRowTopInsetInWindowForTesting: CGFloat? {
-        guard outlineView.numberOfRows > 0, let window = view.window else { return nil }
-        outlineView.layoutSubtreeIfNeeded()
-        let rect = outlineView.convert(outlineView.rect(ofRow: 0), to: nil)
-        return window.frame.height - rect.maxY
     }
     func titleColorForTesting(at url: URL) -> NSColor? {
         guard let row = row(for: url) else { return nil }
@@ -403,10 +371,6 @@ final class FileTreeViewController: NSViewController {
         statusColor(for: node) ?? (isIgnored(node) ? Theme.dimText : Theme.foreground)
     }
 
-    func isIgnoredForTesting(at row: Int) -> Bool {
-        guard let node = outlineView.item(atRow: row) as? FileNode else { return false }
-        return isIgnored(node)
-    }
     func titleColorForTesting(at row: Int) -> NSColor? {
         guard let node = outlineView.item(atRow: row) as? FileNode else { return nil }
         return titleColor(for: node)
@@ -657,11 +621,6 @@ extension FileTreeViewController: NSOutlineViewDelegate {
         return (0..<level).map { origin + CGFloat($0) * indent + chevron }
     }
 
-    func chevronCentreForTesting(row: Int) -> CGFloat {
-        outlineView.frameOfCell(atColumn: 0, row: row).minX
-            + FileTreeRowLayout.disclosureX + FileTreeRowLayout.disclosureSize / 2
-    }
-
     func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
         let id = NSUserInterfaceItemIdentifier("tree-row")
         let row = (outlineView.makeView(withIdentifier: id, owner: self) as? TreeRowView)
@@ -784,11 +743,6 @@ final class TreeRowView: FlatRowView {
         for (guide, x) in zip(guides, guideXs) {
             guide.frame = NSRect(x: floor(x), y: 0, width: 1, height: bounds.height)
         }
-    }
-
-    var guideFramesForTesting: [NSRect] {
-        layoutSubtreeIfNeeded()
-        return guides.map(\.frame)
     }
 
     override var isHoverHighlighted: Bool { isHovered }

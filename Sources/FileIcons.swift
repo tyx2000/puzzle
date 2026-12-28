@@ -41,20 +41,6 @@ enum FileIcons {
         resources?.appendingPathComponent("icons")
     }
 
-    /// Point the provider at another resource directory. Regression tests build
-    /// one with Tools/generate-file-icons.py, since the test binary runs outside
-    /// an app bundle.
-    static func useResources(at url: URL?) {
-        resources = url
-        loaded = false
-        manifestStorage = nil
-        lightVariants = []
-        cache.removeAll(keepingCapacity: false)
-        // Must go with the cache it indexes: stale keys would absorb every
-        // eviction and the size cap would stop holding.
-        lastUsed.removeAll(keepingCapacity: false)
-    }
-
     /// The icon name for a file, by whole name first (`package.json`,
     /// `Dockerfile`) and then by extension, longest compound suffix first so
     /// `.d.ts` wins over `.ts`. Falls back to the generic file icon.
@@ -129,6 +115,4 @@ enum FileIcons {
         lastUsed.removeAll(keepingCapacity: false)
     }
 
-    static var cachedImageCountForTesting: Int { cache.count }
-    static var lastUsedCountForTesting: Int { lastUsed.count }
 }

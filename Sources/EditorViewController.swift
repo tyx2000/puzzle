@@ -154,7 +154,6 @@ final class EditorViewController: NSViewController, NSSplitViewDelegate {
     /// Read-only access for the test harnesses.
     var activePaneForTesting: EditorPaneViewController? { pane }
     var panesForTesting: [EditorPaneViewController] { panes }
-    func clickSettingsGearForTesting() { onOpenSettings?() }
 
     // MARK: - The pane
 

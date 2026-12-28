@@ -104,8 +104,6 @@ final class RoundIconButton: FlatView {
         tracking = area
     }
 
-    var trackingOptionsForTesting: NSTrackingArea.Options? { tracking?.options }
-
     override func mouseEntered(with event: NSEvent) {
         hovered = true
         PointerCursor.enter()
@@ -224,7 +222,6 @@ final class RoundIconButton: FlatView {
 
     var isHoveredForTesting: Bool { hovered }
     private(set) var inkForTesting: NSColor?
-    var discForTesting: NSRect { disc }
     func clickForTesting() { onClick?() }
 }
 
@@ -340,9 +337,4 @@ final class SearchNavigatorView: FlatView {
         next.setAccessibilityValue(value)
     }
 
-    var countsForTesting: (current: String, total: String) { (previous.count, next.count) }
-    var buttonsForTesting: [RoundIconButton] { buttons }
-    func clickPreviousForTesting() { previous.clickForTesting() }
-    func clickNextForTesting() { next.clickForTesting() }
-    func clickClearForTesting() { clear?.clickForTesting() }
 }

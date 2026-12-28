@@ -188,11 +188,7 @@ final class SearchInputView: NSView, NSTextFieldDelegate {
     var queryWidthForTesting: CGFloat { field.frame.width }
     var showsClearButtonForTesting: Bool { !clearButton.isHidden }
     var clearHoveredForTesting: Bool { clearButton.isHoveredForTesting }
-    func clickClearForTesting() { clearButton.performClickForTesting() }
     func setClearHoveredForTesting(_ on: Bool) { clearButton.setHoveredForTesting(on) }
-    /// In this view's own coordinates: the button lives inside the trailing
-    /// stack, so its `frame` is relative to that.
-    var clearFrameForTesting: NSRect { clearButton.convert(clearButton.bounds, to: self) }
 
     // MARK: - NSTextFieldDelegate
 
@@ -266,10 +262,6 @@ private final class ClearButton: NSView {
         onClick?()
     }
     var isHoveredForTesting: Bool { hovered }
-    func performClickForTesting() {
-        if hovered { hovered = false; needsDisplay = true }
-        onClick?()
-    }
     func setHoveredForTesting(_ on: Bool) {
         hovered = on
         needsDisplay = true

@@ -20,7 +20,7 @@ enum Theme {
         return NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
     }
     static var rowHighlightTint: NSColor {
-        cursor.withAlphaComponent(palette.isDark ? 0.13 : 0.09)
+        cursor.withAlphaComponent(0.09)
     }
     static func rowHighlightPath(in rects: [NSRect]) -> NSBezierPath {
         let path = NSBezierPath()
@@ -127,10 +127,10 @@ enum Theme {
                 blue: CGFloat(v & 0xff) / 255.0, alpha: alpha)
     }
 
-    /// AppKit's own chrome — menus, text selection, scrollers, sheets — takes
-    /// the palette's side, dark or light, whatever the system is set to.
+    /// AppKit's own chrome — menus, text selection, scrollers, sheets — uses
+    /// light aqua to match Puzzle's light palettes, whatever the system is set to.
     static func applyAppearance() {
-        NSApp?.appearance = NSAppearance(named: palette.isDark ? .darkAqua : .aqua)
+        NSApp?.appearance = NSAppearance(named: .aqua)
     }
 
     // Surfaces
@@ -182,7 +182,6 @@ enum Theme {
     static let foreground = token(\.foreground)
     static let dimText = token(\.dimText)
     static let gutter = token(\.gutter)
-    static let gutterActive = token(\.gutterActive)
     static let cursor = token(\.cursor)
     /// collapsed folder icon
     static let folderClosed = token(\.folderClosed)
@@ -230,19 +229,19 @@ enum Theme {
         return hex(ink.rgb, alpha: ink.alpha)
     }
     static let activeIndentGuide = token { palette in
-        hex(palette.dimText, alpha: palette.isDark ? 0.55 : 0.45)
+        hex(palette.dimText, alpha: 0.45)
     }
     static let foldRangeBadgeFill = token { palette in
         hex(palette.editorBackground).blended(
-            withFraction: palette.isDark ? 0.16 : 0.10,
+            withFraction: 0.10,
             of: hex(palette.cursor)
-        ) ?? (palette.isDark ? hex(0x2B3849) : hex(0xE7EEF6))
+        ) ?? hex(0xE7EEF6)
     }
     static let foldRangeBadgeInk = token { palette in
         hex(palette.dimText).blended(
             withFraction: 0.35,
             of: hex(palette.foreground)
-        ) ?? (palette.isDark ? hex(0xB8CDE3) : hex(0x354C67))
+        ) ?? hex(0x354C67)
     }
 
     // Syntax roles
@@ -453,80 +452,6 @@ enum Theme {
         return frozen
     }
 
-    // MARK: - Rendered Markdown
-
-    /// Prose in a rendered Markdown document is set in the system's text face,
-    /// a step above the editor's size. A monospaced face gives every letter the
-    /// same width — right for code, where columns mean something, and slow to
-    /// read as sentences. Chinese falls back to the system's own CJK face.
-    static func markdownFont() -> NSFont {
-        NSFont.systemFont(ofSize: markdownFontSize())
-    }
-
-    static func markdownFontSize() -> CGFloat {
-        (editorFont().pointSize * 1.15).rounded()
-    }
-
-    /// One line of prose: 1.6 times the type, the leading text wants and code
-    /// does not.
-    static func markdownLineHeight() -> CGFloat {
-        (markdownFontSize() * 1.6).rounded()
-    }
-
-    /// A blank source line is the gap between two blocks, not a line of text:
-    /// three quarters of the type, where a whole row left every paragraph
-    /// floating a full line away from the next.
-    static func markdownBlankLineHeight() -> CGFloat {
-        (markdownFontSize() * 0.75).rounded()
-    }
-
-    /// The column prose is set in, which follows the pane: as wide as the pane
-    /// leaves between margins of 3 em, up to 50 em — about 50 Chinese
-    /// characters a line, 90 or so Latin ones, and room for a line of code —
-    /// and down to 30, the margins giving way before the column does. A fixed
-    /// 40 em left a wide pane mostly empty and squeezed the code blocks.
-    static func markdownColumn() -> MarkdownColumn {
-        let size = markdownFontSize()
-        return MarkdownColumn(minimum: (size * 30).rounded(), maximum: (size * 50).rounded(),
-                              margin: (size * 3).rounded())
-    }
-
-    /// Heading sizes, as multiples of the prose size, H1 to H6. Far enough
-    /// apart that each level reads as its own; H5 and H6 are told apart by
-    /// weight and colour instead.
-    static let markdownHeadingScales: [CGFloat] = [1.75, 1.4, 1.2, 1.05, 1.0, 0.9]
-
-    static func markdownHeadingSize(level: Int) -> CGFloat {
-        let index = max(1, min(6, level)) - 1
-        return (markdownFontSize() * markdownHeadingScales[index]).rounded()
-    }
-
-    /// Space above a heading, beyond the blank line before it, so a heading
-    /// sits nearer the text it heads than the text it ends.
-    static func markdownHeadingSpaceBefore(level: Int) -> CGFloat {
-        let ems: [CGFloat] = [1.0, 0.9, 0.6, 0.5, 0.4, 0.4]
-        return (markdownFontSize() * ems[max(1, min(6, level)) - 1]).rounded()
-    }
-
-    /// How far a list item's text sits in from its container, one step per
-    /// level; the marker hangs in that space, to the left of the text.
-    static func markdownListIndent() -> CGFloat {
-        (markdownFontSize() * 1.6).rounded()
-    }
-
-    /// How far a quote's text sits in from its bar.
-    static func markdownQuoteIndent() -> CGFloat {
-        (markdownFontSize() * 1.0).rounded()
-    }
-
-    /// Room inside a code block's box, around the code: across, and the
-    /// height its fence lines are given above and below.
-    static let markdownCodePaddingX: CGFloat = 12
-    static let markdownCodePaddingY: CGFloat = 8
-
-    /// Space between the top of the pane and a rendered document's first line.
-    static let markdownTopInset: CGFloat = 24
-
     /// Attributes shared by the editor text and the gutter numbers, so both sit
     /// on the same baseline.
     static func textAttributes(color: NSColor) -> [NSAttributedString.Key: Any] {
@@ -635,17 +560,10 @@ class FlatRowView: NSTableRowView {
     var holdsFrameBack = false {
         didSet { if holdsFrameBack != oldValue { needsDisplay = true } }
     }
-    static let frameInset = NSSize.zero
     static func frameRect(in bounds: NSRect) -> NSRect { bounds }
     private var selectionBackground: CALayer?
     private var selectionTint: CALayer?
     private var selectionShapeMask: CAShapeLayer?
-    var isFrameShownForTesting: Bool { selectionBackground.map { !$0.isHidden } ?? false }
-    var frameLineLayerForTesting: CALayer? { selectionBackground }
-    var selectionBackgroundLayerForTesting: CALayer? { selectionBackground }
-    var selectionBackgroundRectForTesting: NSRect? {
-        selectionBackground.flatMap { $0.isHidden ? nil : $0.frame }
-    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -838,20 +756,5 @@ extension NSTextField {
             y = ((targetBaseline + baselineFromTop - height) * 2).rounded() / 2
         }
         return NSRect(x: x, y: y, width: width, height: height)
-    }
-}
-
-/// A column of rendered prose, centred in a pane of any width.
-struct MarkdownColumn: Equatable {
-    let minimum: CGFloat
-    let maximum: CGFloat
-    /// Either side of the column while the pane has room for it.
-    let margin: CGFloat
-
-    /// How far in from each side the column starts in a pane `width` wide,
-    /// never less than `base`, the pane's own margin.
-    func inset(forWidth width: CGFloat, base: CGFloat) -> CGFloat {
-        let column = min(maximum, max(width - margin * 2, min(minimum, width - base * 2)))
-        return max(base, ((width - column) / 2).rounded(.down))
     }
 }

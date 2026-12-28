@@ -344,10 +344,15 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         window?.title = name.map { $0.isEmpty ? "Puzzle" : $0 } ?? "Puzzle"
     }
 
-    var windowTitleForTesting: String { window?.title ?? "" }
-
     func windowWillClose(_ notification: Notification) {
         dismissPaletteAndReleaseQuickOpenIndex()
+        _recentProjectsPanel?.closeImmediately()
+        strandedCheck?.cancel()
+        strandedCheck = nil
+        gitRefreshAfterSave?.cancel()
+        gitRefreshAfterSave = nil
+        invalidateDiffPrefetches()
+        sidebar.prepareForClose()
         gitRepositoryMonitor?.stop()
         gitRepositoryMonitor = nil
         workspaceFileMonitor?.stop()
@@ -368,6 +373,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         sidebar.releaseHiddenPanels()
         editor.releaseTransientMemory()
         DocumentStore.shared.releaseTransientMemory()
+        MarkdownSyntaxTree.releaseTransientMemory()
         // Nothing is drawing file rows while the window is in the Dock.
         FileIcons.releaseTransientMemory()
     }
@@ -485,6 +491,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         // Rebuilt in well under a second the next time ⌘P is used, and on a
         // large checkout it is the biggest thing this window holds.
         dismissPaletteAndReleaseQuickOpenIndex()
+        invalidateDiffPrefetches()
         sidebar.releaseHiddenPanels()
         editor.releaseTransientMemory()
     }
@@ -624,8 +631,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         }
         return true
     }
-
-    var tabSessionProjectsForTesting: Set<URL> { Set(tabSessions.keys) }
 
     private func loadProject(_ url: URL) {
         // Where the repository root is and who commits from it are resolved
@@ -778,9 +783,9 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
     /// Replace any previous diff at `url`, so re-clicking refreshes it.
     private func showDiffContent(_ content: DocumentStore.VirtualContent, at url: URL,
                                  atLastChange: Bool = false) {
-        let document = DocumentStore.shared.setVirtualDocument(
-            url: url, text: content.text, displayName: content.displayName)
-        document.svgDiffSides = content.svgSides
+        _ = DocumentStore.shared.setVirtualDocument(
+            url: url, text: content.text, displayName: content.displayName,
+            svgDiffSides: content.svgSides)
         editor.open(url: url, replacingContent: true, atLastChange: atLastChange)
     }
 
@@ -1020,7 +1025,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         guard let index = items.firstIndex(where: { pathOf($0) == path }) else { return [] }
         return forward ? Array(items[(index + 1)...]) : items[..<index].reversed()
     }
-    var isSteppingPastDiffForTesting: Bool { isSteppingPastDiff }
 
     /// Show how one file changed in a specific commit (History tab).
     func showCommitDiff(commit: GitService.Commit, file: GitService.CommitFile, in directory: URL) {
@@ -1374,8 +1378,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    var syncingForTesting: Set<URL> { showingSync }
-
     /// A fetch moved a remote-tracking branch. The lists that draw remote
     /// branches read again, and so does the ↑ count, which is measured against
     /// one; the branch checked out and the working tree did not move.
@@ -1458,15 +1460,13 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         guard let window else { return }
         recentProjectsPanel.present(over: window)
     }
-    private lazy var recentProjectsPanel: RecentProjectsPanel = {
+    private var _recentProjectsPanel: RecentProjectsPanel?
+    private var recentProjectsPanel: RecentProjectsPanel {
+        if let _recentProjectsPanel { return _recentProjectsPanel }
         let panel = RecentProjectsPanel()
         panel.onOpen = { [weak self] urls in self?.openSelection(urls) }
+        _recentProjectsPanel = panel
         return panel
-    }()
-    var recentProjectsPanelForTesting: RecentProjectsPanel { recentProjectsPanel }
-    /// Open the Recent Projects panel with the test window's focus intact.
-    func showRecentProjectsForTesting() {
-        showRecentProjects(nil)
     }
 
     /// The panel goes away only for a window that holds no projects at all —
@@ -1482,8 +1482,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func toggleProjectTerminal(_ sender: Any?) { editor.toggleTerminal() }
-
-    @objc private func openNewWindow(_ sender: Any?) { (NSApp.delegate as? AppDelegate)?.newWindow(sender) }
 
     @objc private func toggleProjectSearch(_ sender: Any?) {
         guard hasProject else { return }
@@ -1601,10 +1599,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         panel.present(over: window)
     }
 
-    var quickOpenIndexForTesting: [String] { quickOpenIndex }
-    var quickOpenIndexInFlightForTesting: Bool { quickOpenIndexInFlight }
-    var paletteForTesting: PalettePanel? { palette }
-
     private func ensurePalette() -> PalettePanel {
         if let palette { return palette }
         let made = PalettePanel()
@@ -1645,10 +1639,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
                 palette.setItems(self.quickOpenItems(matching: palette.query))
             }
         }
-    }
-
-    func summaryBranchForTesting(for url: URL) -> String? {
-        projectSummaries[url.standardizedFileURL.resolvingSymlinksInPath()]?.branch
     }
 
     /// Re-apply fonts/metrics after settings.json changes.
@@ -1830,14 +1820,6 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         if changed { refreshProjectTabs() }
     }
 
-    /// Hand the window a summary as a sweep would, for a project by URL.
-    func applySummaryForTesting(branch: String, changes: Int, for url: URL) {
-        applySummaries([(url.standardizedFileURL.resolvingSymlinksInPath(),
-                         ProjectSummary(branch: branch, user: "", changes: changes))])
-    }
-    func hasSummaryForTesting(for url: URL) -> Bool {
-        projectSummaries[url.standardizedFileURL.resolvingSymlinksInPath()] != nil
-    }
     /// How many sweeps over the other projects have started.
     private(set) var summarySweepCountForTesting = 0
     /// How many times the project on screen has been asked to re-read Git.

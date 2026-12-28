@@ -1065,19 +1065,6 @@ enum GitService {
         return RemoteResult(ok: true, message: "Remote \(name) saved.")
     }
 
-    static func push(to remoteName: String, in directory: URL) -> RemoteResult {
-        let branch = run(["branch", "--show-current"], in: directory)
-            .out.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !branch.isEmpty else {
-            return RemoteResult(ok: false, message: "Detached HEAD — nothing to push.")
-        }
-        let hasUpstream = aheadCount(in: directory).hasUpstream
-        let args = hasUpstream
-            ? ["push", remoteName, branch]
-            : ["push", "--set-upstream", remoteName, branch]
-        return remote(args, in: directory, verb: "Push", writesRefs: true)
-    }
-
     /// Anything that talks to a server. Local work has no ceiling — a big
     /// commit is slow but always progressing — while a network stall is
     /// indistinguishable from a hang, so those calls get one.
@@ -1172,10 +1159,6 @@ enum GitService {
         }
         return remote(["push", "--set-upstream", target, branch], in: directory,
                       verb: "Push", writesRefs: true)
-    }
-
-    static func fetch(in directory: URL) -> RemoteResult {
-        remote(["fetch", "--all", "--prune"], in: directory, verb: "Fetch", writesRefs: true)
     }
 
     static func pull(in directory: URL) -> RemoteResult {

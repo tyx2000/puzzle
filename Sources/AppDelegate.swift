@@ -114,11 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func restoreSessionForTesting() { restoreSession() }
-    func saveSessionForTesting() { saveSession(orderedWindows) }
-
     private var settingsPrepared = false
-    var settingsPreparedForTesting: Bool { settingsPrepared }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
@@ -161,6 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         source.setEventHandler { [weak self] in
             self?.windows.forEach { $0.releaseTransientMemory() }
             DocumentStore.shared.releaseTransientMemory()
+            MarkdownSyntaxTree.releaseTransientMemory()
             FileIcons.releaseTransientMemory()
         }
         source.resume()
@@ -237,8 +234,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         return handled
     }
-
-    var windowsForTesting: [WorkspaceWindowController] { windows }
 
     /// The window holding this project, whether or not it is the one showing.
     func window(showingProject url: URL) -> WorkspaceWindowController? {

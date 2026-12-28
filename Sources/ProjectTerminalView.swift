@@ -242,35 +242,19 @@ final class ProjectTerminalView: LocalProcessTerminalView {
         let magenta = readable(palette.purple)
         let cyan = readable(palette.cyan)
 
-        if palette.isDark {
-            let black = RGB(palette.panelBackground)
-            let white = fg
-            let brightBlack = readable(palette.dimText, minContrast: 3.0)
-            let brightWhite = fg.blended(toward: RGB(0xffffff), amount: 0.25)
-            func bright(_ c: RGB) -> RGB {
-                c.blended(toward: RGB(0xffffff), amount: 0.18)
-                    .ensuringContrast(targetContrast, against: bg, toward: brightWhite)
-            }
-            return [
-                black, red, green, yellow, blue, magenta, cyan, white,
-                brightBlack, bright(red), bright(green), bright(yellow),
-                bright(blue), bright(magenta), bright(cyan), brightWhite,
-            ].map(\.swiftTermColor)
-        } else {
-            let black = fg
-            let white = dim.ensuringContrast(targetContrast, against: bg, toward: fg)
-            let brightBlack = comment.ensuringContrast(3.5, against: bg, toward: fg)
-            let brightWhite = fg
-            func bright(_ c: RGB) -> RGB {
-                c.blended(toward: fg, amount: 0.14)
-                    .ensuringContrast(targetContrast, against: bg, toward: fg)
-            }
-            return [
-                black, red, green, yellow, blue, magenta, cyan, white,
-                brightBlack, bright(red), bright(green), bright(yellow),
-                bright(blue), bright(magenta), bright(cyan), brightWhite,
-            ].map(\.swiftTermColor)
+        let black = fg
+        let white = dim.ensuringContrast(targetContrast, against: bg, toward: fg)
+        let brightBlack = comment.ensuringContrast(3.5, against: bg, toward: fg)
+        let brightWhite = fg
+        func bright(_ c: RGB) -> RGB {
+            c.blended(toward: fg, amount: 0.14)
+                .ensuringContrast(targetContrast, against: bg, toward: fg)
         }
+        return [
+            black, red, green, yellow, blue, magenta, cyan, white,
+            brightBlack, bright(red), bright(green), bright(yellow),
+            bright(blue), bright(magenta), bright(cyan), brightWhite,
+        ].map(\.swiftTermColor)
     }
 
     private struct RGB {

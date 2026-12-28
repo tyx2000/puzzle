@@ -118,6 +118,8 @@ final class ProjectHistoryViewController: NSViewController {
     private var unpushed: Set<String> = []
     private var expanded: Set<String> = []
     private var files: [String: [GitService.CommitFile]] = [:]
+    private var fileAccessOrder: [String] = []
+    private static let maxCachedCommitFiles = 64
     private var loadingFiles: Set<String> = []
     /// The branch this one was started from, when it can be told.
     private var baseName: String?
@@ -235,6 +237,7 @@ final class ProjectHistoryViewController: NSViewController {
         selectedCommit = nil
         openFile = nil
         files = [:]
+        fileAccessOrder = []
         loadingFiles = []
         baseName = nil
         inherited = []
@@ -292,7 +295,9 @@ final class ProjectHistoryViewController: NSViewController {
                 let listed = Set(log.map(\.shortHash))
                 self.expanded.formIntersection(listed)
                 self.files = self.files.filter { listed.contains($0.key) }
+                self.fileAccessOrder.removeAll { !listed.contains($0) }
                 self.loadingFiles.formIntersection(listed)
+                self.evictCollapsedCommitFiles()
                 self.rebuildRows()
                 self.revealOpenFile()
             }
@@ -353,10 +358,6 @@ final class ProjectHistoryViewController: NSViewController {
     private func refreshEmptyNote() {
         emptyNote.isHidden = state == nil || loading || !rows.isEmpty
     }
-    var showsEmptyNoteForTesting: Bool {
-        _ = view
-        return !emptyNote.isHidden
-    }
 
     private func isUnpushed(_ shortHash: String) -> Bool {
         // `git log` and `rev-list` can abbreviate to different lengths, so
@@ -414,6 +415,7 @@ final class ProjectHistoryViewController: NSViewController {
         if expanded.contains(hash) {
             expanded.remove(hash)
             if pendingOpenFileReveal?.commit == hash { pendingOpenFileReveal = nil }
+            evictCollapsedCommitFiles()
             rebuildRows()
             return
         }
@@ -449,6 +451,7 @@ final class ProjectHistoryViewController: NSViewController {
         let inserted = expanded.insert(hash).inserted
         if inserted { rebuildRows() }
         if files[hash] != nil {
+            touchCommitFiles(hash)
             finishOpenFileReveal()
             return
         }
@@ -462,11 +465,37 @@ final class ProjectHistoryViewController: NSViewController {
                 self.loadingFiles.remove(hash)
                 guard self.commits.contains(where: { $0.shortHash == hash }) else { return }
                 self.files[hash] = found
+                self.touchCommitFiles(hash)
+                self.evictCollapsedCommitFiles()
                 guard self.expanded.contains(hash) else { return }
                 self.rebuildRows()
                 self.finishOpenFileReveal()
             }
         }
+    }
+
+    func releaseTransientMemory() {
+        files = files.filter { expanded.contains($0.key) }
+        fileAccessOrder.removeAll { files[$0] == nil }
+    }
+
+    private func touchCommitFiles(_ hash: String) {
+        fileAccessOrder.removeAll { $0 == hash }
+        fileAccessOrder.append(hash)
+    }
+
+    private func evictCollapsedCommitFiles() {
+        guard files.count > Self.maxCachedCommitFiles else { return }
+        var kept: [String] = []
+        kept.reserveCapacity(fileAccessOrder.count)
+        for hash in fileAccessOrder {
+            if files.count > Self.maxCachedCommitFiles && !expanded.contains(hash) {
+                files.removeValue(forKey: hash)
+            } else if files[hash] != nil {
+                kept.append(hash)
+            }
+        }
+        fileAccessOrder = kept
     }
 
     func refreshFonts() {
@@ -487,103 +516,11 @@ final class ProjectHistoryViewController: NSViewController {
         _ = view
         return table.numberOfRows
     }
-    var commitSubjectsForTesting: [String] {
-        rows.compactMap { if case .commit(let c) = $0 { return c.subject } else { return nil } }
-    }
-    /// The commits drawn with the ↑ that says they are not pushed yet.
-    var unpushedSubjectsForTesting: [String] {
-        rows.compactMap {
-            guard case .commit(let commit) = $0,
-                  isUnpushed(commit.shortHash) else { return nil }
-            return commit.subject
-        }
-    }
-    /// The branch named on the rule, and the commits drawn back under it.
-    var baseNameForTesting: String? {
-        rows.lazy.compactMap { if case .base(let name) = $0 { return name } else { return nil } }
-            .first
-    }
-    var isBaseFoldedForTesting: Bool { isBaseFolded }
     /// A key pressed in the list, and the row the keys have lit.
     func pressKeyForTesting(_ keyCode: UInt16) { table.pressKeyForTesting(keyCode) }
-    var litRowForTesting: Int { table.hoveredRow }
-    func refreshHoverForTesting() { table.refreshHoverState() }
-    static func unfoldAllForTesting() { foldedBranches.removeAll() }
-    var inheritedSubjectsForTesting: [String] {
-        rows.compactMap {
-            guard case .commit(let commit) = $0, inherited.contains(commit.graphID) else {
-                return nil
-            }
-            return commit.subject
-        }
-    }
-    /// Every row as the reader meets it: a commit's subject, a file's path,
-    /// or the rule as `— base`.
-    var rowOutlineForTesting: [String] {
-        rows.map {
-            switch $0 {
-            case .commit(let commit): return commit.subject
-            case .file(let file, _): return file.path
-            case .base(let name): return "— \(name)"
-            }
-        }
-    }
-    var fileRowsForTesting: [String] {
-        rows.compactMap { if case .file(let f, _) = $0 { return f.path } else { return nil } }
-    }
-    /// The subject a row draws, which is what the reader picks it out by.
-    func rowSubjectForTesting(_ row: Int) -> String? {
-        _ = view
-        return (tableView(table, viewFor: nil, row: row) as? GitCommitCell)?.subjectForTesting
-    }
-    /// The cell a row builds, as it is drawn.
-    func rowCellForTesting(_ row: Int) -> GitCommitCell? {
-        _ = view
-        return tableView(table, viewFor: nil, row: row) as? GitCommitCell
-    }
-    func baseCellForTesting(_ row: Int) -> GitBranchBaseCell? {
-        _ = view
-        return tableView(table, viewFor: nil, row: row) as? GitBranchBaseCell
-    }
-    func fileCellForTesting(_ row: Int) -> GitHistoryFileCell? {
-        _ = view
-        table.layoutSubtreeIfNeeded()
-        guard row >= 0, row < table.numberOfRows else { return nil }
-        return table.view(atColumn: 0, row: row, makeIfNecessary: true) as? GitHistoryFileCell
-    }
-    /// How deep the list has read so far.
-    var limitForTesting: Int { limit }
-    /// Put the end of the list in view, the way scrolling to the bottom does.
-    func scrollToEndForTesting() {
-        _ = view
-        table.enclosingScrollView?.layoutSubtreeIfNeeded()
-        table.scrollToEndOfDocument(nil)
-        scrolled()
-    }
-    /// The room a row is given.
-    func rowHeightForTesting(_ row: Int) -> CGFloat {
-        _ = view
-        return tableView(table, heightOfRow: row)
-    }
-    /// A click on a row, through the same path a real one takes.
-    func clickRowForTesting(_ row: Int) { act(on: row) }
-    /// The row as the list draws it, laid out and ready to be rendered.
-    func rowViewForTesting(_ row: Int) -> GitRowView? {
-        _ = view
-        table.layoutSubtreeIfNeeded()
-        guard row >= 0, row < table.numberOfRows else { return nil }
-        return table.rowView(atRow: row, makeIfNecessary: true) as? GitRowView
-    }
     func setHoveredRowForTesting(_ row: Int) {
         _ = view
         table.setHoveredRowForTesting(row)
-    }
-    /// Wait for a load already in flight, the way a test has to.
-    func settleForTesting(timeout: TimeInterval = 5) {
-        let deadline = Date().addingTimeInterval(timeout)
-        while loading || loadAgain || commits.isEmpty, Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-        }
     }
 }
 

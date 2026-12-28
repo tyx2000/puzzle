@@ -149,14 +149,6 @@ final class WelcomeView: FlatView {
     func pathWidthsForTesting() -> [CGFloat] { recentList.pathWidthsForTesting() }
     /// The block everything on the page is laid out in.
     var columnFrameForTesting: NSRect { stack.frame }
-    /// The title's alignment rect, in this view's coordinates. The frame is
-    /// not the same thing — a text field's frame carries a couple of points of
-    /// bearing outside the glyphs, and the stack lines its children up on the
-    /// alignment rect, so comparing frames would always be off by that much.
-    var titleFrameForTesting: NSRect {
-        guard let title = stack.arrangedSubviews.first else { return .zero }
-        return stack.convert(title.alignmentRect(forFrame: title.frame), to: self)
-    }
     func toggleCheckForTesting(at index: Int) { recentList.toggleCheckForTesting(at: index) }
     /// A double click on the row, which is what opens it.
     func openRowForTesting(_ index: Int) { recentList.openRowForTesting(index) }
@@ -237,11 +229,6 @@ final class RecentProjectsListView: NSStackView {
     func toggleCheckForTesting(at index: Int) { row(index)?.toggleCheckForTesting() }
     func openRowForTesting(_ index: Int) { row(index)?.openForTesting() }
     func isRowCheckedForTesting(_ index: Int) -> Bool { row(index)?.isCheckedForTesting ?? false }
-    func removeRowForTesting(_ index: Int) { row(index)?.removeForTesting() }
-    /// Each row's box: the width it was given, and the width it needs.
-    func checkWidthsForTesting() -> [(given: CGFloat, needed: CGFloat)] {
-        arrangedSubviews.compactMap { ($0 as? RecentRowView)?.checkWidthForTesting }
-    }
 }
 
 /// One clickable recent-project row: name + dimmed parent folder.
@@ -360,10 +347,6 @@ private final class RecentRowView: FlatView {
     @objc private func removeTapped() { removeAction() }
 
     var isCheckedForTesting: Bool { check.state == .on }
-    var checkWidthForTesting: (given: CGFloat, needed: CGFloat) {
-        (check.frame.width, check.intrinsicContentSize.width)
-    }
-    func removeForTesting() { removeAction() }
     /// What a double click does.
     func openForTesting() { action() }
     func setChecked(_ isChecked: Bool) { check.state = isChecked ? .on : .off }

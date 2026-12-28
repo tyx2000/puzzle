@@ -193,7 +193,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
            NSColorPanel.sharedColorPanelExists {
             NSColorPanel.shared.orderOut(nil)
         }
-        window?.appearance = NSAppearance(named: Settings.shared.resolvedTheme.isDark ? .darkAqua : .aqua)
+        window?.appearance = NSAppearance(named: .aqua)
 
         switch activeTab {
         case .appearance: buildAppearanceTab()
@@ -736,12 +736,10 @@ private final class ThemeCardButton: NSView {
             .font: NSFont.systemFont(ofSize: 11, weight: isSelected ? .semibold : .medium),
             .foregroundColor: NSColor(srgbHex: palette.foreground),
         ]
-        let size = (title as NSString).size(withAttributes: attrs)
         (title as NSString).draw(
             at: NSPoint(x: sidebarRect.maxX + 8, y: rect.minY + 6),
             withAttributes: attrs
         )
-        _ = size
         NSGraphicsContext.restoreGraphicsState()
 
         // Selection or hover border
@@ -889,7 +887,7 @@ final class FontPresetControl: NSStackView, NSTextFieldDelegate, NSPopoverDelega
         pop.delegate = self
         pop.contentViewController = vc
         pop.contentSize = vc.preferredContentSize
-        pop.appearance = NSAppearance(named: Theme.palette.isDark ? .darkAqua : .aqua)
+        pop.appearance = NSAppearance(named: .aqua)
         pickerVC = vc
         popover = pop
         triggerButton.isMenuOpen = true

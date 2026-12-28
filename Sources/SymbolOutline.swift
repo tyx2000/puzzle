@@ -50,7 +50,7 @@ enum SymbolOutline {
         guard !text.isEmpty,
               let spec = languageSpec,
               let lang = SyntaxHighlighter.definition(for: spec) else { return [] }
-        let bytes = Array(text.utf8)
+        let bytes = SyntaxHighlighter.utf8(text)
         guard bytes.count <= SyntaxHighlighter.maximumBytes,
               let tree = SyntaxHighlighter.parseDetached(bytes, language: lang.language) else {
             return []

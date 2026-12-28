@@ -29,6 +29,7 @@ final class RecentProjectsPanel: NSPanel {
     /// rounded corners and size.
     private let scrim = DialogScrimView()
     private var parentResizeObserver: NSObjectProtocol?
+    private var parentCloseObserver: NSObjectProtocol?
     /// Fading out: still on screen, already gone as far as anything asks.
     private var closing = false
     static let appearDuration: TimeInterval = 0.15
@@ -172,9 +173,7 @@ final class RecentProjectsPanel: NSPanel {
 
     deinit {
         if let recentsObserver { NotificationCenter.default.removeObserver(recentsObserver) }
-        if let parentResizeObserver {
-            NotificationCenter.default.removeObserver(parentResizeObserver)
-        }
+        stopObservingParent()
         stopWatching()
     }
 
@@ -186,6 +185,7 @@ final class RecentProjectsPanel: NSPanel {
     /// dimmed. It fades in, the card growing the last few percent to its size.
     func present(over parent: NSWindow) {
         if closing { finishClosing() }
+        stopObservingParent()
         reload(resetChecks: true)
         center(over: parent)
         if let content = parent.contentView {
@@ -199,6 +199,11 @@ final class RecentProjectsPanel: NSPanel {
             queue: .main) { [weak self, weak parent] _ in
             guard let self, let parent else { return }
             self.center(over: parent)
+        }
+        parentCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: parent,
+            queue: .main) { [weak self] _ in
+            self?.closeImmediately()
         }
         alphaValue = 0
         parent.addChildWindow(self, ordered: .above)
@@ -237,10 +242,7 @@ final class RecentProjectsPanel: NSPanel {
         guard isVisible, !closing else { return }
         closing = true
         stopWatching()
-        if let parentResizeObserver {
-            NotificationCenter.default.removeObserver(parentResizeObserver)
-        }
-        parentResizeObserver = nil
+        stopObservingParent()
         // The keyboard goes back to the window the dialog was over.
         parent?.makeKey()
         NSAnimationContext.runAnimationGroup({ context in
@@ -252,6 +254,24 @@ final class RecentProjectsPanel: NSPanel {
             guard let self, self.closing else { return }
             self.finishClosing()
         })
+    }
+
+    func closeImmediately() {
+        stopWatching()
+        stopObservingParent()
+        guard isVisible || closing || scrim.superview != nil else { return }
+        finishClosing()
+    }
+
+    private func stopObservingParent() {
+        if let parentResizeObserver {
+            NotificationCenter.default.removeObserver(parentResizeObserver)
+        }
+        parentResizeObserver = nil
+        if let parentCloseObserver {
+            NotificationCenter.default.removeObserver(parentCloseObserver)
+        }
+        parentCloseObserver = nil
     }
 
     private func finishClosing() {
@@ -360,24 +380,9 @@ final class RecentProjectsPanel: NSPanel {
         onOpen?(urls)
     }
 
-    var listForTesting: RecentProjectsListView { list }
     var openCheckedEnabledForTesting: Bool { openChecked.isEnabled }
     func openCheckedForTesting() { openCheckedClicked() }
-    var isEmptyNoteShownForTesting: Bool { !empty.isHidden }
-    var clearAllEnabledForTesting: Bool { clearAll.isEnabled }
-    func clearAllForTesting() { clearAll.clickForTesting() }
     var titleForTesting: String { titleLabel.stringValue }
-    /// Where things are in the card, its bottom left corner the origin.
-    var cardForTesting: NSView { card }
-    var titleFrameForTesting: NSRect { titleLabel.frame }
-    var openCheckedFrameForTesting: NSRect { openChecked.frame }
-    var clearAllFrameForTesting: NSRect { clearAll.frame }
-    var listAreaFrameForTesting: NSRect { scroll.frame }
-    var backdropForTesting: NSView { backdrop }
-    var isWatchingForTesting: Bool { eventMonitor != nil }
-    /// The dimming over the window under the dialog, while it is there.
-    var scrimForTesting: NSView? { scrim.superview == nil ? nil : scrim }
-    var isFadingOutForTesting: Bool { closing }
     /// A key, as the app's event stream sees it: whether it went on.
     func pressKeyForTesting(code: UInt16, characters: String) -> Bool {
         guard let event = NSEvent.keyEvent(

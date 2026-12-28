@@ -137,6 +137,7 @@ final class SyntaxHighlighter {
 
     /// Materialised definitions, built on demand and cached by name.
     private static var loaded: [String: LanguageDefinition] = [:]
+    private static let loadedLock = NSLock()
 
     /// The spec for an extension — cheap, touches no grammar.
     static func spec(forExtension ext: String) -> LanguageSpec? {
@@ -165,26 +166,24 @@ final class SyntaxHighlighter {
     /// Load (and cache) the grammar + queries for a spec. Only call this when a
     /// document of that language is actually being highlighted.
     static func definition(for spec: LanguageSpec) -> LanguageDefinition? {
-        if let hit = loaded[spec.name] { return hit }
+        if let hit = loadedLock.withLock({ loaded[spec.name] }) { return hit }
         guard let language = spec.makeLanguage() else { return nil }
         let sources = spec.queryFiles.map { loadQuery($0) }.filter { !$0.isEmpty }
         let def = LanguageDefinition(name: spec.name, language: language,
                                      querySources: sources,
                                      extensions: spec.extensions, display: spec.display)
-        loaded[spec.name] = def
-        return def
+        return loadedLock.withLock {
+            if let existing = loaded[spec.name] { return existing }
+            loaded[spec.name] = def
+            return def
+        }
     }
 
     /// Drop cached query text for languages nothing has open any more.
     static func unloadDefinitions(keeping names: Set<String>) {
-        for key in loaded.keys where !names.contains(key) { loaded.removeValue(forKey: key) }
-    }
-
-    /// Eagerly materialise every language. Only used by tests.
-    static var languages: [LanguageDefinition] { specs.compactMap { definition(for: $0) } }
-
-    static func language(forExtension ext: String) -> LanguageDefinition? {
-        spec(forExtension: ext).flatMap { definition(for: $0) }
+        loadedLock.withLock {
+            for key in loaded.keys where !names.contains(key) { loaded.removeValue(forKey: key) }
+        }
     }
 
     // MARK: Instance
@@ -195,9 +194,6 @@ final class SyntaxHighlighter {
     /// The offsets of `previousBytes`, kept with them: a pass that colours a
     /// part of the text would otherwise map all of it again to find the part.
     private var previousMapper: ByteMapper?
-    private(set) var incrementalParseCount = 0
-    private(set) var fullParseCount = 0
-    private(set) var lastParseDuration: TimeInterval = 0
 
     /// Code longer than this is shown as plain text. Highlighting colours what
     /// an edit changed rather than the whole text, so the limit is what one
@@ -240,7 +236,6 @@ final class SyntaxHighlighter {
         previousTree = tree
         previousBytes = bytes
         previousStorage = storage
-        fullParseCount += 1
     }
 
     func discardUnownedParseTree() {
@@ -295,17 +290,12 @@ final class SyntaxHighlighter {
                 new_end_point: Self.point(in: nextBytes, at: newEnd))
             ts_tree_edit(previousTree, &edit)
             edited = start..<newEnd
-            incrementalParseCount += 1
-        } else {
-            fullParseCount += 1
         }
-        let started = CFAbsoluteTimeGetCurrent()
         let tree = nextBytes.withUnsafeBufferPointer { buffer in
             buffer.baseAddress!.withMemoryRebound(to: CChar.self, capacity: buffer.count) {
                 ts_parser_parse_string(parser, previousTree, $0, UInt32(buffer.count))
             }
         }
-        lastParseDuration = CFAbsoluteTimeGetCurrent() - started
         var changed: [Range<Int>]?
         if let previousTree, let tree, let edited {
             var ranges = [edited]
@@ -437,12 +427,6 @@ final class SyntaxHighlighter {
             }
         } while ts_tree_cursor_goto_next_sibling(&cursor)
         return nil
-    }
-
-    var treeDescriptionForTesting: String? {
-        guard let previousTree, let string = ts_node_string(ts_tree_root_node(previousTree)) else { return nil }
-        defer { TreeSitterAllocator.free(string) }
-        return String(cString: string)
     }
 
     private let parser: OpaquePointer

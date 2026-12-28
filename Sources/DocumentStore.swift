@@ -39,7 +39,6 @@ final class DocumentStore {
 
     /// Whether a buffer is currently held (tests / diagnostics).
     func documentIsCached(_ url: URL) -> Bool { docs[url] != nil }
-    func isRebuildableForTesting(_ url: URL) -> Bool { isRegenerable(url) }
     func cachedDocument(for url: URL) -> Document? { docs[url] }
 
     /// The buffer held for a file, however its URL is spelled. Search builds
@@ -185,6 +184,7 @@ final class DocumentStore {
                                                         ?? Self.diffName(for: url))
                     placeholder.svgDiffSides = content?.svgSides
                     HighlightService.shared.highlight(placeholder)
+                    self.evictIfNeeded(excluding: url)
                     NotificationCenter.default.post(name: Document.didRebuildDiff,
                                                     object: placeholder)
                 }
@@ -224,6 +224,7 @@ final class DocumentStore {
             guard doc.storage.layoutManagers.isEmpty else { continue }
             HighlightService.shared.cancelPending(for: url)
             docs.removeValue(forKey: url)
+            uncoloured.remove(url)
         }
         order = order.filter { docs[$0] != nil }
         let stillNeeded = Set(docs.values.compactMap { $0.languageSpec?.name })
@@ -279,15 +280,19 @@ final class DocumentStore {
     /// can read it back from its URL.
     @discardableResult
     func setVirtualDocument(url: URL, text: String, displayName: String? = nil,
-                            rebuildable: Bool = true) -> Document {
+                            rebuildable: Bool = true,
+                            svgDiffSides: SVGDiffSides? = nil) -> Document {
         if rebuildable { unrebuildable.remove(url) } else { unrebuildable.insert(url) }
         if let existing = docs[url], existing.isVirtual {
             existing.replaceVirtualContent(text, displayName: displayName)
+            existing.svgDiffSides = svgDiffSides
             touch(url)
             HighlightService.shared.highlight(existing)
+            evictIfNeeded(excluding: url)
             return existing
         }
         let doc = Document(virtualURL: url, text: text, displayName: displayName)
+        doc.svgDiffSides = svgDiffSides
         docs[url] = doc
         touch(url)
         HighlightService.shared.highlight(doc)
@@ -298,18 +303,11 @@ final class DocumentStore {
         return doc
     }
 
-    /// Drop a document once no pane has it open, and release any grammar that
-    /// no remaining document needs (parser tables + compiled queries are large).
-    func release(_ url: URL, stillOpen: Bool) {
-        guard !stillOpen else { return }
-        guard owners[url] == nil else { return }
-        releaseUnowned(url)
-    }
-
     private func releaseUnowned(_ url: URL) {
         guard docs[url]?.storage.layoutManagers.isEmpty ?? true else { return }
         HighlightService.shared.cancelPending(for: url)
         docs.removeValue(forKey: url)
+        uncoloured.remove(url)
         order.removeAll { $0 == url }
         unrebuildable.remove(url)
         let stillNeeded = Set(docs.values.compactMap { $0.languageSpec?.name })
@@ -329,6 +327,7 @@ final class DocumentStore {
                   !doc.isVirtual || isRegenerable(url) else { continue }
             HighlightService.shared.cancelPending(for: url)
             docs.removeValue(forKey: url)
+            uncoloured.remove(url)
         }
         order = order.filter { docs[$0] != nil }
         HighlightService.shared.discardParseTrees()

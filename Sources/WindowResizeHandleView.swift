@@ -116,7 +116,6 @@ enum DividerGrip {
             layer.add(fade, forKey: "fade")
         }
 
-        var fadeForTesting: CAAnimation? { layer?.animation(forKey: "fade") }
     }
 }
 
@@ -215,11 +214,8 @@ final class SplitDividerHandleView: NSView, ScrollerCursorRebuilding {
         needsDisplay = true
     }
 
-    var paintedDividerRectForTesting: NSRect { paintedDividerRect }
     var showsLightForTesting: Bool { light.isShown }
     var lightRectForTesting: NSRect { light.frame }
-    var lightFadeForTesting: CAAnimation? { light.fadeForTesting }
-    func refreshLightForTesting() { refreshLight() }
 
     override func resetCursorRects() {
         super.resetCursorRects()

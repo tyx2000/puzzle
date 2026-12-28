@@ -114,10 +114,10 @@ final class ProjectTabCloseButton: NSButton {
 
     var hoverFillColor: NSColor? {
         if isPressed {
-            return Theme.foreground.withAlphaComponent(Theme.palette.isDark ? 0.22 : 0.18)
+            return Theme.foreground.withAlphaComponent(0.18)
         }
         if isHovered {
-            return Theme.foreground.withAlphaComponent(Theme.palette.isDark ? 0.16 : 0.12)
+            return Theme.foreground.withAlphaComponent(0.12)
         }
         return nil
     }
@@ -255,8 +255,7 @@ final class ProjectTabPillView: NSView {
             bounds.fill()
         }
         if hoverAlpha > 0.005 {
-            let hoverStrength: CGFloat = Theme.palette.isDark ? 0.075 : 0.055
-            Theme.foreground.withAlphaComponent(hoverStrength * hoverAlpha).setFill()
+            Theme.foreground.withAlphaComponent(0.055 * hoverAlpha).setFill()
             bounds.fill()
         }
     }
@@ -333,7 +332,6 @@ final class ProjectTabBar: NSView {
     private var items: [Item] = []
     private var active: Int?
     private var tabs: [ProjectTabPillView] = []
-    private var visibleIndices: Set<Int> = []
     private var overflowIndices: [Int] = []
     private let more = NSButton()
     private let popupSurface = GitChangeSurfaceView()
@@ -345,7 +343,6 @@ final class ProjectTabBar: NSView {
     private var overflowRows: [(projectIndex: Int, tab: ProjectTabPillView)] = []
     private var popupPanel: UnfoldingPopoverPanel?
     private var moreTracking: NSTrackingArea?
-    private var popupTracking: NSTrackingArea?
     private var dismissal: DispatchWorkItem?
     private var eventMonitor: Any?
     private var shrinkMoveMonitor: Any?
@@ -391,7 +388,6 @@ final class ProjectTabBar: NSView {
             options: [.mouseEnteredAndExited, .mouseMoved, .activeInActiveApp, .inVisibleRect],
             owner: self, userInfo: nil)
         popupSurface.addTrackingArea(surfaceTracking)
-        popupTracking = surfaceTracking
         refreshAppearance()
     }
 
@@ -506,7 +502,6 @@ final class ProjectTabBar: NSView {
                 remaining -= width
             }
         }
-        visibleIndices = visible
         overflowIndices = items.indices.filter { !visible.contains($0) }
 
         let showsOverflow = !overflowIndices.isEmpty
@@ -801,8 +796,6 @@ final class ProjectTabBar: NSView {
         }
         popupPanel.dismiss()
     }
-
-    func hideList() { dismissList() }
 
     private func closeListImmediately() {
         dismissal?.cancel()

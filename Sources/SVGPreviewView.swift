@@ -21,6 +21,13 @@ final class SVGPreviewView: FlatView {
 
     private var panes: [Pane] = []
     private var pictures: [ImagePreviewView] = []
+    private var titleLabels: [NSTextField] = []
+    private var noteLabels: [NSTextField] = []
+    private var dividers: [FlatView] = []
+    /// The seam between the picture and the source under it, built as a 1pt
+    /// `FlatView` so `SVGPreviewView` keeps `wantsUpdateLayer == true` and
+    /// never allocates a large backing bitmap.
+    private let bottomSeam = FlatView()
 
     /// Space around and between the pictures.
     private static let padding: CGFloat = 12
@@ -29,33 +36,89 @@ final class SVGPreviewView: FlatView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         fillColor = Theme.editorBackground
+        bottomSeam.fillColor = Theme.border
+        addSubview(bottomSeam)
     }
     required init?(coder: NSCoder) { fatalError("not used") }
+
+    private static func makeLabel() -> NSTextField {
+        let label = NSTextField(labelWithString: "")
+        label.font = Theme.uiFont(10.5)
+        label.alignment = .center
+        label.lineBreakMode = .byTruncatingTail
+        label.isHidden = true
+        return label
+    }
 
     func show(_ panes: [Pane]) {
         self.panes = panes
         if pictures.count != panes.count {
             pictures.forEach { $0.removeFromSuperview() }
+            titleLabels.forEach { $0.removeFromSuperview() }
+            noteLabels.forEach { $0.removeFromSuperview() }
+            dividers.forEach { $0.removeFromSuperview() }
             pictures = panes.map { _ in
                 let preview = ImagePreviewView()
                 preview.imagePadding = 4
                 addSubview(preview)
                 return preview
             }
+            titleLabels = panes.map { _ in
+                let label = Self.makeLabel()
+                addSubview(label)
+                return label
+            }
+            noteLabels = panes.map { _ in
+                let label = Self.makeLabel()
+                addSubview(label)
+                return label
+            }
+            dividers = (0..<max(0, panes.count - 1)).map { _ in
+                let line = FlatView()
+                line.fillColor = Theme.border
+                addSubview(line)
+                return line
+            }
         }
-        for (pane, picture) in zip(panes, pictures) {
-            picture.updateVectorImage(pane.image, caption: pane.caption ?? "")
+        for index in panes.indices {
+            let pane = panes[index]
+            pictures[index].updateVectorImage(pane.image, caption: pane.caption ?? "")
+            let titleLabel = titleLabels[index]
+            if let title = pane.title {
+                titleLabel.stringValue = title
+                titleLabel.textColor = Theme.dimText
+                titleLabel.isHidden = false
+            } else {
+                titleLabel.stringValue = ""
+                titleLabel.isHidden = true
+            }
+            let noteLabel = noteLabels[index]
+            if let note = pane.note {
+                noteLabel.stringValue = note
+                noteLabel.textColor = pane.image == nil ? Theme.dimText : Theme.yellow
+                noteLabel.isHidden = false
+            } else {
+                noteLabel.stringValue = ""
+                noteLabel.isHidden = true
+            }
         }
         needsLayout = true
-        needsDisplay = true
     }
 
     func clear() { show([]) }
 
     func refreshFonts() {
         fillColor = Theme.editorBackground
+        bottomSeam.fillColor = Theme.border
+        dividers.forEach { $0.fillColor = Theme.border }
+        let font = Theme.uiFont(10.5)
+        for index in panes.indices {
+            titleLabels[index].font = font
+            titleLabels[index].textColor = Theme.dimText
+            noteLabels[index].font = font
+            noteLabels[index].textColor = panes[index].image == nil ? Theme.dimText : Theme.yellow
+        }
         pictures.forEach { $0.refreshFonts() }
-        needsDisplay = true
     }
 
     /// Render SVG source. Nil when the text does not describe a picture — a
@@ -91,33 +154,23 @@ final class SVGPreviewView: FlatView {
         return image
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        // The seam between the picture and the source under it. The view is
-        // unflipped, so its own bottom edge is the one that meets the text.
-        Theme.border.setFill()
-        NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
-        for (index, pane) in panes.enumerated() {
-            let rect = paneRect(at: index)
-            if index > 0 {
-                Theme.border.setFill()
-                NSRect(x: rect.minX - Self.padding / 2, y: rect.minY,
-                       width: 1, height: rect.height).fill()
-            }
-            if let title = pane.title {
-                drawLabel(title, in: rect, at: rect.maxY - Self.titleHeight, color: Theme.dimText)
-            }
-            if let note = pane.note {
-                drawLabel(note, in: rect, at: rect.minY,
-                          color: pane.image == nil ? Theme.dimText : Theme.yellow)
-            }
-        }
-    }
-
     override func layout() {
         super.layout()
+        bottomSeam.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 1)
         for (index, picture) in pictures.enumerated() {
-            var rect = paneRect(at: index)
+            let fullRect = paneRect(at: index)
+            if index > 0 {
+                dividers[index - 1].frame = NSRect(
+                    x: fullRect.minX - Self.padding / 2, y: fullRect.minY,
+                    width: 1, height: fullRect.height)
+            }
+            titleLabels[index].frame = NSRect(
+                x: fullRect.minX, y: fullRect.maxY - Self.titleHeight,
+                width: fullRect.width, height: Self.titleHeight)
+            noteLabels[index].frame = NSRect(
+                x: fullRect.minX, y: fullRect.minY,
+                width: fullRect.width, height: Self.titleHeight)
+            var rect = fullRect
             let titleSpace = panes[index].title == nil ? 0 : Self.titleHeight + 4
             let noteSpace = panes[index].note == nil ? 0 : Self.titleHeight + 2
             rect.origin.y += noteSpace
@@ -134,20 +187,4 @@ final class SVGPreviewView: FlatView {
                       width: width, height: max(0, bounds.height - 2 * padding))
     }
 
-    private func drawLabel(_ text: String, in rect: NSRect, at y: CGFloat, color: NSColor) {
-        let style = NSMutableParagraphStyle()
-        style.alignment = .center
-        style.lineBreakMode = .byTruncatingTail
-        (text as NSString).draw(in: NSRect(x: rect.minX, y: y, width: rect.width,
-                                           height: Self.titleHeight),
-                                withAttributes: [.font: Theme.uiFont(10.5),
-                                                 .foregroundColor: color,
-                                                 .paragraphStyle: style])
-    }
-
-    var paneCountForTesting: Int { panes.count }
-    var paneTitlesForTesting: [String?] { panes.map(\.title) }
-    var paneCaptionsForTesting: [String?] { panes.map(\.caption) }
-    var paneNotesForTesting: [String?] { panes.map(\.note) }
-    var paneHasImageForTesting: [Bool] { panes.map { $0.image != nil } }
 }

@@ -197,12 +197,13 @@ final class LargeFilePreviewView: FlatView {
                 return
             }
         }
-        let startOffset = min(fileSize, pageStart + Self.chunkSize)
+        let totalSize = fileSize
+        let startOffset = min(totalSize, pageStart + Self.chunkSize)
         let needleLen = UInt64(query.utf8.count)
         infoLabel.stringValue = "Searching…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let foundOffset = Self.scan(url: url, forQuery: query, startingAt: startOffset, endOffset: nil)
-                ?? Self.scan(url: url, forQuery: query, startingAt: 0, endOffset: min(self?.fileSize ?? 0, startOffset + needleLen))
+                ?? Self.scan(url: url, forQuery: query, startingAt: 0, endOffset: min(totalSize, startOffset + needleLen))
             DispatchQueue.main.async {
                 guard let self, self.searchGeneration == gen, self.fileURL == url else { return }
                 if let offset = foundOffset {
@@ -278,7 +279,8 @@ final class LargeFilePreviewView: FlatView {
         let blockSize = 1024 * 1024
         let overlap = max(0, needle.count - 1)
         var offset = startOffset
-        var tail = Data()
+        var buffer = Data(capacity: blockSize + overlap)
+        var tailLength = 0
         do {
             try handle.seek(toOffset: offset)
             while true {
@@ -289,22 +291,42 @@ final class LargeFilePreviewView: FlatView {
                 } else {
                     toRead = blockSize
                 }
-                guard let raw = try handle.read(upToCount: toRead), !raw.isEmpty else { break }
-                // ASCII lowercase in place for fast case-insensitive streaming scan.
-                var lowered = raw
-                lowered.withUnsafeMutableBytes { buf in
-                    guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                    for i in 0..<buf.count {
-                        let b = base[i]
-                        if b >= 65 && b <= 90 { base[i] = b + 32 }
+                let result: (found: UInt64?, readCount: Int) = try autoreleasepool {
+                    guard let raw = try handle.read(upToCount: toRead), !raw.isEmpty else {
+                        return (nil, 0)
                     }
+                    let prefixLen = tailLength
+                    buffer.append(raw)
+                    buffer.withUnsafeMutableBytes { buf in
+                        guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                        for i in prefixLen..<buf.count {
+                            let b = base[i]
+                            if b >= 65 && b <= 90 { base[i] = b + 32 }
+                        }
+                    }
+                    if let range = buffer.range(of: needle) {
+                        return (offset - UInt64(prefixLen) + UInt64(range.lowerBound), raw.count)
+                    }
+                    if overlap > 0 {
+                        let keep = min(overlap, buffer.count)
+                        let drop = buffer.count - keep
+                        if drop > 0 {
+                            buffer.withUnsafeMutableBytes { buf in
+                                guard let base = buf.baseAddress else { return }
+                                memmove(base, base.advanced(by: drop), keep)
+                            }
+                            buffer.count = keep
+                        }
+                        tailLength = keep
+                    } else {
+                        buffer.removeAll(keepingCapacity: true)
+                        tailLength = 0
+                    }
+                    return (nil, raw.count)
                 }
-                let combined = tail + lowered
-                if let range = combined.range(of: needle) {
-                    return offset - UInt64(tail.count) + UInt64(range.lowerBound)
-                }
-                offset += UInt64(raw.count)
-                tail = overlap > 0 ? combined.suffix(overlap) : Data()
+                if let found = result.found { return found }
+                guard result.readCount > 0 else { break }
+                offset += UInt64(result.readCount)
             }
         } catch {
             return nil
@@ -317,7 +339,6 @@ final class LargeFilePreviewView: FlatView {
         return scan(url: url, forQuery: str, startingAt: startOffset, endOffset: nil)
     }
 
-    var currentPageForTesting: UInt64 { currentPage }
     var totalPagesForTesting: UInt64 { totalPages }
     var displayedTextForTesting: String { textView.string }
 }

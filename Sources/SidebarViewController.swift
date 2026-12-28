@@ -207,7 +207,6 @@ final class SidebarViewController: NSViewController {
         }
         return nil
     }
-    func openRowFrameForTesting() -> NSRect? { openRowFrame()?.rect }
 
     func setFileTabHeight(_ height: CGFloat) {
         containerTopConstraint.constant = height
@@ -217,13 +216,6 @@ final class SidebarViewController: NSViewController {
     func setTitlebarLeadingInset(_ inset: CGFloat) {
         projectTabsLeadingConstraint.constant = inset
     }
-    var titlebarLeadingInsetForTesting: CGFloat { projectTabsLeadingConstraint.constant }
-
-    var fileTreeTopInsetForTesting: CGFloat { containerTopConstraint.constant }
-    /// The Git panel, if it has been built.
-    var gitPanelForTesting: GitPanelViewController? { gitController }
-    var searchPanelForTesting: SearchViewController? { searchController }
-    var titleSeparatorForTesting: FlatView { titleSeparator }
 
     /// `nil` when the window has no project left: the panels empty rather than
     /// keep answering for a project that is no longer here.
@@ -343,6 +335,11 @@ final class SidebarViewController: NSViewController {
         mountedControllers.removeAll { $0 === controller }
     }
 
+    func prepareForClose() {
+        searchController?.releaseTransientMemory()
+        projectsPanel.history.releaseTransientMemory()
+    }
+
     /// Drop heavy hidden view trees under memory pressure or when the window is
     /// miniaturized. Reopening a panel recreates it and refreshes its data.
     ///
@@ -351,6 +348,7 @@ final class SidebarViewController: NSViewController {
     /// still running is kept whole until a later release — its lock and its
     /// progress go with it.
     func releaseHiddenPanels() {
+        projectsPanel.history.releaseTransientMemory()
         if visiblePanel != .search, let search = searchController {
             search.releaseTransientMemory()
             unmount(search)
@@ -442,8 +440,6 @@ final class TitleButtonHintCard {
     }
 
     var isVisible: Bool { panel.isVisible }
-    var screenFrame: NSRect { panel.frame }
-    var textForTesting: String { label.text + (label.shortcut.map { "  " + $0 } ?? "") }
 
     /// Centred under `anchor`, in screen coordinates — and kept inside the
     /// window, which W, at the band's end, would otherwise run out of.

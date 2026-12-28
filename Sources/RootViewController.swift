@@ -234,7 +234,6 @@ final class RootViewController: NSViewController {
         })
     }
 
-
     /// Repaint the themed divider after a theme change.
     func refreshAppearance() {
         dividerHandle.dividerThickness = split.splitView.dividerThickness
@@ -279,13 +278,8 @@ final class RootViewController: NSViewController {
         NSLayoutConstraint.Priority(NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - steps)
     }
 
-    func resizeSidebarForTesting(to width: CGFloat) { setSidebarWidth(width) }
     /// The width the panel is kept at, shown or away.
     var sidebarWidth: CGFloat { lastSidebarWidth }
-    var sidebarWidthForTesting: CGFloat { sidebarWidthConstraint.constant }
-    /// The width the panel is laid out at, which a narrow window can hold
-    /// under the one it was given.
-    var sidebarLaidOutWidthForTesting: CGFloat { sidebarHost.view.frame.width }
 
     /// Re-assert the remembered width after switching panels.
     func preserveSidebarWidth() { applyWidth(lastSidebarWidth) }
@@ -688,13 +682,7 @@ final class RootViewController: NSViewController {
 
     // MARK: - Regression-test surface
 
-    var sidebarIsHiddenForTesting: Bool { sidebarHidden }
     var floatViewForTesting: NSView { floatView }
-    var sidebarHostForTesting: NSView { sidebarHost.view }
-    /// The pointer arriving at or leaving the toggle or the float, as their
-    /// tracking areas report it.
-    func setPointerOnToggleForTesting(_ inside: Bool) { sidebarToggle.setHoveredForTesting(inside) }
-    func setPointerOnFloatForTesting(_ inside: Bool) { floatPointerChanged(inside) }
     func showFloatForTesting() { showFloat() }
     func pressEscapeForTesting() -> Bool { dismissFloat() }
     func toggleClickForTesting() { toggleClicked() }

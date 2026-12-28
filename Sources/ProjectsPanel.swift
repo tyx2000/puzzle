@@ -270,10 +270,8 @@ final class ProjectColumnsView: FlatView, ScrollerCursorRebuilding {
     private var dividerDragOffset: CGFloat?
 
     var showsLightForTesting: Bool { light.isShown }
-    var lightFadeForTesting: CAAnimation? { light.fadeForTesting }
     var lightRectForTesting: NSRect { light.frame }
     var bandForTesting: NSRect { band }
-    func refreshLightForTesting() { refreshLight() }
 
     /// The line itself at radius 0, the band that answers to a drag above it.
     private func dividerRect(radius: CGFloat) -> NSRect {
@@ -369,28 +367,6 @@ final class ProjectColumnsView: FlatView, ScrollerCursorRebuilding {
             mouseDragged(with: next)
         }
         return true
-    }
-
-    /// A double-click let go where it went down, scripted in this view's own
-    /// points.
-    @discardableResult
-    func doubleClickForTesting(at point: NSPoint) -> Bool {
-        beginDividerDrag(at: point, clicks: 2)
-    }
-
-    /// A whole press, scripted in this view's own points.
-    @discardableResult
-    func pressForTesting(at point: NSPoint, draggingTo end: NSPoint) -> Bool {
-        let events = [NSEvent.EventType.leftMouseDragged, .leftMouseUp].map {
-            NSEvent.mouseEvent(with: $0, location: convert(end, to: nil),
-                               modifierFlags: [], timestamp: 0, windowNumber: 0,
-                               context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
-        }
-        var index = 0
-        return trackDivider(from: point) {
-            defer { index += 1 }
-            return index < events.count ? events[index] : nil
-        }
     }
 
     /// Put the line at `along` — points from the leading edge, or from the top
@@ -772,7 +748,5 @@ final class ProjectsPanelViewController: NSViewController {
 
     var columnsForTesting: ProjectColumnsView { columns }
     var gitColumnForTesting: ProjectColumnsView { gitColumn }
-    func dragGitDividerForTesting(to y: CGFloat) { gitColumn.moveDivider(to: y) }
     var dividerFractionForTesting: CGFloat { dividerFraction }
-    func dragDividerForTesting(to x: CGFloat) { columns.moveDivider(to: x) }
 }

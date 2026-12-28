@@ -48,12 +48,6 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
         return changeMarkRects.contains { $0.rect.contains(point) }
     }
 
-    /// How many times the gutter has drawn, for a test to tell a join that
-    /// followed the panel frame by frame from one drawn only at the ends.
-    private(set) var drawsForTesting = 0
-
-    /// What the last draw joined: the shape's bounds, and its colour.
-    private(set) var changeLinkForTesting: (bounds: NSRect, colour: NSColor)?
     /// Gutter columns, outer edge inward:
     ///
     ///     [ divider reach ][ ribbon ][ gap ][ clickable line numbers ]
@@ -127,7 +121,7 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
     )
     private var hoverNeedsRealignment = true
     private(set) var pointingHandForTesting = false
-    private var cachedCodeBlocks: [CodeBlock] = []
+    private var cachedCodeBlocksRevision = -1
     private var foldableByLine: [Int: CodeBlock] = [:]
     /// Line count for rulers with no document index behind them (the history
     /// pane), rebuilt only when the text changes.
@@ -203,8 +197,7 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
 
     private var highestLineNumber: Int {
         guard let textView else { return 1 }
-        let diff = textView.diffLineNumbers
-        if !diff.isEmpty { return diff.compactMap { $0 }.max() ?? 1 }
+        if !textView.diffLineNumbers.isEmpty { return textView.highestDiffLineNumber }
         if let index = lineIndexProvider?() { return index.lineCount }
         let content = textView.string as NSString
         if let cached = cachedLineCount, cached.length == content.length { return cached.lines }
@@ -329,7 +322,6 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
               let layoutManager = textView.layoutManager,
               let container = textView.textContainer else { return }
 
-        drawsForTesting += 1
         Theme.editorBackground.setFill()
         bounds.fill()
         let previousNumberRows = numberRows
@@ -337,7 +329,6 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
         numberRows.removeAll(keepingCapacity: true)
         changeMarkRects.removeAll(keepingCapacity: true)
         changeMarkBars.removeAll(keepingCapacity: true)
-        drawnLineNumbersForTesting.removeAll(keepingCapacity: true)
 
         let content = textView.string as NSString
         let inset = textView.textContainerInset.height
@@ -371,12 +362,11 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
         // Where the caret's line is drawn in this pass, for its badge.
         var caretRow: (y: CGFloat, height: CGFloat)?
 
-
         let diffNumbers = textView.diffLineNumbers
-        if cachedCodeBlocks != textView.codeBlocks {
-            cachedCodeBlocks = textView.codeBlocks
+        if cachedCodeBlocksRevision != textView.codeBlocksRevision {
+            cachedCodeBlocksRevision = textView.codeBlocksRevision
             foldableByLine.removeAll(keepingCapacity: true)
-            for block in cachedCodeBlocks {
+            for block in textView.codeBlocks {
                 if let previous = foldableByLine[block.openerLineStart],
                    previous.endLocation >= block.endLocation { continue }
                 foldableByLine[block.openerLineStart] = block
@@ -429,7 +419,6 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
                 shown = lineNo <= diffNumbers.count ? diffNumbers[lineNo - 1] : nil
             }
             if let shown {
-                self.drawnLineNumbersForTesting.append(shown)
                 let value = "\(shown)" as NSString
                 if lineNo == caretLine { caretRow = (y, fragRect.height) }
                 let attributes = normal
@@ -547,7 +536,6 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
     /// panel's left edge, top and bottom — wherever the panel opened, below
     /// the lines or above them.
     private func drawChangeLink() {
-        changeLinkForTesting = nil
         guard let change = linkedChange, let panel = linkedPanel, panel.isVisible,
               let window else {
             lastLink = nil
@@ -590,7 +578,6 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
         let colour = hue.withAlphaComponent(Self.changeLinkAlpha * panel.alphaValue)
         colour.setFill()
         path.fill()
-        changeLinkForTesting = (path.bounds, colour)
     }
 
     /// What the last draw put under the caret's line number, and the band
@@ -598,29 +585,8 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
     /// bitmap.
     private(set) var drawnActiveMarkForTesting: NSRect?
     private(set) var drawnHoverMarkForTesting: NSRect?
-    private(set) var drawnLineNumbersForTesting: [Int] = []
-    var hoveredLineNumberForTesting: Int? { hoveredNumber?.line }
-    var foldableNumberLinesForTesting: [Int] {
-        numberRows.filter { $0.blockIdentity != nil }.map(\.line)
-    }
-    func numberHitRectForTesting(at line: Int) -> NSRect? {
-        numberRows.first { $0.line == line }?.hitRect
-    }
     private var displayedHoverPill: NSRect? { hoveredNumber?.pill }
-    var displayedHoverMarkForTesting: NSRect? { displayedHoverPill }
     var isHoverMarkMovingForTesting: Bool { false }
-
-    func clickNumberForTesting(at line: Int) -> Bool {
-        guard let row = numberRows.first(where: { $0.line == line }), row.blockIdentity != nil,
-              let window,
-              let event = NSEvent.mouseEvent(
-                with: .leftMouseDown,
-                location: convert(NSPoint(x: row.hitRect.midX, y: row.hitRect.midY), to: nil),
-                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { return false }
-        mouseDown(with: event)
-        return true
-    }
 
     /// The badge behind the caret's line number: round the digits, right
     /// aligned with them so it does not shift as the caret moves between lines
@@ -629,27 +595,6 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
         let width = max(ceil(textWidth), 6)
         return NSRect(x: box.maxX - width, y: box.minY, width: width, height: box.height)
             .insetBy(dx: -5, dy: -3)
-    }
-
-    var clientViewVisibleRectForTesting: NSRect { textView?.visibleRect ?? .zero }
-    var changeMarkTargetsForTesting: [NSRect] { changeMarkRects.map(\.rect) }
-    var changeMarkBarsForTesting: [NSRect] { changeMarkBars }
-    /// A click on the change's mark — on its row as last drawn, as a click
-    /// would land, or a stand-in row when it has not been drawn.
-    func clickChangeForTesting(at line: Int) -> Bool {
-        guard let change = GitLineChanges.change(at: line, in: gitChanges) else { return false }
-        // Through the click itself when the mark is on screen.
-        if let row = changeMarkRects.first(where: { $0.change == change })?.rect,
-           let window,
-           let click = NSEvent.mouseEvent(
-            with: .leftMouseDown, location: convert(NSPoint(x: row.midX, y: row.midY), to: nil),
-            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
-            eventNumber: 0, clickCount: 1, pressure: 1) {
-            mouseDown(with: click)
-            return true
-        }
-        onChangeClicked?(change, NSRect(x: 0, y: 0, width: ruleThickness, height: 20))
-        return true
     }
 
     /// Every row of a change as last drawn, as one rectangle: the panel opens
@@ -665,11 +610,4 @@ final class LineNumberRulerView: NSRulerView, PointerHoverRefreshing {
     /// index changes with every edit, and a copy taken at open time would
     /// number the lines as they were before the user started typing.
     var lineIndexProvider: (() -> LineIndex?)?
-
-    private func newlineCount(_ s: NSString, upTo location: Int) -> Int {
-        guard location > 0 else { return 0 }
-        var count = 0
-        for i in 0..<location where s.character(at: i) == 10 { count += 1 }
-        return count
-    }
 }

@@ -101,10 +101,33 @@ enum SidebarCellDrawing {
         return ((baseline - metrics.baselineOffset) * 2).rounded() / 2
     }
 
+    private static var paragraphStyles: [Int: NSParagraphStyle] = [:]
+    private static let paragraphStyleLock = NSLock()
+    private static let badgeImageCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 128
+        return cache
+    }()
+
+    private static func paragraphStyle(lineBreak: NSLineBreakMode,
+                                       alignment: NSTextAlignment) -> NSParagraphStyle {
+        let key = (Int(lineBreak.rawValue) << 8) ^ alignment.rawValue
+        return paragraphStyleLock.withLock {
+            if let hit = paragraphStyles[key] { return hit }
+            let style = NSMutableParagraphStyle()
+            style.lineBreakMode = lineBreak
+            style.alignment = alignment
+            let frozen = style.copy() as! NSParagraphStyle
+            paragraphStyles[key] = frozen
+            return frozen
+        }
+    }
+
     static func invalidateCaches() {
         fontMetricsLock.lock()
         fontMetricsCache.removeAll()
         fontMetricsLock.unlock()
+        badgeImageCache.removeAllObjects()
     }
 
     static func baselineOffset(for font: NSFont) -> CGFloat {
@@ -135,9 +158,7 @@ enum SidebarCellDrawing {
         guard rect.width > 0, rect.height > 0, !string.isEmpty else { return }
         let font = Theme.validatedFont(rawFont)
         guard Theme.isNonNullFont(font) else { return }
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = lineBreak
-        paragraph.alignment = alignment
+        let paragraph = paragraphStyle(lineBreak: lineBreak, alignment: alignment)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: color,
@@ -279,9 +300,15 @@ enum SidebarCellDrawing {
         static func image(_ value: String, labelFont: NSFont,
                           background: NSColor, foreground: NSColor) -> NSImage? {
             guard !value.isEmpty else { return nil }
+            let bgKey = colorKey(background)
+            let fgKey = colorKey(foreground)
+            let cacheKey = "\(value)|\(labelFont.fontName)|\(labelFont.pointSize)|\(bgKey)|\(fgKey)" as NSString
+            if let cached = SidebarCellDrawing.badgeImageCache.object(forKey: cacheKey) {
+                return cached
+            }
             let size = size(value, labelFont: labelFont)
             let badgeFont = font(for: labelFont)
-            return NSImage(size: size, flipped: true) { rect in
+            let rendered = NSImage(size: size, flipped: true) { rect in
                 background.setFill()
                 NSBezierPath(roundedRect: rect, xRadius: rect.height / 2,
                              yRadius: rect.height / 2).fill()
@@ -303,6 +330,17 @@ enum SidebarCellDrawing {
                 text.draw(at: origin, withAttributes: attributes)
                 return true
             }
+            SidebarCellDrawing.badgeImageCache.setObject(rendered, forKey: cacheKey)
+            return rendered
+        }
+
+        private static func colorKey(_ color: NSColor) -> String {
+            guard let srgb = color.usingColorSpace(.sRGB) else { return color.description }
+            let r = Int((srgb.redComponent * 255).rounded())
+            let g = Int((srgb.greenComponent * 255).rounded())
+            let b = Int((srgb.blueComponent * 255).rounded())
+            let a = Int((srgb.alphaComponent * 255).rounded())
+            return "\(r),\(g),\(b),\(a)"
         }
     }
 
@@ -425,14 +463,6 @@ enum SidebarCellDrawing {
         cache.countLimit = 256
         return cache
     }()
-
-    /// Whether drawing the same symbol in the same colour twice reuses the
-    /// first tinted copy.
-    static func tintedImageIsReusedForTesting(_ image: NSImage, _ tint: NSColor,
-                                              size: NSSize) -> Bool {
-        let first = tinted(image, tint, size: size)
-        return tinted(image, tint, size: size) === first
-    }
 
     /// Draw a primary name at its natural width and let the dim secondary path
     /// consume (and truncate inside) whatever horizontal space remains.

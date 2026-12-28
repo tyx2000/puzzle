@@ -27,7 +27,10 @@ enum DefinitionNavigator {
     ]
 
     static func resolve(text: String, sourceURL: URL, projectRoot: URL,
-                        utf16Location: Int) -> Destination? {
+                        utf16Location: Int,
+                        cancellation: CancellationToken? = nil,
+                        maxCrossFileCandidates: Int = Int.max) -> Destination? {
+        guard cancellation?.isCancelled != true else { return nil }
         let source = text as NSString
         guard source.length > 0 else { return nil }
         let location = min(max(0, utf16Location), source.length - 1)
@@ -46,8 +49,10 @@ enum DefinitionNavigator {
             return Destination(url: sourceURL, utf16Location: range.location)
         }
 
+        guard cancellation?.isCancelled != true, maxCrossFileCandidates > 0 else { return nil }
         let sourceDirectory = sourceURL.deletingLastPathComponent().standardizedFileURL
-        let candidates = projectSourceFiles(in: projectRoot).sorted { lhs, rhs in
+        let standardizedSource = sourceURL.standardizedFileURL
+        let candidates = projectSourceFiles(in: projectRoot, cancellation: cancellation).sorted { lhs, rhs in
             let lhsSameDirectory = lhs.deletingLastPathComponent().standardizedFileURL == sourceDirectory
             let rhsSameDirectory = rhs.deletingLastPathComponent().standardizedFileURL == sourceDirectory
             if lhsSameDirectory != rhsSameDirectory { return lhsSameDirectory }
@@ -56,14 +61,20 @@ enum DefinitionNavigator {
             if lhsSameExtension != rhsSameExtension { return lhsSameExtension }
             return lhs.path.localizedStandardCompare(rhs.path) == .orderedAscending
         }
-        for candidate in candidates where candidate.standardizedFileURL != sourceURL.standardizedFileURL {
-            guard let values = try? candidate.resourceValues(forKeys: [.fileSizeKey]),
-                  (values.fileSize ?? 0) <= 2 * 1024 * 1024,
-                  let candidateText = try? String(contentsOf: candidate, encoding: .utf8),
-                  let range = bestDeclaration(using: matcher, in: candidateText, near: nil) else {
-                continue
+        var scanned = 0
+        for candidate in candidates where candidate.standardizedFileURL != standardizedSource {
+            if cancellation?.isCancelled == true || scanned >= maxCrossFileCandidates { return nil }
+            scanned += 1
+            let hit: Destination? = autoreleasepool {
+                guard let values = try? candidate.resourceValues(forKeys: [.fileSizeKey]),
+                      (values.fileSize ?? 0) <= 2 * 1024 * 1024,
+                      let candidateText = try? String(contentsOf: candidate, encoding: .utf8),
+                      let range = bestDeclaration(using: matcher, in: candidateText, near: nil) else {
+                    return nil
+                }
+                return Destination(url: candidate, utf16Location: range.location)
             }
-            return Destination(url: candidate, utf16Location: range.location)
+            if let hit { return hit }
         }
         return nil
     }
@@ -311,23 +322,35 @@ enum DefinitionNavigator {
             ?? matches.min { abs($0.location - location) < abs($1.location - location) }
     }
 
-    private static func projectSourceFiles(in root: URL) -> [URL] {
+    private static func projectSourceFiles(
+        in root: URL, cancellation: CancellationToken? = nil
+    ) -> [URL] {
         guard let enumerator = FileManager.default.enumerator(
             at: root, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
             options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [] }
+        let requestedRoot = root.standardizedFileURL
+        let resolvedRootPrefix = requestedRoot.resolvingSymlinksInPath().path + "/"
         var result: [URL] = []
-        while let url = enumerator.nextObject() as? URL, result.count < 20_000 {
-            let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
-            if values?.isDirectory == true {
-                if skippedDirectories.contains(url.lastPathComponent)
-                    || url.lastPathComponent.hasSuffix(".noindex") {
-                    enumerator.skipDescendants()
+        while result.count < 20_000 {
+            if cancellation?.isCancelled == true { return [] }
+            let keepGoing: Bool = autoreleasepool {
+                guard let url = enumerator.nextObject() as? URL else { return false }
+                let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
+                if values?.isDirectory == true {
+                    if skippedDirectories.contains(url.lastPathComponent)
+                        || url.lastPathComponent.hasSuffix(".noindex") {
+                        enumerator.skipDescendants()
+                    }
+                    return true
                 }
-                continue
+                if sourceExtensions.contains(url.pathExtension.lowercased()) {
+                    result.append(preservingRootSpelling(
+                        of: url, requestedRoot: requestedRoot,
+                        resolvedRootPrefix: resolvedRootPrefix))
+                }
+                return true
             }
-            if sourceExtensions.contains(url.pathExtension.lowercased()) {
-                result.append(preservingRootSpelling(of: url, root: root))
-            }
+            if !keepGoing { break }
         }
         return result
     }
@@ -336,12 +359,12 @@ enum DefinitionNavigator {
     /// for a symlinked project root). Keep destinations in the spelling used by
     /// the editor so Command-click activates an existing tab instead of opening
     /// a duplicate URL for the same file.
-    private static func preservingRootSpelling(of url: URL, root: URL) -> URL {
-        let requestedRoot = root.standardizedFileURL
-        let resolvedRoot = requestedRoot.resolvingSymlinksInPath()
+    private static func preservingRootSpelling(
+        of url: URL, requestedRoot: URL, resolvedRootPrefix: String
+    ) -> URL {
         let resolvedURL = url.standardizedFileURL.resolvingSymlinksInPath()
-        guard resolvedURL.path.hasPrefix(resolvedRoot.path + "/") else { return url }
-        let relative = String(resolvedURL.path.dropFirst(resolvedRoot.path.count + 1))
+        guard resolvedURL.path.hasPrefix(resolvedRootPrefix) else { return url }
+        let relative = String(resolvedURL.path.dropFirst(resolvedRootPrefix.count))
         return requestedRoot.appendingPathComponent(relative)
     }
 

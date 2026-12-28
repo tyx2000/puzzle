@@ -183,10 +183,7 @@ final class GitChangePopoverController: NSViewController {
         return size
     }
 
-    var contentForTesting: String { textView.string }
     var textViewForTesting: NSTextView { textView }
-    var scrollViewForTesting: NSScrollView { scroll }
-    var revertButtonForTesting: NSButton { revert }
 }
 
 /// The diff's surface: a step lighter than the code it is laid over, an edge
@@ -673,8 +670,6 @@ final class PointerButton: NSButton {
         addTrackingArea(area)
         tracking = area
     }
-
-    var trackingOptionsForTesting: NSTrackingArea.Options? { tracking?.options }
 
     override func resetCursorRects() {
         if isEnabled { addCursorRect(bounds, cursor: .pointingHand) }

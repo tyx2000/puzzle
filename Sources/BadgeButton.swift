@@ -173,7 +173,6 @@ final class BadgeButton: NSView {
         return true
     }
     var isHoveredForTesting: Bool { hovered }
-    var isLitForTesting: Bool { isLit }
     func setHoveredForTesting(_ on: Bool) {
         hovered = on
         needsDisplay = true

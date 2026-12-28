@@ -92,13 +92,13 @@ struct LineIndex {
         }
         var removeEnd = first
         while removeEnd < starts.count, starts[removeEnd] <= oldEnd { removeEnd += 1 }
-        var rebuilt = Array(starts[..<first])
 
         // Newlines inside the replacement, in the text as it stands now.
+        var inserted: [Int] = []
         let scanStart = min(editedRange.location, text.length)
         let scanEnd = min(newEnd, text.length)
         if scanStart < scanEnd {
-            let chunk = 4096
+            let chunk = min(4096, scanEnd - scanStart)
             var buffer = [unichar](repeating: 0, count: chunk)
             var offset = scanStart
             while offset < scanEnd {
@@ -108,17 +108,20 @@ struct LineIndex {
                                        range: NSRange(location: offset, length: count))
                 }
                 for index in 0..<count where buffer[index] == 0x0A {
-                    rebuilt.append(offset + index + 1)
+                    inserted.append(offset + index + 1)
                 }
                 offset += count
             }
         }
 
-        // Everything after the edit keeps its line, at a shifted offset.
-        if removeEnd < starts.count {
-            rebuilt.append(contentsOf: starts[removeEnd...].map { $0 + delta })
+        // Replace only the affected span and shift surviving offsets in place.
+        starts.replaceSubrange(first..<removeEnd, with: inserted)
+        if delta != 0 {
+            let tailStart = first + inserted.count
+            for i in tailStart..<starts.count {
+                starts[i] += delta
+            }
         }
-        starts = rebuilt
         length = text.length
     }
 

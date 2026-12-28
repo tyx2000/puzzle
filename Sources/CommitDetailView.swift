@@ -258,7 +258,7 @@ final class CommitDetailView: NSView, NSViewToolTipOwner {
     override func draw(_ dirtyRect: NSRect) {
         Theme.raisedSurface.setFill()
         bounds.fill()
-        let stripe = Theme.foreground.withAlphaComponent(Theme.palette.isDark ? 0.035 : 0.025)
+        let stripe = Theme.foreground.withAlphaComponent(0.025)
         for (index, line) in lines.enumerated() {
             if !index.isMultiple(of: 2) {
                 stripe.setFill()
@@ -268,13 +268,13 @@ final class CommitDetailView: NSView, NSViewToolTipOwner {
             let isPressed = pressedLabelIndex == index
             let isHovered = hoveredLabelIndex == index
             if isCopied {
-                Theme.cursor.withAlphaComponent(Theme.palette.isDark ? 0.22 : 0.16).setFill()
+                Theme.cursor.withAlphaComponent(0.16).setFill()
                 Theme.rowHighlightPath(in: line.labelHit).fill()
             } else if isPressed {
-                Theme.foreground.withAlphaComponent(Theme.palette.isDark ? 0.20 : 0.16).setFill()
+                Theme.foreground.withAlphaComponent(0.16).setFill()
                 Theme.rowHighlightPath(in: line.labelHit).fill()
             } else if isHovered {
-                Theme.foreground.withAlphaComponent(Theme.palette.isDark ? 0.14 : 0.10).setFill()
+                Theme.foreground.withAlphaComponent(0.10).setFill()
                 Theme.rowHighlightPath(in: line.labelHit).fill()
             }
             let baseline = SidebarCellDrawing.centeredBaseline(for: Theme.uiFont(11), in: line.name)

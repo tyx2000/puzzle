@@ -9,9 +9,6 @@ struct ThemePalette {
     let id: String
     /// What the settings file says of it, beside the id.
     let summary: String
-    /// Dark palettes ask AppKit's own chrome — menus, selection, sheets — to
-    /// be dark too; light ones ask for light.
-    let isDark: Bool
 
     // Surfaces
     let editorBackground: UInt32
@@ -34,7 +31,6 @@ struct ThemePalette {
     let foreground: UInt32
     let dimText: UInt32
     let gutter: UInt32
-    let gutterActive: UInt32
     let cursor: UInt32
     let folderClosed: UInt32
 
@@ -81,8 +77,6 @@ struct ThemePalette {
 
     let syntax: SyntaxColors
 
-    private var customDivider: UInt32? = nil
-
     // The active pair's line
     /// The two hues the line between a matched pair runs through, from its
     /// opening end to its closing one: two of the palette's own, its accent
@@ -107,7 +101,7 @@ struct ThemePalette {
     /// still read as apart, but the line is not looked at. `border` keeps its
     /// strength for outlines, where it is the edge of a thing to press.
     var divider: UInt32 {
-        customDivider ?? mixed(border, into: panelBackground, keeping: Self.dividerStrength)
+        mixed(border, into: panelBackground, keeping: Self.dividerStrength)
     }
     /// How much of its contrast with the panel a divider keeps.
     static let dividerStrength = 0.35
@@ -169,13 +163,13 @@ extension ThemePalette {
     /// grey panel. Primer's hues are deepened where they fell short of the
     /// light palettes' contrast.
     static let githubLight = ThemePalette(
-        id: "github-light", summary: "light, a white editor, high contrast", isDark: false,
+        id: "github-light", summary: "light, a white editor, high contrast",
         editorBackground: 0xffffff, panelBackground: 0xf6f8fa, barBackground: 0xf6f8fa,
         scrollerKnob: 0xc5cbd2, scrollerSlot: 0xeef1f4, border: 0xd8dee4,
         selection: 0xc8e1ff, lineHighlight: 0xf3f5f7, activeTab: 0xffffff,
         selectedControl: 0xe6eaef, selectedControlText: 0x1f2328, inactiveTab: 0xf6f8fa,
         hover: 0xeaeef2, stripedRow: 0xfafbfc, activeRow: 0xddf4ff, foreground: 0x1f2328,
-        dimText: 0x656d76, gutter: 0x8c959f, gutterActive: 0x1f2328, cursor: 0x0969da,
+        dimText: 0x656d76, gutter: 0x8c959f, cursor: 0x0969da,
         folderClosed: 0x656d76, inputBackground: 0xffffff, inputBorder: 0xd0d7de,
         inputBorderFocused: 0x0969da, toggleActiveBackground: 0xe6eaef, diffAddedText: 0x1a7f37,
         diffRemovedText: 0xcf222e, raisedSurface: 0xffffff, raisedEdge: 0xd0d7de,
@@ -187,13 +181,13 @@ extension ThemePalette {
 
     /// Paper Light pairs a near-white paper tone with muted interface accents.
     static let paperLight = ThemePalette(
-        id: "paper-light", summary: "light, near-white paper, muted accents — the default", isDark: false,
+        id: "paper-light", summary: "light, near-white paper, muted accents — the default",
         editorBackground: 0xfaf9f5, panelBackground: 0xf3f2ee, barBackground: 0xf5f4f0,
         scrollerKnob: 0xa9aaa6, scrollerSlot: 0xeeede7, border: 0xcecec6,
         selection: 0xdee9ed, lineHighlight: 0xf5f4ef, activeTab: 0xfaf9f5,
         selectedControl: 0xe6eae7, selectedControlText: 0x34383d, inactiveTab: 0xf5f4f0,
         hover: 0xedefeb, stripedRow: 0xf6f5f1, activeRow: 0xe6ebe9, foreground: 0x34383d,
-        dimText: 0x5a6265, gutter: 0x5f6768, gutterActive: 0x425d70, cursor: 0x406786,
+        dimText: 0x5a6265, gutter: 0x5f6768, cursor: 0x406786,
         folderClosed: 0x5e6668, inputBackground: 0xfcfbf7, inputBorder: 0xc9cac5,
         inputBorderFocused: 0x406786, toggleActiveBackground: 0xe6eae7, diffAddedText: 0x2d6346,
         diffRemovedText: 0x943d4a, raisedSurface: 0xfcfbf7, raisedEdge: 0xcbccc4,
@@ -223,13 +217,13 @@ extension ThemePalette {
     private static func inkPalette(id: String, summary: String,
                                    editor: UInt32, panel: UInt32, stripe: UInt32) -> ThemePalette {
         ThemePalette(
-            id: id, summary: summary, isDark: false,
+            id: id, summary: summary,
             editorBackground: editor, panelBackground: panel, barBackground: panel,
             scrollerKnob: 0xaca99d, scrollerSlot: 0xe8e6dc, border: 0xd8d5c8,
             selection: 0xe4ecf5, lineHighlight: 0xf0eee6, activeTab: editor,
             selectedControl: 0xe8e6dc, selectedControlText: 0x1b365d, inactiveTab: panel,
             hover: 0xeae8de, stripedRow: stripe, activeRow: 0xe8e6dc, foreground: 0x3a3a37,
-            dimText: 0x504e49, gutter: 0x696861, gutterActive: 0x1b365d, cursor: 0x1b365d,
+            dimText: 0x504e49, gutter: 0x696861, cursor: 0x1b365d,
             folderClosed: 0x504e49, inputBackground: editor, inputBorder: 0xd8d5c8,
             inputBorderFocused: 0x1b365d, toggleActiveBackground: 0xe8e6dc, diffAddedText: 0x3f5947,
             diffRemovedText: 0x973b38, raisedSurface: editor, raisedEdge: 0xd8d5c8,

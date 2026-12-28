@@ -180,10 +180,6 @@ final class ProjectChangesViewController: NSViewController {
     private func refreshEmptyNote() {
         emptyNote.isHidden = directory == nil || !entries.isEmpty
     }
-    var showsEmptyNoteForTesting: Bool {
-        _ = view
-        return !emptyNote.isHidden
-    }
 
     /// Put away what was typed for the project leaving, and bring back what
     /// was typed for the one arriving.
@@ -351,77 +347,14 @@ final class ProjectChangesViewController: NSViewController {
 
     // MARK: - Regression-test surface
 
-    var entriesForTesting: [GitService.Status.Entry] { entries }
-    var commitBarForTesting: ProjectCommitBar {
-        _ = view
-        return commitBar
-    }
-    var isBusyForTesting: Bool { operation != nil }
-    /// The cell of a row as it stands in the list — the one the pointer is
-    /// over, not a fresh copy of it.
-    func cellForTesting(_ row: Int) -> GitChangeCell? {
-        _ = view
-        table.layoutSubtreeIfNeeded()
-        guard row >= 0, row < table.numberOfRows else { return nil }
-        return table.view(atColumn: 0, row: row, makeIfNecessary: true) as? GitChangeCell
-    }
-    var hoveredRowForTesting: Int {
-        _ = view
-        return table.hoveredRow
-    }
-    /// A click at a point in a row's cell, delivered to the list, where a
-    /// real one in a key window arrives.
-    func clickListForTesting(atCell row: Int, point: NSPoint) {
-        guard let cell = cellForTesting(row), let window = view.window,
-              let event = NSEvent.mouseEvent(
-                with: .leftMouseDown, location: cell.convert(point, to: nil), modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { return }
-        // The list tracks the button until it comes up.
-        if let up = NSEvent.mouseEvent(
-            with: .leftMouseUp, location: event.locationInWindow, modifierFlags: [],
-            timestamp: event.timestamp, windowNumber: window.windowNumber,
-            context: nil, eventNumber: 0, clickCount: 1, pressure: 0) {
-            NSApp.postEvent(up, atStart: false)
-        }
-        table.mouseDown(with: event)
-        _ = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true)
-    }
     func setHoveredRowForTesting(_ row: Int) {
         _ = view
         table.layoutSubtreeIfNeeded()
         table.setHoveredRowForTesting(row)
     }
-    /// Where the commit line starts, measured from the window's top like the
-    /// first row below.
-    var commitBarTopInsetInWindowForTesting: CGFloat? {
-        _ = view
-        guard let window = view.window else { return nil }
-        let rect = commitBar.convert(commitBar.bounds, to: nil)
-        return window.frame.height - rect.maxY
-    }
     var rowCountForTesting: Int {
         _ = view
         return table.numberOfRows
-    }
-    /// Where the first row starts, measured from the window's top, so it can
-    /// be held level with the tree in the column beside it.
-    var firstRowTopInsetInWindowForTesting: CGFloat? {
-        _ = view
-        guard table.numberOfRows > 0, let window = view.window else { return nil }
-        table.layoutSubtreeIfNeeded()
-        let rect = table.convert(table.rect(ofRow: 0), to: nil)
-        return window.frame.height - rect.maxY
-    }
-    /// The name a row draws, which is what the reader picks it out by.
-    func rowNameForTesting(_ row: Int) -> String? {
-        _ = view
-        return (tableView(table, viewFor: nil, row: row) as? GitChangeCell)?.nameForTesting
-    }
-    /// A click on a row, through the same path a real one takes.
-    func clickRowForTesting(_ row: Int) {
-        guard let directory, entries.indices.contains(row) else { return }
-        onOpenDiff?(entries[row], directory)
     }
 }
 
@@ -551,9 +484,6 @@ final class ProjectCommitBar: NSView {
 
     var actionDividerForTesting: NSView { actionDivider }
     var messageBoxFrameForTesting: NSRect { box.frame }
-    var messageBoxForTesting: NSView { box }
-    var progressFrameForTesting: NSRect { progress.frame }
-    var clipsProgressForTesting: Bool { clipsToBounds && progress.clipsToBounds }
 }
 
 /// The editable part of the strip, up to the divider before Commit.
@@ -694,12 +624,6 @@ final class CommitLineField: NSTextField, NSTextFieldDelegate {
     }
 
     var drawsPlaceholderForTesting: Bool { showsPlaceholder }
-    /// Where the field editor sits, and the line the text is set on, both in
-    /// the field's coordinates — nil when nobody is typing.
-    var editorLineForTesting: (editor: NSRect, line: NSRect)? {
-        guard let editor = currentEditor(), let cell else { return nil }
-        return (editor.convert(editor.bounds, to: self), cell.titleRect(forBounds: bounds))
-    }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard currentEditor() != nil, let shortcut = CommitShortcut(event) else {

@@ -165,11 +165,6 @@ final class DiffHeaderView: FlatView {
     // MARK: - Regression-test surface
 
     var pathForTesting: String { folder.isEmpty ? name : "\(folder)/\(name)" }
-    var modeForTesting: Mode { mode }
-    var buttonFramesForTesting: [NSRect] { [modeButton.frame] }
-    var modeLabelForTesting: String? { modeButton.toolTip }
-    func toggleModeForTesting() { onToggleMode?() }
-    var summaryForTesting: String { summary }
 }
 
 /// A borderless icon button that shows a rounded hover background, so the strip

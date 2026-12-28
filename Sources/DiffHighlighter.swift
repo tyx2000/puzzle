@@ -63,6 +63,10 @@ enum DiffHighlighter {
         applyWithLineNumbers(to: storage).bands
     }
 
+    /// Threshold above which diff lines omit per-line `.kern` attributes to
+    /// avoid fracturing `NSTextStorage` into tens of thousands of runs.
+    static let maxMarkerKernLength = 512 * 1024
+
     /// Paint a whole diff buffer and build its file line-number mapping in a
     /// single pass over the text storage.
     static func applyWithLineNumbers(to storage: NSTextStorage)
@@ -76,6 +80,10 @@ enum DiffHighlighter {
         let wholeFile = firstChar == 0x2B || firstChar == 0x2D
             || firstChar == 0x20 || firstChar == 0x5C
         let gap = markerGap
+        // Adding `.kern` to every line in huge diffs fragments `NSTextStorage`
+        // into ~100K separate attribute runs; skip `.kern` consistently on all
+        // body lines (`+`, `-`, ` `) past 512 KB so columns stay aligned.
+        let applyMarkerKern = length <= Self.maxMarkerKernLength
         let addedColor = Theme.diffAddedText
         let removedColor = Theme.diffRemovedText
         let hunkColor = Theme.blue
@@ -132,8 +140,10 @@ enum DiffHighlighter {
             if wholeFile {
                 if c0 == 0x2B { // "+"
                     storage.addAttribute(.foregroundColor, value: addedColor, range: lineRange)
-                    storage.addAttribute(.kern, value: gap,
-                                         range: NSRange(location: loc, length: 1))
+                    if applyMarkerKern {
+                        storage.addAttribute(.kern, value: gap,
+                                             range: NSRange(location: loc, length: 1))
+                    }
                     bands.append((lineRange, addedBg))
                     addedRun.append(lineRange)
                     if inHunk {
@@ -145,8 +155,10 @@ enum DiffHighlighter {
                 } else if c0 == 0x2D { // "-"
                     if !addedRun.isEmpty { flushWordRun() }
                     storage.addAttribute(.foregroundColor, value: removedColor, range: lineRange)
-                    storage.addAttribute(.kern, value: gap,
-                                         range: NSRange(location: loc, length: 1))
+                    if applyMarkerKern {
+                        storage.addAttribute(.kern, value: gap,
+                                             range: NSRange(location: loc, length: 1))
+                    }
                     bands.append((lineRange, removedBg))
                     removedRun.append(lineRange)
                     if inHunk {
@@ -157,8 +169,10 @@ enum DiffHighlighter {
                     }
                 } else if c0 == 0x20 { // " "
                     if !removedRun.isEmpty || !addedRun.isEmpty { flushWordRun() }
-                    storage.addAttribute(.kern, value: gap,
-                                         range: NSRange(location: loc, length: 1))
+                    if applyMarkerKern {
+                        storage.addAttribute(.kern, value: gap,
+                                             range: NSRange(location: loc, length: 1))
+                    }
                     if inHunk {
                         numbers.append(newNext)
                         newNext += 1
@@ -195,19 +209,23 @@ enum DiffHighlighter {
                 switch kind {
                 case .added:
                     storage.addAttribute(.foregroundColor, value: addedColor, range: lineRange)
-                    storage.addAttribute(.kern, value: gap,
-                                         range: NSRange(location: loc, length: 1))
+                    if applyMarkerKern {
+                        storage.addAttribute(.kern, value: gap,
+                                             range: NSRange(location: loc, length: 1))
+                    }
                     bands.append((lineRange, addedBg))
                     addedRun.append(lineRange)
                 case .removed:
                     if !addedRun.isEmpty { flushWordRun() }
                     storage.addAttribute(.foregroundColor, value: removedColor, range: lineRange)
-                    storage.addAttribute(.kern, value: gap,
-                                         range: NSRange(location: loc, length: 1))
+                    if applyMarkerKern {
+                        storage.addAttribute(.kern, value: gap,
+                                             range: NSRange(location: loc, length: 1))
+                    }
                     bands.append((lineRange, removedBg))
                     removedRun.append(lineRange)
                 case .context:
-                    if c0 == 0x20 || c0 == 0x2B || c0 == 0x2D {
+                    if applyMarkerKern, c0 == 0x20 || c0 == 0x2B || c0 == 0x2D {
                         storage.addAttribute(.kern, value: gap,
                                              range: NSRange(location: loc, length: 1))
                     }
@@ -398,66 +416,6 @@ enum DiffHighlighter {
         return spans
     }
 
-    /// Map every line of a unified diff to the file line number it stands for:
-    /// context and added lines carry their number in the new file, removed lines
-    /// the number they had in the old one. Headers, and the "\ No newline"
-    /// marker, belong to no file line and stay blank in the gutter.
-    ///
-    /// The result is indexed by zero-based buffer line, so the gutter can look a
-    /// line up directly instead of counting hunks itself.
-    static func lineNumbers(in text: String) -> [Int?] {
-        var contiguous = text
-        contiguous.makeContiguousUTF8()
-        return contiguous.utf8.withContiguousStorageIfAvailable { buffer in
-            var numbers: [Int?] = []
-            // A whole file's body is one hunk from the first line of both sides.
-            var inHunk = isWholeFileBody(contiguous)
-            var oldNext = inHunk ? 1 : 0
-            var newNext = inHunk ? 1 : 0
-            let count = buffer.count
-            var i = 0
-            while true {
-                var lineEnd = i
-                while lineEnd < count && buffer[lineEnd] != 0x0A { lineEnd += 1 }
-                if lineEnd - i >= 2 && buffer[i] == 0x40 && buffer[i + 1] == 0x40 {
-                    let line = String(decoding: buffer[i..<lineEnd], as: UTF8.self)
-                    if let start = hunkStart(line) {
-                        oldNext = start.old
-                        newNext = start.new
-                        inHunk = true
-                    } else {
-                        inHunk = false
-                    }
-                    numbers.append(nil)
-                } else if !inHunk || i == lineEnd {
-                    inHunk = false
-                    numbers.append(nil)
-                } else {
-                    switch buffer[i] {
-                    case 0x2B: // "+"
-                        numbers.append(newNext)
-                        newNext += 1
-                    case 0x2D: // "-"
-                        numbers.append(oldNext)
-                        oldNext += 1
-                    case 0x20: // " "
-                        numbers.append(newNext)
-                        newNext += 1
-                        oldNext += 1
-                    case 0x5C: // "\"
-                        numbers.append(nil)
-                    default:   // next file's header — the hunk is over
-                        inHunk = false
-                        numbers.append(nil)
-                    }
-                }
-                if lineEnd == count { break }
-                i = lineEnd + 1
-            }
-            return numbers
-        } ?? []
-    }
-
     // MARK: - A whole file
 
     /// A diff tab shows the whole file. Git is asked for every line as context,
@@ -544,7 +502,7 @@ enum DiffHighlighter {
     }
 
     /// First old/new line of a hunk header, e.g. `@@ -12,7 +14,9 @@ func f()`.
-    private static func hunkStart(_ line: String) -> (old: Int, new: Int)? {
+    static func hunkStart(_ line: String) -> (old: Int, new: Int)? {
         let parts = line.split(separator: " ")
         guard parts.count >= 3,
               parts[1].hasPrefix("-"), parts[2].hasPrefix("+"),

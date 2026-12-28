@@ -76,6 +76,10 @@ final class SearchViewController: NSViewController {
     /// walk into it.
     private let staleRow = NSObject()
 
+    deinit {
+        cancelSearch()
+    }
+
     func setDirectory(_ url: URL?) {
         guard directory != url else { return }
         directory = url
@@ -420,39 +424,6 @@ final class SearchViewController: NSViewController {
         placeholderLabel.isHidden = placeholderLabel.stringValue.isEmpty
     }
 
-    var outlineForTesting: SearchOutlineView { outline }
-    var groupsForTesting: [FileGroup] { groups }
-    /// A search is waiting out its debounce or running.
-    var isSearchingForTesting: Bool { searchWork != nil }
-    /// What stops the query in hand, from the moment it is asked for.
-    var queryTokenForTesting: CancellationToken? { searchToken }
-    var summaryForTesting: String { summaryLabel.stringValue }
-    var offersUndoForTesting: Bool { !undoReplaceButton.isHidden }
-    func replaceAllForTesting() { replaceEverything() }
-    func replaceForTesting(_ group: FileGroup) { replaceAll(in: group) }
-    func replaceForTesting(_ hit: Hit, in group: FileGroup) { replace(hit: hit, in: group) }
-    func undoReplaceForTesting() { undoLastReplace() }
-    func previewReplacementForTesting(_ hit: Hit) -> String? { previewReplacement(for: hit) }
-    var isReplaceVisibleForTesting: Bool { !replaceRow.isHidden }
-    func setReplacementForTesting(_ text: String) {
-        replaceField.stringValue = text
-        replacementChanged()
-    }
-    func setOptionsForTesting(_ options: SearchOptions) {
-        searchField.setOptions(options)
-    }
-
-    var placeholderTextForTesting: String {
-        placeholderLabel.isHidden ? "" : placeholderLabel.stringValue
-    }
-    /// Whether the hint is drawn over the results list rather than under it.
-    var placeholderIsOverResultsForTesting: Bool {
-        guard let siblings = placeholderLabel.superview?.subviews,
-              let hint = siblings.firstIndex(of: placeholderLabel),
-              let list = siblings.firstIndex(where: { $0 is NSScrollView }) else { return false }
-        return hint > list
-    }
-
     func refreshFonts() {
         (view as? FlatView)?.fillColor = Theme.panelBackground
         outline.backgroundColor = Theme.panelBackground
@@ -474,6 +445,9 @@ final class SearchViewController: NSViewController {
         cancelSearch()
         groups.removeAll()
         hitRowCache.removeAll()
+        lastReplace.removeAll()
+        replaceReport = nil
+        undoReplaceButton.isHidden = true
         if isViewLoaded { outline.reloadData() }
     }
 
@@ -601,8 +575,6 @@ final class SearchViewController: NSViewController {
     /// has ripgrep, which means one of the two goes untested wherever the suite
     /// runs. The regression suite sets this to exercise both.
     static var forcedBackendForTesting: Backend?
-
-    static var installedRipgrepPathForTesting: String? { ripgrepPath }
 
     static func search(query: String, in directory: URL,
                        options: SearchOptions = SearchOptions(),
@@ -958,7 +930,6 @@ extension SearchViewController: NSOutlineViewDataSource {
         return children.indices.contains(index) ? children[index] : staleRow
     }
 
-
     func outlineView(_ ov: NSOutlineView, isItemExpandable item: Any) -> Bool {
         (item as? FileGroup) != nil
     }
@@ -1128,7 +1099,6 @@ class SearchActionCell: DrawnSidebarCell, RowHoverAware {
     }
 
     var actionRectForTesting: NSRect { actionRect }
-    func setActionLitForTesting(_ lit: Bool) { setActionLit(lit) }
 }
 
 private final class SearchGroupCell: SearchActionCell {
@@ -1308,9 +1278,6 @@ final class SearchHitCell: SearchActionCell {
         drawAction()
     }
 
-    var contentForTesting: NSAttributedString { content }
-    func highlightBoxForTesting(width: CGFloat) -> NSRect? { highlightBox(width: width) }
-
     /// Where the matched run sits horizontally. Measured through TextKit because
     /// the line carries tab stops for the gutter, so a substring width would be
     /// wrong.
@@ -1336,27 +1303,6 @@ final class SearchHitCell: SearchActionCell {
         guard glyphs.length > 0 else { return nil }
         let rect = manager.boundingRect(forGlyphRange: glyphs, in: container)
         return rect.width > 0 ? rect : nil
-    }
-}
-
-/// Proves the highlight is painted, not attached to the glyphs: a background
-/// attribute would put the colour inside `content` instead.
-struct SearchHitCellProbe {
-    var fillsRowHeightForTesting: Bool {
-        let cell = SearchHitCell()
-        cell.frame = NSRect(x: 0, y: 0, width: 320, height: 40)
-        cell.configure(hit: SearchViewController.Hit(
-            line: 12, preview: "let value = compute()", matchRange: NSRange(location: 4, length: 5)))
-        var attributed = false
-        cell.contentForTesting.enumerateAttribute(
-            .backgroundColor,
-            in: NSRange(location: 0, length: cell.contentForTesting.length)
-        ) { value, _, _ in
-            if value != nil { attributed = true }
-        }
-        guard !attributed else { return false }
-        guard let box = cell.highlightBoxForTesting(width: 316) else { return false }
-        return box.width > 0
     }
 }
 

@@ -24,11 +24,8 @@ final class HighlightService {
 
     /// Seconds after the last highlight pass before a language's retained parse
     /// tree and UTF-8 source copy are released.
-    static var parseTreeIdleTimeout: TimeInterval = 45
+    static var parseTreeIdleTimeout: TimeInterval = 15
 
-    /// Markdown is restyled whole on every pass, so it keeps the limit all
-    /// highlighting had while every pass coloured the whole document.
-    static let markdownMaximumBytes = 500_000
     /// From this length a document's first parse runs on another thread: it
     /// costs a few tens of milliseconds by now, past what a frame can spare.
     static let detachedParseLength = 256 * 1024
@@ -38,9 +35,6 @@ final class HighlightService {
     /// Between one pass and the next while a document is still being
     /// coloured: long enough that the run loop sleeps, and so draws, between.
     static let passInterval: TimeInterval = 0.008
-
-    private(set) var passCountForTesting = 0
-    private(set) var lastPaintedForTesting: [NSRange] = []
 
     private func highlighter(for lang: LanguageDefinition) -> SyntaxHighlighter? {
         if let hit = cache[lang.name] { return hit }
@@ -135,8 +129,6 @@ final class HighlightService {
         doc.noteSyntaxTree(built: true, restored: bracketTreeRequests.remove(doc.url) != nil)
 
         let ranges = rangesToPaint(doc)
-        passCountForTesting += 1
-        lastPaintedForTesting = ranges
         if !ranges.isEmpty {
             Self.apply(hl.colours(in: ranges), over: ranges, to: storage)
             ranges.forEach { doc.markHighlighted($0) }
@@ -301,8 +293,6 @@ final class HighlightService {
         }
     }
 
-    func isParsingDetachedForTesting(_ url: URL) -> Bool { detachedParses[url] != nil }
-
     /// The bracket pair beside `caret` in `doc` as its syntax tree has it.
     /// Nil when the text is to be scanned instead. If the current text was
     /// already parsed, rebuild a missing tree on demand before pairing it:
@@ -369,48 +359,6 @@ final class HighlightService {
                 next += 1
             }
             if location < end { want(plain, from: location, to: end) }
-        }
-        guard !changes.isEmpty else { return }
-        storage.beginEditing()
-        for change in changes {
-            storage.setAttributes(change.attributes as? [NSAttributedString.Key: Any],
-                                  range: change.range)
-        }
-        storage.endEditing()
-    }
-
-    func parseCountsForTesting(language: String) -> (full: Int, incremental: Int)? {
-        cache[language].map { ($0.fullParseCount, $0.incrementalParseCount) }
-    }
-
-    /// Make `storage`'s attributes `painted`'s, setting only the runs that
-    /// differ — so TextKit lays out again only where something changed.
-    ///
-    /// Compared through Core Foundation: bridging each run's attributes into
-    /// a Swift dictionary, and back into one to compare, cost more than the
-    /// painting did.
-    static func copyAttributes(from painted: NSAttributedString, to storage: NSTextStorage) {
-        let length = storage.length
-        guard painted.length == length else { return }
-        let wantedText = painted as CFAttributedString
-        let currentText = storage as CFAttributedString
-        var changes: [(range: NSRange, attributes: CFDictionary)] = []
-        var location = 0
-        while location < length {
-            var wantedRun = CFRange(), currentRun = CFRange()
-            let wanted = CFAttributedStringGetAttributes(wantedText, location, &wantedRun)
-            let current = CFAttributedStringGetAttributes(currentText, location, &currentRun)
-            let end = min(wantedRun.location + wantedRun.length,
-                          currentRun.location + currentRun.length)
-            if let wanted, !(current.map { CFEqual(wanted, $0) } ?? false) {
-                if let last = changes.last, NSMaxRange(last.range) == location,
-                   CFEqual(last.attributes, wanted) {
-                    changes[changes.count - 1].range.length += end - location
-                } else {
-                    changes.append((NSRange(location: location, length: end - location), wanted))
-                }
-            }
-            location = max(end, location + 1)
         }
         guard !changes.isEmpty else { return }
         storage.beginEditing()

@@ -88,10 +88,7 @@ final class PuzzleScroller: NSScroller {
 
     override var wantsUpdateLayer: Bool { false }
 
-    private(set) var drawsForTesting = 0
-
     override func draw(_ dirtyRect: NSRect) {
-        drawsForTesting += 1
         let rect = Self.knobPaintRect(for: rect(for: .knob), in: bounds, vertical: isVertical,
                                       width: Self.knobThickness(knobState))
         guard !rect.isEmpty else { return }
@@ -456,36 +453,4 @@ final class PuzzleScroller: NSScroller {
 
     // MARK: - Regression-test surface
 
-    /// The colour a knob actually paints with over `surface`, read back from
-    /// a render.
-    static func knobColourForTesting(over surface: NSColor, state: KnobState = .resting,
-                                     size: NSSize = NSSize(width: thickness, height: 60)) -> NSColor? {
-        let scroller = PuzzleScroller(frame: NSRect(origin: .zero, size: size))
-        scroller.scrollerStyle = .legacy
-        scroller.knobState = state
-        scroller.knobProportion = 0.6
-        scroller.doubleValue = 0.5
-        let image = NSImage(size: size)
-        image.lockFocus()
-        surface.setFill()
-        NSRect(origin: .zero, size: size).fill()
-        scroller.draw(scroller.bounds)
-        image.unlockFocus()
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff) else { return nil }
-        return rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)
-    }
-
-    /// Run `body` as if a scroller were being dragged meanwhile.
-    static func whileDraggingForTesting(_ body: () throws -> Void) rethrows {
-        isDragging = true
-        defer { isDragging = false }
-        try body()
-    }
-
-    func beginDraggingForTesting() { beginDragging() }
-    func endDraggingForTesting() { endDragging() }
-    func refreshKnobStateForTesting() { refreshKnobState() }
-    func revealForTesting() { reveal() }
-    func concealForTesting() { conceal() }
 }

@@ -8,16 +8,6 @@ struct MarkdownNode {
     let children: [MarkdownNode]
 
     func first(_ type: String) -> MarkdownNode? { children.first { $0.type == type } }
-    func all(_ type: String) -> [MarkdownNode] { children.filter { $0.type == type } }
-    /// Every descendant of a type, at any depth.
-    func descendants(_ type: String) -> [MarkdownNode] {
-        var found: [MarkdownNode] = []
-        for child in children {
-            if child.type == type { found.append(child) }
-            found.append(contentsOf: child.descendants(type))
-        }
-        return found
-    }
 }
 
 /// Parses Markdown with the tree-sitter grammars the app already vendors and
@@ -48,6 +38,20 @@ enum MarkdownSyntaxTree {
     /// The last parse's inline spans, by their text. Under `lock`, as the
     /// parsers are.
     private static var inlineCache: [String: [MarkdownNode]] = [:]
+
+    /// Drop cached inline AST nodes when no Markdown preview is active or
+    /// under memory pressure.
+    static func releaseTransientMemory() {
+        lock.lock()
+        inlineCache.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
+    static var inlineCacheCountForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return inlineCache.count
+    }
 
     /// How deeply containers may nest before the document is left as plain text.
     ///

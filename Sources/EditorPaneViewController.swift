@@ -22,7 +22,13 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     var onEditorFocus: (() -> Void)?
     var onActiveDocumentChanged: ((URL?) -> Void)?
     private var lastReportedMetadata: DocumentMetadata?
-    private var cachedSymbolOutline: (url: URL, changeCount: Int, symbols: [SymbolOutline.Symbol])?
+    private static let symbolOutlineQueue = DispatchQueue(label: "puzzle.symbol-outline", qos: .utility)
+    private var cachedSymbolOutline: (documentID: ObjectIdentifier, url: URL, language: String, revision: Int, symbols: [SymbolOutline.Symbol])?
+    private var symbolOutlinePending: (documentID: ObjectIdentifier, language: String, revision: Int)?
+    private var symbolOutlineWork: DispatchWorkItem?
+    private var symbolOutlineToken: CancellationToken?
+    private var symbolOutlineGeneration = 0
+    private var definitionHoverToken: CancellationToken?
     private var largeFilePageInfo: (page: UInt64, totalPages: UInt64, fileSize: UInt64)?
     enum UnsavedCloseDecision { case save, discard, cancel }
     var unsavedCloseDecisionForTesting: ((Document) -> UnsavedCloseDecision)?
@@ -68,6 +74,14 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// session cannot accumulate every edit ever made.
     static let undoLevels = 200
 
+    /// Scale undo history down for large buffers so repeated large edits/pastes
+    /// cannot retain hundreds of megabytes of replaced text.
+    static func undoLevels(forCharacterCount length: Int) -> Int {
+        if length > 2_000_000 { return 20 }
+        if length > 512_000 { return 50 }
+        return undoLevels
+    }
+
     private let tabBar = EditorTabBar()
     private var scrollView: NSScrollView!
     private var textView: PuzzleTextView!
@@ -110,9 +124,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     var currentDocument: Document? { currentURL.map { DocumentStore.shared.document(for: $0) } }
 
     /// Highlight the tab strip when this pane has focus.
-    /// The strip's height as laid out, which follows the window's traffic-light
-    /// geometry. Read by the tests that check that alignment.
-    var tabBarHeight: CGFloat { tabBar.currentHeight }
     var isActivePane = false { didSet { tabBar.paneActive = isActivePane } }
 
     private let findBar = FindBarView()
@@ -446,6 +457,8 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         }
         guard let url = currentURL, url.isFileURL,
               let document = currentDocument, !document.isVirtual,
+              document.storage.length <= GitLineChanges.maxLiveCharacters,
+              document.lineIndex.lineCount <= GitLineChanges.maxLiveLines,
               let root = repositoryRoot else {
             discardGitBaseline()
             applyGitLineChanges([], for: nil)
@@ -476,6 +489,12 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
                       self.currentURL == url else { return }
                 switch baseline {
                 case .lines(let lines):
+                    guard lines.count <= GitLineChanges.maxLiveLines else {
+                        self.gitBaseline = nil
+                        self.gitBaselineURL = nil
+                        self.applyGitLineChanges([], for: nil)
+                        return
+                    }
                     self.gitBaseline = lines
                     self.gitBaselineURL = url
                     self.recomputeGitLineChanges()
@@ -529,7 +548,9 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         guard let url = currentURL, url == gitBaselineURL,
               let baseline = gitBaseline,
               let document = currentDocument, !document.isVirtual,
-              !document.isMinifiedPreview else {
+              !document.isMinifiedPreview,
+              document.storage.length <= GitLineChanges.maxLiveCharacters,
+              document.lineIndex.lineCount <= GitLineChanges.maxLiveLines else {
             applyGitLineChanges([], for: gitBaselineURL == currentURL ? currentURL : nil)
             return
         }
@@ -643,9 +664,12 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         // The gutter joins the clicked mark to the panel while it is up.
         gutter?.linkChange(change, to: popover)
         highlightGitChange(change)
-        popover.onClose = { [weak gutter, weak self] in
+        popover.onClose = { [weak gutter, weak self, weak popover] in
             gutter?.linkChange(nil, to: nil)
             self?.highlightGitChange(nil)
+            if let self, let popover, self.gitChangePopover === popover {
+                self.gitChangePopover = nil
+            }
         }
     }
 
@@ -881,34 +905,10 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
 
     // MARK: - Regression-test surface
 
-    var gitLineChangesForTesting: [GitLineChanges.Change] { gitLineChanges }
-    var hasGitBaselineForTesting: Bool { gitBaseline != nil }
-    var gitChangePopoverSizeForTesting: NSSize? { gitChangePopover?.frame.size }
-    var gitChangePanelForTesting: NSPanel? { gitChangePopover }
-    var gitChangeCodeAreaForTesting: NSRect { visibleCodeAreaOnScreen }
-    var gitChangePopoverControllerForTesting: GitChangePopoverController? {
-        gitChangePopover?.controller
-    }
-    var gitChangePopoverContentForTesting: String? {
-        gitChangePopover?.controller.contentForTesting
-    }
     var placeholderForTesting: PlaceholderView? { placeholder }
     var textIsHiddenForTesting: Bool { scrollView.isHidden }
-    var editorBackgroundForTesting: NSColor { textView.backgroundColor }
-    var diffHeaderForTesting: DiffHeaderView { diffHeader }
-    var verticalScrollerForTesting: NSScroller? { scrollView.verticalScroller }
-    var lineNumberRulerForTesting: LineNumberRulerView? {
-        scrollView.verticalRulerView as? LineNumberRulerView
-    }
-    var currentLineBandRectForTesting: NSRect? { textView.currentLineBandRect() }
-    func selectAllForTesting() {
-        textView.setSelectedRange(NSRange(location: 0, length: textView.string.count))
-    }
     var caretLocationForTesting: Int { textView.selectedRange().location }
     var textViewForTesting: PuzzleTextView { textView }
-    var svgPreviewForTesting: SVGPreviewView? { svgPreview }
-    @discardableResult
-    func focusEditorForTesting() -> Bool { focusTextArea() }
     func insertTextForTesting(_ text: String) {
         textView.insertText(text, replacementRange: textView.selectedRange())
     }
@@ -921,41 +921,12 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         textView.onExplicitCaretInteraction?()
         textView.setSelectedRange(NSRange(location: location, length: 0))
     }
-    var textInsetForTesting: CGFloat { textView.textContainerInset.width }
-    var textViewWidthForTesting: CGFloat { textView.bounds.width }
-    /// Whether a silent write goes through — false when the file changed on
-    /// disk and only the user can choose a side.
-    var autosaveWritesForTesting: Bool {
-        guard let document = currentDocument else { return false }
-        return persistForTesting(document)
-    }
-    var findBarForTesting: FindBarView { findBar }
-    var searchNavigatorForTesting: SearchNavigatorView { searchNavigator }
-    /// The code area itself, which the navigator is measured against.
-    var scrollViewForTesting: NSScrollView { scrollView }
-    var textForTesting: String { textView.string }
-    var isModifiedForTesting: Bool { currentDocument?.isModified == true }
-    func undoForTesting() { textView.undoManager?.undo() }
-    var undoLevelsForTesting: Int? { textView.undoManager?.levelsOfUndo }
     func isCharacterHiddenForTesting(_ location: Int) -> Bool {
         layoutManager.isCharacterHidden(at: location)
     }
-    var nonContiguousLayoutForTesting: Bool { layoutManager.allowsNonContiguousLayout }
     func foldAllForTesting() {
         textView.codeBlocks.forEach { textView.toggleFold($0) }
     }
-    var diffHeaderIsVisibleForTesting: Bool { !diffHeader.isHidden }
-    var sideBySideVisibleForTesting: Bool { sideBySideDiff.map { !$0.isHidden } ?? false }
-    var hasSideBySideDiffViewForTesting: Bool { sideBySideDiff != nil }
-    var sideBySideBlockForTesting: Int { sideBySideDiff?.currentBlockForTesting ?? -1 }
-    var sideBySideGeometryForTesting: (rows: Int, contentHeight: CGFloat, scrollOffset: CGFloat)? {
-        sideBySideDiff?.geometryForTesting
-    }
-    var changeFrameForTesting: ChangeFrameOverlay { changeFrame }
-    var sideBySideChangeFrameForTesting: ChangeFrameOverlay? { sideBySideDiff?.changeFrameForTesting }
-    var diffNavigatorForTesting: SearchNavigatorView { diffNavigator }
-    func toggleDiffModeForTesting() { toggleDiffMode() }
-    var changeBlockCountForTesting: Int { changeBlocks().count }
 
     /// The picture an SVG file describes, above the source. Just under half the
     /// pane: enough to see the drawing, with the file still the thing being
@@ -1170,8 +1141,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         largeFilePreview = nil
     }
 
-    var largeFilePreviewForTesting: LargeFilePreviewView? { largeFilePreview }
-
     private func ensurePDFPreview() -> PDFPreviewView {
         if let pdfPreview { return pdfPreview }
         let preview = PDFPreviewView()
@@ -1188,8 +1157,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         pdfPreview = preview
         return preview
     }
-
-    var pdfPreviewForTesting: PDFPreviewView? { pdfPreview }
 
     /// The PDF on screen, which the zoom commands act on; nil while this pane
     /// shows anything else, including a PDF it could not open.
@@ -1387,7 +1354,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         let url = openURLs[index]
         if url != previousURL {
             definitionNavigationGeneration += 1
-            textView.topSlack = 0
         }
         let doc = DocumentStore.shared.document(for: url)
 
@@ -1417,7 +1383,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         // every edit for as long as the buffer lives. Each document's own
         // stack is bounded where it is made; this covers the window's, which
         // a pane with no file falls back to.
-        textView.undoManager?.levelsOfUndo = Self.undoLevels
+        textView.undoManager?.levelsOfUndo = Self.undoLevels(forCharacterCount: doc.storage.length)
 
         let length = doc.storage.length
         let caret = NSRange(location: min(selections[url]?.location ?? 0, length), length: 0)
@@ -1506,7 +1472,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             releasePlaceholder()
             releaseSVGPreview()
             let preview = ensureMarkdownPreview()
-            preview.show(markdown: doc.text, documentURL: url)
+            preview.show(document: doc)
             preview.isHidden = false
             scrollView.isHidden = true
             showDiffHeader(for: nil)
@@ -1580,9 +1546,20 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         findStates.removeValue(forKey: url)
         lineActivatedURLs.remove(url)
         foldedBlocks.removeValue(forKey: url)
+        diffChanges.removeValue(forKey: url)
+        if cachedSymbolOutline?.url == url {
+            cancelSymbolOutlineWork()
+            cachedSymbolOutline = nil
+        }
         defer { onTabClosed?(url) }
         if openURLs.isEmpty {
             activeIndex = nil
+            clearDefinitionHover()
+            blameGeneration += 1
+            blameWork?.cancel()
+            blameWork = nil
+            cancelSymbolOutlineWork()
+            cachedSymbolOutline = nil
             textView.clearAutomaticClosers()
             moveLayoutManager(to: blankStorage)
             restoreFindState(for: nil)
@@ -1593,6 +1570,8 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             textView.updateJSXTagMatches([])
             hidePreviews()
             releaseSideBySideDiff()
+            showDiffHeader(for: nil)
+            changeFrame.clear()
             scrollView.isHidden = false
             refreshGitLineChanges()
             reloadTabs()
@@ -1728,6 +1707,11 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             findStates.removeValue(forKey: $0)
             lineActivatedURLs.remove($0)
             foldedBlocks.removeValue(forKey: $0)
+            diffChanges.removeValue(forKey: $0)
+            if cachedSymbolOutline?.url == $0 {
+                cancelSymbolOutlineWork()
+                cachedSymbolOutline = nil
+            }
         }
         defer { closed.forEach { onTabClosed?($0) } }
         openURLs = openURLs.enumerated()
@@ -1781,18 +1765,46 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
             if let oldIndex = openURLs.firstIndex(of: oldURL) {
                 if let dupIndex = openURLs.firstIndex(of: destination), dupIndex != oldIndex {
                     openURLs.remove(at: oldIndex)
-                    onTabClosed?(oldURL)
+                    selections.removeValue(forKey: oldURL)
+                    findStates.removeValue(forKey: oldURL)
+                    foldedBlocks.removeValue(forKey: oldURL)
+                    lineActivatedURLs.remove(oldURL)
+                    diffChanges.removeValue(forKey: oldURL)
+                    if cachedSymbolOutline?.url == oldURL {
+                        cancelSymbolOutlineWork()
+                        cachedSymbolOutline = nil
+                    }
+                    // Keep `activeIndex` coherent after removing `oldIndex` so
+                    // `activate(index:)` never attributes `oldURL`'s live selection
+                    // or folds to the shifted neighbor tab.
+                    if activeIndex == oldIndex {
+                        activeIndex = nil
+                    } else if let active = activeIndex, active > oldIndex {
+                        activeIndex = active - 1
+                    }
                     let targetIndex = dupIndex > oldIndex ? dupIndex - 1 : dupIndex
+                    // Activate the destination first so our layoutManager detaches
+                    // from `oldURL`'s storage before `onTabClosed` asks DocumentStore
+                    // to release the unowned document.
                     activate(index: targetIndex)
+                    onTabClosed?(oldURL)
+                } else if destination == oldURL {
+                    activate(index: oldIndex)
                 } else {
                     openURLs[oldIndex] = destination
                     if let sel = selections.removeValue(forKey: oldURL) { selections[destination] = sel }
                     if let find = findStates.removeValue(forKey: oldURL) { findStates[destination] = find }
                     if let folds = foldedBlocks.removeValue(forKey: oldURL) { foldedBlocks[destination] = folds }
                     if lineActivatedURLs.remove(oldURL) != nil { lineActivatedURLs.insert(destination) }
+                    if let change = diffChanges.removeValue(forKey: oldURL) { diffChanges[destination] = change }
+                    if cachedSymbolOutline?.url == oldURL {
+                        cancelSymbolOutlineWork()
+                        cachedSymbolOutline = nil
+                    }
                     onTabOpened?(destination)
-                    onTabClosed?(oldURL)
+                    // Detach layoutManager from `oldURL` before releasing ownership.
                     activate(index: oldIndex)
+                    onTabClosed?(oldURL)
                 }
             } else {
                 open(url: destination)
@@ -1860,10 +1872,14 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
 
     func refreshLanguage(for document: Document) {
         guard currentDocument === document else { return }
+        if cachedSymbolOutline?.documentID == ObjectIdentifier(document) {
+            cachedSymbolOutline = nil
+        }
+        cancelSymbolOutlineWork()
         textView.usesBracketIndent = document.languageSpec != nil
         textView.commentSyntax = CommentToggle.syntax(forLanguage: document.languageSpec?.name,
                                                       fileExtension: document.url.pathExtension)
-        notifyDocumentMetadata(for: document)
+        reportCaretPosition(in: document)
     }
 
     func autosaveIfNeeded() {
@@ -1871,10 +1887,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
               let document = currentDocument,
               !document.isVirtual, !document.isUntitled else { return }
         saveCoordinator.save(document, because: .leaving)
-    }
-
-    func persistForTesting(_ document: Document) -> Bool {
-        saveCoordinator.save(document, because: .test)
     }
 
     func confirmClose(urls: [URL], keepingOtherOwners: Bool = false,
@@ -1995,21 +2007,73 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         notifyDocumentMetadata(for: document)
     }
 
+    private func cancelSymbolOutlineWork() {
+        symbolOutlineGeneration += 1
+        symbolOutlineWork?.cancel()
+        symbolOutlineWork = nil
+        symbolOutlineToken?.cancel()
+        symbolOutlineToken = nil
+        symbolOutlinePending = nil
+    }
+
     private func currentSymbolName(atLine line: Int, in document: Document) -> String? {
         guard let spec = document.languageSpec,
-              document.storage.length <= SyntaxHighlighter.maximumBytes else { return nil }
-        let changeCount = document.storage.length ^ document.lineIndex.lineCount
-        let symbols: [SymbolOutline.Symbol]
-        if let cached = cachedSymbolOutline,
-           cached.url == document.url,
-           cached.changeCount == changeCount {
-            symbols = cached.symbols
-        } else {
-            let extracted = SymbolOutline.extract(from: document.storage.string, languageSpec: spec)
-            cachedSymbolOutline = (document.url, changeCount, extracted)
-            symbols = extracted
+              document.storage.length <= SyntaxHighlighter.maximumBytes else {
+            cancelSymbolOutlineWork()
+            return nil
         }
-        return SymbolOutline.enclosingSymbol(atLine: line, in: symbols)?.name
+        let docID = ObjectIdentifier(document)
+        let language = spec.name
+        let revision = document.textRevision
+        if let cached = cachedSymbolOutline,
+           cached.documentID == docID,
+           cached.language == language,
+           cached.revision == revision {
+            return SymbolOutline.enclosingSymbol(atLine: line, in: cached.symbols)?.name
+        }
+        let sameContext = cachedSymbolOutline?.documentID == docID
+            && cachedSymbolOutline?.language == language
+        let fallback = sameContext
+            ? cachedSymbolOutline.flatMap { SymbolOutline.enclosingSymbol(atLine: line, in: $0.symbols)?.name }
+            : nil
+        if let pending = symbolOutlinePending,
+           pending.documentID == docID,
+           pending.language == language,
+           pending.revision == revision {
+            return fallback
+        }
+        guard let snapshot = (document.storage.string as NSString).copy() as? String else {
+            return fallback
+        }
+        cancelSymbolOutlineWork()
+        let generation = symbolOutlineGeneration
+        let token = CancellationToken()
+        symbolOutlineToken = token
+        let url = document.url
+        symbolOutlinePending = (docID, language, revision)
+        let work = DispatchWorkItem { [weak self, weak document] in
+            guard !token.isCancelled else { return }
+            let extracted = SymbolOutline.extract(from: snapshot, languageSpec: spec)
+            guard !token.isCancelled else { return }
+            DispatchQueue.main.async {
+                guard let self, let document,
+                      !token.isCancelled,
+                      self.symbolOutlineGeneration == generation,
+                      self.currentDocument === document,
+                      ObjectIdentifier(document) == docID,
+                      document.languageSpec?.name == language,
+                      document.textRevision == revision else { return }
+                self.symbolOutlineWork = nil
+                self.symbolOutlineToken = nil
+                self.symbolOutlinePending = nil
+                self.cachedSymbolOutline = (docID, url, language, revision, extracted)
+                self.reportCaretPosition(in: document)
+            }
+        }
+        symbolOutlineWork = work
+        let delay: TimeInterval = sameContext ? 0.25 : 0.05
+        Self.symbolOutlineQueue.asyncAfter(deadline: .now() + delay, execute: work)
+        return fallback
     }
 
     private static let fileSizeFormatter: ByteCountFormatter = {
@@ -2040,7 +2104,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         } else if let doc = document, !doc.isPreviewOnly, !doc.isUnsupported, !scrollView.isHidden {
             let indent = doc.detectedIndentation()
             let indentLabel = indent.usesTabs ? "Tabs: \(indent.size)" : "Spaces: \(indent.size)"
-            let byteCount = Int64(doc.storage.string.utf8.count)
+            let byteCount = doc.utf8ByteCount
             let sizeStr = Self.fileSizeFormatter.string(fromByteCount: byteCount)
             let lines = max(1, doc.lineIndex.lineCount)
             meta = DocumentMetadata(
@@ -2198,20 +2262,24 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         definitionHoverGeneration += 1
         let generation = definitionHoverGeneration
         definitionHoverWork?.cancel()
+        definitionHoverToken?.cancel()
+        let token = CancellationToken()
+        definitionHoverToken = token
         definitionHoverURL = sourceURL
         definitionHoverCandidateRange = range
         textView.setCommandHoverRange(nil)
 
         let work = DispatchWorkItem { [weak self] in
-            guard let self,
-                  let activeWork = self.definitionHoverWork,
-                  !activeWork.isCancelled,
-                  self.definitionHoverGeneration == generation else { return }
+            guard !token.isCancelled else { return }
             let destination = DefinitionNavigator.resolve(
                 text: source, sourceURL: sourceURL, projectRoot: root,
-                utf16Location: location)
+                utf16Location: location,
+                cancellation: token,
+                maxCrossFileCandidates: 500)
+            guard !token.isCancelled else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self,
+                      !token.isCancelled,
                       self.definitionHoverGeneration == generation,
                       self.definitionHoverURL == sourceURL,
                       self.definitionHoverCandidateRange == range else { return }
@@ -2224,10 +2292,13 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
 
     private func clearDefinitionHover() {
         guard definitionHoverURL != nil || definitionHoverCandidateRange != nil
+                || definitionHoverWork != nil || definitionHoverToken != nil
                 || textView?.commandHoverRange != nil else { return }
         definitionHoverGeneration += 1
         definitionHoverWork?.cancel()
         definitionHoverWork = nil
+        definitionHoverToken?.cancel()
+        definitionHoverToken = nil
         definitionHoverURL = nil
         definitionHoverCandidateRange = nil
         textView?.setCommandHoverRange(nil)
@@ -2239,6 +2310,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// pane leaves its layout manager attached to the document — leaking it,
     /// and pinning that document against eviction forever.
     func detachFromDocument() {
+        cancelSymbolOutlineWork()
         reportCaretPosition(in: nil)
         textView.clearAutomaticClosers()
         moveLayoutManager(to: blankStorage)
@@ -2248,12 +2320,16 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// ownership. Callers must run confirmClose(urls:) first.
     func prepareForClose() {
         gitChangePopover?.close()
+        gitChangePopover = nil
+        changeFrame.clear()
         clearDefinitionHover()
         blameGeneration += 1
         blameWork?.cancel()
         blameWork = nil
         blameCache.removeAll()
         blameOrder.removeAll()
+        cancelSymbolOutlineWork()
+        cachedSymbolOutline = nil
         hidePreviews()
         textView.updateCodeBlocks([], resetFolds: false)
         textView.updateJSXTagMatches([])
@@ -2268,6 +2344,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         restoreFindState(for: nil)
         lineActivatedURLs.removeAll()
         foldedBlocks.removeAll()
+        diffChanges.removeAll()
         urls.forEach { onTabClosed?($0) }
     }
 
@@ -2330,12 +2407,18 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         if pdfPreview?.isHidden != false { releasePDFPreview() }
         if sideBySideDiff?.isHidden != false { releaseSideBySideDiff() }
         if findBar.isHidden { findBar.clearHighlights() }
+        blameCache.removeAll()
+        blameOrder.removeAll()
+        cancelSymbolOutlineWork()
+        cachedSymbolOutline = nil
         discardGitBaseline()
     }
 
     private func discardGitBaseline() {
         liveMarkWork?.cancel()
         liveMarkWork = nil
+        liveMarkToken?.cancel()
+        liveMarkToken = nil
         gitBaselineToken?.cancel()
         gitBaselineToken = nil
         gitBaseline = nil
@@ -2345,7 +2428,9 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     /// Re-apply font / line metrics after settings change.
     func refreshDisplay() {
         for url in openURLs {
-            HighlightService.shared.highlight(DocumentStore.shared.document(for: url))
+            if let doc = DocumentStore.shared.cachedDocument(for: url) {
+                HighlightService.shared.highlight(doc)
+            }
         }
         textView.font = Theme.editorFont()
         textView.typingAttributes = Theme.textAttributes(color: Theme.foreground)
@@ -2485,19 +2570,6 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         scrollView.verticalScroller?.controlSize = isRightmost ? .large : .regular
         tabBar.showsColumnFocus = showsFocus
     }
-    /// Each tab's frame, in window coordinates.
-    var tabBarForTesting: EditorTabBar { tabBar }
-    var tabFramesInWindowForTesting: [NSRect] {
-        tabBar.tabFramesForTesting.map { tabBar.convert($0, to: nil) }
-    }
-    var hasActiveLineForTesting: Bool { textView.showsCurrentLineBand }
-    var inlineBlameForTesting: String? { textView.inlineBlame?.text }
-    var tabTitlesForTesting: [String] { tabBar.titlesForTesting }
-    var showsLineNumbersForTesting: Bool { scrollView.rulersVisible }
-    var currentLineHeightForTesting: CGFloat? {
-        layoutManager.ensureLayout(for: textView.textContainer!)
-        return textView.currentLineBandRect()?.height
-    }
 
     @objc private func documentStructureChanged(_ notification: Notification) {
         guard let document = notification.object as? Document,
@@ -2529,7 +2601,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         guard document.url == currentURL else { return }
         gitChangePopover?.close()
         if document.isMarkdownPreview {
-            markdownPreview?.show(markdown: document.text, documentURL: document.url)
+            markdownPreview?.show(document: document)
             notifyDocumentMetadata(for: document)
             return
         }
@@ -2576,7 +2648,7 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         guard document.url == currentURL else { return }
         gitChangePopover?.close()
         if document.isMarkdownPreview {
-            markdownPreview?.show(markdown: document.text, documentURL: document.url)
+            markdownPreview?.show(document: document)
             return
         }
         // Every range the find bar holds was measured in the old text.
@@ -2591,74 +2663,10 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
         scrollView.verticalRulerView?.needsDisplay = true
     }
 
-    /// The line of a rendered Markdown document being edited, by where it
-    /// starts — until the caret leaves the line.
-
-    /// A link whose source the reader asked to edit, from the bar under it:
-    /// shown as written until the caret leaves it. Kept in step with every
-    /// edit to the buffer, which is what moves its end as the address is
-    /// typed into.
-    private func keepingCaretInPlace(anchor: Int? = nil, _ change: () -> Void) {
-        guard currentDocument?.languageSpec?.name == "markdown",
-              let storage = textView.textStorage, storage.length > 0 else {
-            change()
-            return
-        }
-        let clip = scrollView.contentView
-        // On screen — measured against the visible area, not the text: when
-        // the change is above what is visible, AppKit scrolls to make up for it
-        // itself, and making up for it again moved the line twice as far.
-        func caretLineOnScreen() -> (top: CGFloat, height: CGFloat) {
-            let caret = min(anchor ?? textView.selectedRange().location, storage.length - 1)
-            let glyph = layoutManager.glyphIndexForCharacter(at: caret)
-            let line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-            return (line.minY + textView.textContainerOrigin.y - clip.bounds.minY, line.height)
-        }
-        let before = caretLineOnScreen()
-        change()
-        let after = caretLineOnScreen()
-        var moved = after.top - before.top
-        // The caret's own line growing — a fence the caret came onto — grows
-        // up into the room rather than pushing everything under it down: the
-        // room was left by that very line shrinking. The line moving up by as
-        // much is the point, so that is not made up for below.
-        let grown = after.height - before.height
-        if grown > 0.5, textView.topSlack > 0 {
-            textView.topSlack -= min(textView.topSlack, grown)
-        }
-        guard abs(moved) > 0.5 else { return }
-        // Text above that grows back takes back the room it left first.
-        if moved > 0, textView.topSlack > 0 {
-            let taken = min(textView.topSlack, moved)
-            textView.topSlack -= taken
-            moved -= taken
-        }
-        var origin = clip.bounds.minY + moved
-        if origin < 0 {
-            textView.topSlack += -origin
-            origin = 0
-        }
-        guard abs(origin - clip.bounds.minY) > 0.5 else { return }
-        let target = NSRect(origin: NSPoint(x: clip.bounds.minX, y: origin),
-                            size: clip.bounds.size)
-        clip.setBoundsOrigin(clip.constrainBoundsRect(target).origin)
-        scrollView.reflectScrolledClipView(clip)
-    }
-
-    /// The room `keepingCaretInPlace` left above the text goes as soon as it
-    /// is out of sight, with the view moved by as much, so nothing on screen
-    /// moves.
     @objc private func clipViewScrolled(_ notification: Notification) {
         if let doc = currentDocument { HighlightService.shared.highlightVisible(doc) }
         gitChangePopover?.close()
-        let slack = textView.topSlack
-        let clip = scrollView.contentView
-        guard slack > 0, clip.bounds.minY >= slack else { return }
-        textView.topSlack = 0
-        clip.setBoundsOrigin(NSPoint(x: clip.bounds.minX, y: clip.bounds.minY - slack))
-        scrollView.reflectScrolledClipView(clip)
     }
-    var topSlackForTesting: CGFloat { textView.topSlack }
 
     @objc private func editorWindowResignedKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === textView.window else { return }
@@ -2723,20 +2731,10 @@ final class EditorPaneViewController: NSViewController, NSTextViewDelegate {
     }
 
     private func caretLine() -> Int {
-        let ns = textView.string as NSString
-        let caret = min(textView.selectedRange().location, ns.length)
-        guard caret > 0 else { return 1 }
-        // At EOF without a trailing newline, probing at `caret` asks TextKit
-        // for the next (empty) line. Probe the final character instead.
-        let probe = min(caret - 1, ns.length - 1)
-        let lineStart = ns.lineRange(for: NSRange(location: probe, length: 0)).location
-        var line = 1
-        var index = 0
-        while index < lineStart {
-            if ns.character(at: index) == 0x0A { line += 1 }
-            index += 1
-        }
-        return line
+        guard let doc = currentDocument else { return 1 }
+        let index = doc.lineIndex
+        let caret = min(textView.selectedRange().location, index.length)
+        return index.line(at: caret)
     }
 
     private func scheduleInlineBlame() {
@@ -2858,5 +2856,4 @@ extension EditorPaneViewController: DocumentSaveHost {
 private final class PaneContainerView: FlatView {
     override var acceptsFirstResponder: Bool { true }
 }
-
 

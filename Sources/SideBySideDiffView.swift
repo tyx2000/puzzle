@@ -291,20 +291,6 @@ final class SideBySideDiffView: FlatView {
 
     // MARK: - Regression-test surface
 
-    var changeFrameForTesting: ChangeFrameOverlay { changeFrame }
-    /// Row count and scroll offset, so the table's own geometry stays checkable
-    /// without a live window.
-    var geometryForTesting: (rows: Int, contentHeight: CGFloat, scrollOffset: CGFloat) {
-        (rows.count, table.frame.height, scroll.contentView.bounds.origin.y)
-    }
-    var currentBlockForTesting: Int { currentBlock }
-    var horizontalGeometryForTesting: (offset: CGFloat, maximumOffset: CGFloat,
-                                       textWidth: CGFloat, viewportWidth: CGFloat,
-                                       scrollerVisible: Bool) {
-        (horizontalOffset, maximumHorizontalOffset, maximumTextWidth, textViewportWidth,
-         !horizontalScroller.isHidden)
-    }
-    func setHorizontalOffsetForTesting(_ offset: CGFloat) { setHorizontalOffset(offset) }
 }
 
 extension SideBySideDiffView: NSTableViewDataSource, NSTableViewDelegate {

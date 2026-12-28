@@ -183,13 +183,6 @@ final class MediaPreviewView: FlatView {
             : String(format: "%d:%02d", minutes, seconds)
     }
 
-    var hasPlayerForTesting: Bool { playerView?.player != nil || transport.player != nil }
-    /// Audio must never build an `AVPlayerView`: that is what draws the slab.
-    var usesSystemPlayerViewForTesting: Bool { playerView != nil }
-    var captionForTesting: String { caption.stringValue }
-    var showsAudioLayoutForTesting: Bool { !icon.isHidden }
-    var transportFrameForTesting: NSRect { transport.frame }
-
     func refreshFonts() {
         caption.font = Theme.uiFont(10.5)
         caption.textColor = Theme.dimText

@@ -99,11 +99,5 @@ final class PlaceholderView: FlatView {
         needsDisplay = true
     }
 
-    /// The box the two labels actually occupy, which is what has to sit in the
-    /// middle of the view.
-    var contentFrameForTesting: NSRect {
-        bodyLabel.isHidden ? headingLabel.frame : headingLabel.frame.union(bodyLabel.frame)
-    }
     var headingForTesting: String { headingLabel.stringValue }
-    var bodyForTesting: String { bodyLabel.stringValue }
 }

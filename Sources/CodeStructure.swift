@@ -382,17 +382,8 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
     // what arrives next differs only where something really changed, and only
     // the lines there are laid out again.
 
-    /// How many glyphs have been generated, for a test to tell a keystroke
-    /// that laid out its own lines from one that redid the document.
-    var glyphsGeneratedForTesting = 0
-
-    /// Hidden state needs working out from scratch: the layout manager has
-    /// been given another document, whose glyphs it knows nothing about.
-    private var hiddenStateIsStale = true
-
     override var textStorage: NSTextStorage? {
         didSet {
-            hiddenStateIsStale = true
             // Attaching lays the new document out from scratch; its folds are
             // whatever is restored next.
             appliedFoldedRanges = []
@@ -438,23 +429,6 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
             return NSRange(location: range.location + delta, length: range.length)
         }
         return nil
-    }
-
-    /// One range after the edit: grown or shrunk by an edit inside it, moved
-    /// by one before it.
-    static func shifted(_ range: NSRange?, replacing old: NSRange, delta: Int) -> NSRange? {
-        guard let range else { return nil }
-        let oldEnd = NSMaxRange(old)
-        if old.location >= range.location, oldEnd <= NSMaxRange(range) {
-            return NSRange(location: range.location, length: max(0, range.length + delta))
-        }
-        if oldEnd <= range.location {
-            return NSRange(location: range.location + delta, length: range.length)
-        }
-        if old.location >= NSMaxRange(range) { return range }
-        let start = min(range.location, old.location)
-        return NSRange(location: start,
-                       length: max(0, max(NSMaxRange(range), oldEnd) + delta - start))
     }
 
     /// Where two sorted lists of ranges cover different characters. Runs of
@@ -549,24 +523,12 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
         let end = min(NSMaxRange(line), source.length)
         while index < end {
             let character = source.character(at: index)
-            if character != 0x0A, character != 0x0D,
-               true {
+            if character != 0x0A, character != 0x0D {
                 return false
             }
             index += 1
         }
         return true
-    }
-
-    /// Hidden state that came in in one go — a new document, or the first
-    /// time — is applied to all of it.
-    private func invalidateHiddenState(_ regions: [NSRange]) {
-        if hiddenStateIsStale {
-            hiddenStateIsStale = false
-            invalidateHiddenGlyphs()
-        } else {
-            invalidate(lines: regions, glyphs: true)
-        }
     }
 
     private static func normalizedFolds(_ ranges: [NSRange]) -> [NSRange] {
@@ -656,12 +618,21 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
         invalidate(lines: changed, glyphs: true)
     }
 
-    private func invalidateHiddenGlyphs() {
-        guard let storage = textStorage else { return }
-        let full = NSRange(location: 0, length: storage.length)
-        invalidateGlyphs(forCharacterRange: full, changeInLength: 0,
-                         actualCharacterRange: nil)
-        invalidateLayout(forCharacterRange: full, actualCharacterRange: nil)
+    private static func isCharacter(_ character: Int, inSortedRanges ranges: [NSRange]) -> Bool {
+        var low = 0
+        var high = ranges.count
+        while low < high {
+            let mid = (low + high) / 2
+            let range = ranges[mid]
+            if character < range.location {
+                high = mid
+            } else if character >= NSMaxRange(range) {
+                low = mid + 1
+            } else {
+                return true
+            }
+        }
+        return false
     }
 
     func layoutManager(
@@ -672,8 +643,7 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
         font aFont: NSFont,
         forGlyphRange glyphRange: NSRange
     ) -> Int {
-        glyphsGeneratedForTesting += glyphRange.length
-        let folded = foldedRanges
+        let folded = appliedFoldedRanges
         guard !folded.isEmpty else { return 0 }
         let modifiedGlyphs = Array(
             UnsafeBufferPointer(start: glyphs, count: glyphRange.length))
@@ -682,7 +652,7 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
         var changed = false
         for offset in 0..<glyphRange.length {
             let character = charIndexes[offset]
-            if folded.contains(where: { NSLocationInRange(character, $0) }) {
+            if Self.isCharacter(character, inSortedRanges: folded) {
                 modified[offset].insert(.null)
                 changed = true
             }
@@ -720,6 +690,5 @@ final class FoldingLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
         baselineOffset.pointee = (metrics.target - glyphHeight) / 2 + font.ascender
         return true
     }
-
 
 }

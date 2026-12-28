@@ -1,79 +1,5 @@
 import AppKit
 
-/// The frame round what the open tab shows — its tab, and its row in the
-/// sidebar — drawn as a diff frames the change it is on, in the accent: a
-/// 1.5pt line with 5pt corners, and a faint band of the same colour round
-/// its outside.
-enum OpenFrame {
-    static var lineWidth: CGFloat { ChangeFrameOverlay.strokeWidth }
-    static var cornerRadius: CGFloat { ChangeFrameOverlay.cornerRadius }
-    static var glowWidth: CGFloat { ChangeFrameOverlay.glowWidth }
-    static var glowAlpha: CGFloat { ChangeFrameOverlay.glowAlpha }
-    static var colour: NSColor { Theme.cursor }
-
-    /// A step to the next row or tab, and the longest move, across the panel.
-    static let shortest: TimeInterval = 0.22
-    static let longest: TimeInterval = 0.32
-    /// The diff frame's curve: slow out of the old place and into the new.
-    static let curve = CAMediaTimingFunction(controlPoints: 0.65, 0, 0.35, 1)
-
-    /// Longer the further it goes, so a move across the panel does not read
-    /// as a jump.
-    static func duration(forDistance distance: CGFloat) -> TimeInterval {
-        min(longest, shortest + TimeInterval(distance) / 4000)
-    }
-    static func duration(from: NSRect, to: NSRect) -> TimeInterval {
-        duration(forDistance: hypot(to.midX - from.midX, to.midY - from.midY))
-    }
-
-    /// Where the band lies for a line at `rect`: all round it, outside.
-    static func glowRect(for rect: NSRect) -> NSRect {
-        rect.insetBy(dx: -glowWidth, dy: -glowWidth)
-    }
-
-    /// The frame drawn into the current context, line at `rect` — for a view
-    /// rendered off screen.
-    static func draw(in rect: NSRect) {
-        let line = NSBezierPath(roundedRect: rect.insetBy(dx: lineWidth / 2, dy: lineWidth / 2),
-                                xRadius: cornerRadius, yRadius: cornerRadius)
-        let band = NSBezierPath(roundedRect: glowRect(for: rect).insetBy(dx: glowWidth / 2,
-                                                                          dy: glowWidth / 2),
-                                xRadius: cornerRadius + glowWidth / 2,
-                                yRadius: cornerRadius + glowWidth / 2)
-        colour.withAlphaComponent(glowAlpha).setStroke()
-        band.lineWidth = glowWidth
-        band.stroke()
-        colour.setStroke()
-        line.lineWidth = lineWidth
-        line.stroke()
-    }
-
-    /// The two edges as layers, for a view that keeps the frame still inside
-    /// itself. Each is a border, drawn by Core Animation at any size.
-    static func makeLayers() -> (glow: CALayer, line: CALayer) {
-        let glow = CALayer(), line = CALayer()
-        glow.borderWidth = glowWidth
-        glow.cornerRadius = cornerRadius + glowWidth
-        line.borderWidth = lineWidth
-        line.cornerRadius = cornerRadius
-        for layer in [glow, line] {
-            layer.zPosition = 100
-            // Placed and coloured at once: it never animates on its own.
-            layer.actions = ["frame": NSNull(), "bounds": NSNull(), "position": NSNull(),
-                             "hidden": NSNull(), "borderColor": NSNull()]
-        }
-        return (glow, line)
-    }
-    static func style(glow: CALayer, line: CALayer, at rect: NSRect, hidden: Bool) {
-        glow.isHidden = hidden
-        line.isHidden = hidden
-        glow.frame = glowRect(for: rect)
-        line.frame = rect
-        glow.borderColor = colour.withAlphaComponent(glowAlpha).cgColor
-        line.borderColor = colour.cgColor
-    }
-}
-
 /// One background travels between the sidebar's selected rows. Its cached
 /// geometry is read by the row backgrounds, behind their cells and icons.
 enum RowFrameFlight {
@@ -104,11 +30,6 @@ enum RowFrameFlight {
     static func controlsBackground(in row: FlatRowView) -> Bool {
         guard flight != nil, let host else { return false }
         return row.window === host.window && row.isDescendant(of: host)
-    }
-
-    /// The moving piece belonging to this row, in its own coordinates.
-    static func background(in row: FlatRowView) -> NSRect? {
-        backgroundShape(in: row).map { $0.intersection(row.bounds) }
     }
 
     /// Keep the complete shape so rounded corners belong to the band,
@@ -213,6 +134,4 @@ enum RowFrameFlight {
     }
 
     static var isFlyingForTesting: Bool { flight != nil }
-    static var flyingFrameForTesting: NSRect? { flight?.to }
-    static var displayedBackgroundForTesting: NSRect? { displayed }
 }

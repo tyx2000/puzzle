@@ -72,10 +72,8 @@ enum BackgroundFetch {
             // others are held off.
             let moved = GitService.exclusively(in: directory) { () -> Bool in
                 DispatchQueue.main.async {
-                    fetchedForTesting.append(directory)
                     started()
                 }
-                if delayForTesting > 0 { Thread.sleep(forTimeInterval: delayForTesting) }
                 let before = remoteRefs(in: directory)
                 let fetched = GitService.run(["fetch", "--all", "--prune", "--quiet"],
                                              in: directory, timeout: timeout)
@@ -90,19 +88,5 @@ enum BackgroundFetch {
     private static func remoteRefs(in directory: URL) -> String {
         GitService.run(["for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes"],
                        in: directory).out
-    }
-
-    // MARK: - Regression-test surface
-
-    /// Holds each fetch back, so a test can act while one is still out. The
-    /// fetch holds its repository meanwhile, as a slow remote would.
-    static var delayForTesting: TimeInterval = 0
-    /// Every directory a fetch was run in, in order.
-    private(set) static var fetchedForTesting: [URL] = []
-    /// Forget every fetch, so a test starts as a fresh launch would.
-    static func resetForTesting() {
-        lastStarted = [:]
-        fetchedForTesting = []
-        delayForTesting = 0
     }
 }

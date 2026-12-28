@@ -55,14 +55,6 @@ final class Settings {
         /// A faint dot for each leading space.
         case dots
         case none
-
-        var summary: String {
-            switch self {
-            case .guides: return "a thin line at each indent level"
-            case .dots: return "a faint dot for each leading space"
-            case .none: return "nothing — the default"
-            }
-        }
     }
 
     // UI font — the left panel, tabs, git/search panels
@@ -132,19 +124,6 @@ final class Settings {
             }
         }
         return escaped + "\""
-    }
-
-    /// Create the file with defaults if it doesn't exist, and return its URL.
-    @discardableResult
-    func ensureFileExists() -> URL {
-        let url = Self.fileURL
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: url.path) {
-            try? fm.createDirectory(at: url.deletingLastPathComponent(),
-                                    withIntermediateDirectories: true)
-            try? contents().write(to: url, atomically: true, encoding: .utf8)
-        }
-        return url
     }
 
     private static func decodedSettings(_ text: String) -> [String: Any]? {

@@ -124,7 +124,7 @@ final class Document {
         isModified = false
         hasDiskConflict = false
         lastLocalEditAt = nil
-        lastKnownDiskModificationDate = Self.modificationDate(for: url)
+        recordDiskSync(byteSize: data.count)
         markUnhighlighted()
         HighlightService.shared.highlight(self)
         NotificationCenter.default.post(name: Self.didReloadFromDisk, object: self)
@@ -185,7 +185,7 @@ final class Document {
         isModified = false
         hasDiskConflict = false
         lastLocalEditAt = nil
-        lastKnownDiskModificationDate = Self.modificationDate(for: url)
+        recordDiskSync(byteSize: data.count)
         markUnhighlighted()
         HighlightService.shared.highlight(self)
         NotificationCenter.default.post(name: Self.didReloadFromDisk, object: self)
@@ -280,18 +280,54 @@ final class Document {
     /// modification dates are compared with the latest local text edit.
     private(set) var lastLocalEditAt: Date?
     private var lastKnownDiskModificationDate: Date?
+    private var lastKnownDiskByteSize: Int?
+    private var lastKnownFileIdentifier: AnyHashable?
+    private var lastDiskSyncAt: Date?
+
+    private static func diskMetadata(for url: URL) -> (date: Date?, size: Int?, id: AnyHashable?) {
+        let resolved = url.resolvingSymlinksInPath()
+        let values = try? resolved.resourceValues(
+            forKeys: [.contentModificationDateKey, .fileSizeKey, .fileResourceIdentifierKey])
+        let id = (values?.fileResourceIdentifier as? NSObject).map(AnyHashable.init)
+        return (values?.contentModificationDate, values?.fileSize, id)
+    }
+
+    private func recordDiskSync(byteSize: Int, observedAt: Date = Date(),
+                                metadata: (date: Date?, size: Int?, id: AnyHashable?)? = nil) {
+        let meta = metadata ?? Self.diskMetadata(for: url)
+        lastKnownDiskModificationDate = meta.date ?? Self.modificationDate(for: url)
+        lastKnownDiskByteSize = byteSize
+        lastKnownFileIdentifier = meta.id
+        lastDiskSyncAt = observedAt
+    }
     private(set) var isApplyingExternalChange = false
     /// Line starts, rebuilt lazily after an edit. Anything that needs to turn
     /// an offset into a line number goes through this.
     var lineIndex: LineIndex {
         if let cached = cachedLineIndex, cached.length == storage.length { return cached }
-        lineIndexBuildsForTesting += 1
         let built = LineIndex(storage.string)
         cachedLineIndex = built
         return built
     }
     private var cachedLineIndex: LineIndex?
-    private(set) var lineIndexBuildsForTesting = 0
+    private var cachedUTF8ByteCount: (revision: Int, count: Int64)?
+
+    /// Exact UTF-8 byte length of the current text, cached per `textRevision`
+    /// so caret moves and status updates do not rescan the entire buffer.
+    var utf8ByteCount: Int64 {
+        if let cached = cachedUTF8ByteCount, cached.revision == textRevision {
+            return cached.count
+        }
+        let cf = storage.string as CFString
+        let utf16Length = CFStringGetLength(cf)
+        var byteCount: CFIndex = 0
+        let converted = CFStringGetBytes(
+            cf, CFRange(location: 0, length: utf16Length),
+            CFStringBuiltInEncodings.UTF8.rawValue, 0, false, nil, 0, &byteCount)
+        let result = converted == utf16Length ? Int64(byteCount) : Int64(storage.string.utf8.count)
+        cachedUTF8ByteCount = (textRevision, result)
+        return result
+    }
 
     /// Called wherever the text changes wholesale. The length check above is a
     /// backstop: an edit that keeps the length can still move a newline.
@@ -489,18 +525,19 @@ final class Document {
         if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
            let fileSize = values.fileSize, fileSize > byteLimit {
             if !hasImageExtension,
-               let handle = try? FileHandle(forReadingFrom: url),
-               let sample = try? handle.read(upToCount: 8192),
-               !Self.looksBinary(sample) {
-                try? handle.close()
-                isLargeText = true
-                largeFileByteSize = UInt64(fileSize)
-                let bytes = ByteCountFormatter.string(
-                    fromByteCount: Int64(fileSize), countStyle: .file)
-                storage = NSTextStorage(string: "\(url.lastPathComponent)  ·  \(bytes)")
-                storage.setAttributes(Theme.textAttributes(color: Theme.foreground),
-                                      range: NSRange(location: 0, length: storage.length))
-                return
+               let handle = try? FileHandle(forReadingFrom: url) {
+                defer { try? handle.close() }
+                if let sample = try? handle.read(upToCount: 8192),
+                   !Self.looksBinary(sample) {
+                    isLargeText = true
+                    largeFileByteSize = UInt64(fileSize)
+                    let bytes = ByteCountFormatter.string(
+                        fromByteCount: Int64(fileSize), countStyle: .file)
+                    storage = NSTextStorage(string: "\(url.lastPathComponent)  ·  \(bytes)")
+                    storage.setAttributes(Theme.textAttributes(color: Theme.foreground),
+                                          range: NSRange(location: 0, length: storage.length))
+                    return
+                }
             }
             isUnsupported = true
             storage = NSTextStorage(string: Self.largeFileMessage(
@@ -572,6 +609,7 @@ final class Document {
         storage = NSTextStorage(string: presentation.text)
         storage.setAttributes(Theme.textAttributes(color: Theme.foreground),
                               range: NSRange(location: 0, length: storage.length))
+        recordDiskSync(byteSize: data.count)
     }
 
     /// What a file's bytes become on screen: the text for the buffer, plus the
@@ -761,7 +799,7 @@ final class Document {
     /// so ⌘Z in one file undid the last edit made in another, out of sight.
     private(set) lazy var undoManager: UndoManager = {
         let manager = UndoManager()
-        manager.levelsOfUndo = EditorPaneViewController.undoLevels
+        manager.levelsOfUndo = EditorPaneViewController.undoLevels(forCharacterCount: storage.length)
         return manager
     }()
 
@@ -871,10 +909,24 @@ final class Document {
     }
 
     /// Approximate retained bytes used by this document. Attributed text costs
-    /// more than its UTF-16 characters because syntax runs retain attributes.
+    /// more than its UTF-16 characters because syntax runs retain attributes,
+    /// and SVG diffs carry raw before/after image data alongside the diff text.
     var estimatedMemoryCost: Int {
         let textCost = storage.length.multipliedReportingOverflow(by: 6)
-        return max(textCost.overflow ? Int.max : textCost.partialValue, 1024)
+        var total = textCost.overflow ? Int.max : textCost.partialValue
+        if let sides = svgDiffSides {
+            let svgBytes = (sides.before?.count ?? 0) + (sides.after?.count ?? 0)
+            let sum = total.addingReportingOverflow(svgBytes)
+            total = sum.overflow ? Int.max : sum.partialValue
+        }
+        let metaBytes = (cachedLineIndex?.lineCount ?? 0) * MemoryLayout<Int>.stride
+            + codeBlocks.count * MemoryLayout<CodeBlock>.stride
+            + jsxTagMatches.count * MemoryLayout<JSXTagMatch>.stride
+            + diffBands.count * MemoryLayout<(range: NSRange, color: NSColor)>.stride
+            + diffLineNumbers.count * MemoryLayout<Int?>.stride
+        let sum = total.addingReportingOverflow(metaBytes)
+        total = sum.overflow ? Int.max : sum.partialValue
+        return max(total, 1024)
     }
 
     /// True when the disk changed underneath an edited buffer. Background saves
@@ -895,6 +947,9 @@ final class Document {
         lastLocalEditAt = nil
         hasDiskConflict = false
         lastKnownDiskModificationDate = nil
+        lastKnownDiskByteSize = nil
+        lastKnownFileIdentifier = nil
+        lastDiskSyncAt = nil
         return reloadFromDiskIfLatest()
     }
 
@@ -930,7 +985,7 @@ final class Document {
         // at, and the file it pointed at never saw the edit.
         try data.write(to: url.resolvingSymlinksInPath(), options: .atomic)
         textEncoding = savedEncoding
-        lastKnownDiskModificationDate = Self.modificationDate(for: url)
+        recordDiskSync(byteSize: data.count)
         lastLocalEditAt = nil
         isModified = false
         hasDiskConflict = false
@@ -951,12 +1006,30 @@ final class Document {
         // A bounded preview is read-only, but it still tracks its file: the
         // build that minified it may well un-minify it again.
         guard url.isFileURL, !isReadOnly || isMinifiedPreview || isMarkdownPreview else { return false }
+        let diskMeta = Self.diskMetadata(for: url)
+        // Only fast-skip when mtime, byte size, and underlying file identity all
+        // match AND the last sync was well after the file's mtime (avoiding the
+        // racily-clean window on 1-second timestamp filesystems).
+        if !isModified,
+           let knownDate = lastKnownDiskModificationDate,
+           let knownSize = lastKnownDiskByteSize,
+           let knownID = lastKnownFileIdentifier,
+           let syncedAt = lastDiskSyncAt,
+           let diskDate = diskMeta.date,
+           let diskSize = diskMeta.size,
+           let diskID = diskMeta.id,
+           diskDate == knownDate,
+           diskSize == knownSize,
+           diskID == knownID,
+           abs(syncedAt.timeIntervalSince(diskDate)) >= 2.0 {
+            return false
+        }
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
               data.count <= Self.maxTextFileBytes,
               !Self.looksBinary(data),
               let decoded = Self.decodeText(data) else { return false }
 
-        let diskDate = Self.modificationDate(for: url) ?? observedAt
+        let diskDate = diskMeta.date ?? Self.modificationDate(for: url) ?? observedAt
         // Put through the same decision the file would get if it were opened
         // now: a display-formatted buffer never equals the bytes on disk, and a
         // line too long to lay out is still too long to lay out when it arrives
@@ -966,7 +1039,8 @@ final class Document {
         let incoming = presentation.text
         if incoming == text {
             let stateChanged = isModified || lastLocalEditAt != nil
-            lastKnownDiskModificationDate = diskDate
+            recordDiskSync(byteSize: data.count, observedAt: observedAt,
+                           metadata: (diskDate, data.count, diskMeta.id))
             lastLocalEditAt = nil
             isModified = false
             hasDiskConflict = false
@@ -983,14 +1057,16 @@ final class Document {
             // not evidence that the file on disk changed since the last sync.
             guard diskDate != lastKnownDiskModificationDate else { return false }
             hasDiskConflict = true
-            lastKnownDiskModificationDate = diskDate
+            recordDiskSync(byteSize: data.count, observedAt: observedAt,
+                           metadata: (diskDate, data.count, diskMeta.id))
             NotificationCenter.default.post(name: Document.didDetectDiskConflict, object: self)
             return false
         }
         if let localEdit = lastLocalEditAt, diskDate < localEdit {
             // The local buffer is newer. Remember that this older disk version
             // has been observed; a subsequent external write gets a new date.
-            lastKnownDiskModificationDate = diskDate
+            recordDiskSync(byteSize: data.count, observedAt: observedAt,
+                           metadata: (diskDate, data.count, diskMeta.id))
             return false
         }
         if let known = lastKnownDiskModificationDate,
@@ -1006,6 +1082,8 @@ final class Document {
                               range: NSRange(location: 0, length: storage.length))
         storage.endEditing()
         isApplyingExternalChange = false
+        recordDiskSync(byteSize: data.count, observedAt: observedAt,
+                       metadata: (diskDate, data.count, diskMeta.id))
         // Every step in the history names ranges of the text just thrown away.
         // With one history per file this holds for a tab that is not on screen
         // too, and undoing one of them into the new text could raise.

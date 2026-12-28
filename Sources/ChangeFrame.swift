@@ -42,6 +42,10 @@ final class ChangeFrameOverlay: NSView {
     private var timer: Timer?
     private var scrollObserver: NSObjectProtocol?
     private var isSettling = false
+    /// Drawn as Core Animation border layers rather than `draw(_:)` so this
+    /// full-scroll-view overlay never allocates a window-sized backing bitmap.
+    private let glowLayer = CALayer()
+    private let lineLayer = CALayer()
 
     private struct Motion {
         let fromRows: NSRect
@@ -55,6 +59,7 @@ final class ChangeFrameOverlay: NSView {
     }
 
     override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override init(frame frameRect: NSRect) {
@@ -65,6 +70,16 @@ final class ChangeFrameOverlay: NSView {
         // it would land on the path and tabs above the code.
         clipsToBounds = true
         setAccessibilityElement(false)
+        let noActions: [String: CAAction] = [
+            "frame": NSNull(), "bounds": NSNull(), "position": NSNull(),
+            "hidden": NSNull(), "borderColor": NSNull(), "cornerRadius": NSNull(),
+        ]
+        glowLayer.actions = noActions
+        glowLayer.borderWidth = Self.glowWidth
+        glowLayer.isHidden = true
+        lineLayer.actions = noActions
+        lineLayer.borderWidth = Self.strokeWidth
+        lineLayer.isHidden = true
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -275,28 +290,35 @@ final class ChangeFrameOverlay: NSView {
                       height: max(0, span.height - Self.strokeWidth))
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let box = boxRect else { return }
+    override func updateLayer() {
+        guard let root = layer else { return }
+        root.masksToBounds = true
+        if glowLayer.superlayer !== root {
+            root.addSublayer(glowLayer)
+            root.addSublayer(lineLayer)
+        }
+        guard let box = boxRect else {
+            glowLayer.isHidden = true
+            lineLayer.isHidden = true
+            return
+        }
         let colour = drawnColour
-        let path = NSBezierPath(roundedRect: box, xRadius: Self.cornerRadius,
-                                yRadius: Self.cornerRadius)
-        // The glow lies outside the box only, so the rows inside keep their
-        // own colours right up to the line.
-        NSGraphicsContext.saveGraphicsState()
-        let outside = NSBezierPath(rect: bounds)
-        outside.append(path)
-        outside.windingRule = .evenOdd
-        outside.addClip()
-        colour.withAlphaComponent(Self.glowAlpha).setStroke()
-        path.lineWidth = Self.strokeWidth + Self.glowWidth * 2
-        path.stroke()
-        NSGraphicsContext.restoreGraphicsState()
-        colour.setStroke()
-        path.lineWidth = Self.strokeWidth
-        path.stroke()
+        // `CALayer.borderWidth` strokes inward, so expand `box` by half a stroke
+        // so the 1.5pt line sits centered on `box` and the 3pt glow lies strictly
+        // outside it without tinting the rows inside.
+        let lineFrame = box.insetBy(dx: -Self.strokeWidth / 2, dy: -Self.strokeWidth / 2)
+        let lineRadius = Self.cornerRadius + Self.strokeWidth / 2
+        lineLayer.frame = lineFrame
+        lineLayer.cornerRadius = lineRadius
+        lineLayer.borderColor = colour.cgColor
+        lineLayer.isHidden = false
+
+        glowLayer.frame = lineFrame.insetBy(dx: -Self.glowWidth, dy: -Self.glowWidth)
+        glowLayer.cornerRadius = lineRadius + Self.glowWidth
+        glowLayer.borderColor = colour.withAlphaComponent(Self.glowAlpha).cgColor
+        glowLayer.isHidden = false
     }
 
     // MARK: - Regression-test surface
 
-    var isMovingForTesting: Bool { motion != nil }
 }

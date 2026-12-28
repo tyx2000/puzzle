@@ -330,17 +330,29 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     /// that belong to no line. Empty for ordinary files, which are simply
     /// numbered from 1.
     var diffLineNumbers: [Int?] = [] {
-        didSet { enclosingScrollView?.verticalRulerView?.needsDisplay = true }
+        didSet {
+            var highest = 1
+            for number in diffLineNumbers {
+                if let number, number > highest { highest = number }
+            }
+            highestDiffLineNumber = highest
+            enclosingScrollView?.verticalRulerView?.needsDisplay = true
+        }
     }
+    private(set) var highestDiffLineNumber = 1
 
     private(set) var codeBlocks: [CodeBlock] = []
+    private(set) var codeBlocksRevision = 0
 
     private var foldingManager: FoldingLayoutManager? {
         layoutManager as? FoldingLayoutManager
     }
 
     func updateCodeBlocks(_ blocks: [CodeBlock], resetFolds: Bool) {
-        codeBlocks = blocks
+        if codeBlocks != blocks {
+            codeBlocks = blocks
+            codeBlocksRevision += 1
+        }
         foldingManager?.updateBlocks(blocks, resetFolds: resetFolds)
         refreshFoldingDisplay()
     }
@@ -710,17 +722,9 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         return line - 1 < diffLineNumbers.count && diffLineNumbers[line - 1] != nil
     }
 
-    func bracketScopeGeometry(in viewport: NSRect? = nil) -> BracketScopeGeometry? {
-        guard bracketMatchRanges.count == 2 else { return nil }
-        return activeScope()?.geometry
-    }
-
     private func activeScopeGeometry() -> BracketScopeGeometry? {
         activeScope()?.geometry
     }
-
-    /// The active pair's contour, a component's as well as a bracket pair's.
-    var activeScopeGeometryForTesting: BracketScopeGeometry? { activeScope()?.geometry }
 
     /// The active pair as drawn: its contour, and its ends' tints.
     ///
@@ -859,10 +863,27 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
             forBoundingRect: visibleContainerRect, in: container)
         let visibleCharacters = layoutManager.characterRange(
             forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
+        let visibleStart = visibleCharacters.location
+        let visibleEnd = NSMaxRange(visibleCharacters)
+        guard visibleEnd > visibleStart else { return }
+        let textLength = (string as NSString).length
 
-        for (index, range) in searchMatches.enumerated() {
-            let clamped = NSIntersectionRange(range,
-                                              NSRange(location: 0, length: (string as NSString).length))
+        // Binary search the first match whose end reaches `visibleStart`.
+        var startIndex = 0
+        var high = searchMatches.count
+        while startIndex < high {
+            let mid = (startIndex + high) / 2
+            if NSMaxRange(searchMatches[mid]) <= visibleStart {
+                startIndex = mid + 1
+            } else {
+                high = mid
+            }
+        }
+
+        for index in startIndex..<searchMatches.count {
+            let range = searchMatches[index]
+            if range.location >= visibleEnd { break }
+            let clamped = NSIntersectionRange(range, NSRange(location: 0, length: textLength))
             guard clamped.length > 0,
                   NSIntersectionRange(clamped, visibleCharacters).length > 0,
                   // Hidden text — a fold that stayed shut, Markdown syntax the
@@ -905,26 +926,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
             + inset.height
         return NSRect(x: enclosing.minX + inset.width, y: top,
                       width: enclosing.width, height: pen)
-    }
-
-    /// The rules `drawSearchUnderlines` would fill, ignoring what is on screen.
-    /// Keeps the highlight geometry checkable without a live scroll view.
-    func matchHighlightRectsForTesting() -> [NSRect] {
-        guard let layoutManager, let container = textContainer else { return [] }
-        var rects: [NSRect] = []
-        for range in searchMatches {
-            let glyphs = layoutManager.glyphRange(forCharacterRange: range,
-                                                  actualCharacterRange: nil)
-            guard glyphs.length > 0 else { continue }
-            layoutManager.enumerateEnclosingRects(
-                forGlyphRange: glyphs,
-                withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
-                in: container
-            ) { enclosing, _ in
-                rects.append(self.underlineRect(for: enclosing))
-            }
-        }
-        return rects
     }
 
     /// The line fragment the caret sits in, handling the trailing empty line —
@@ -988,12 +989,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
                       y: fragment.minY + textContainerOrigin.y,
                       width: max(bounds.width, visibleRect.maxX - bounds.minX),
                       height: fragment.height)
-    }
-
-    /// The band behind the caret's line: the accent, faint — the colour the
-    /// gutter's badge for that line is, so the two read as one mark.
-    static var currentLineTint: NSColor {
-        Theme.rowHighlightTint
     }
 
     private func drawLineBands() {
@@ -1162,11 +1157,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         enclosingScrollView?.verticalRulerView?.needsDisplay = true
     }
 
-    /// The flight under way: where from, where to, and how long it takes.
-    var lineFlightForTesting: (from: NSRect, to: NSRect, duration: TimeInterval)? {
-        lineFlight.map { ($0.from, $0.to, $0.duration) }
-    }
-
     /// The line under the pointer is lit the way the line being worked on is,
     /// wherever that one would be: code that can be typed into. Set by the
     /// pane with each document it shows.
@@ -1186,9 +1176,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
             }
         }
     )
-    var hoverLineBandForTesting: NSRect? { hoverLineBand }
-
-    func displayedHoverLineBandRect() -> NSRect? { hoverLineBand }
 
     var hoverLineFlightForTesting: (from: NSRect, to: NSRect, duration: TimeInterval)? { nil }
 
@@ -1595,19 +1582,8 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         applyReadingInset()
     }
 
-    /// Room above the text, left by the pane when the text above the caret
-    /// got shorter by more than the view could scroll back up: the caret's
-    /// line stays put, the page above it grows instead. The pane takes it back
-    /// once it is out of sight.
-    var topSlack: CGFloat = 0 {
-        didSet {
-            guard topSlack != oldValue else { return }
-            applyReadingInset()
-        }
-    }
-
     private func applyReadingInset() {
-        setInset(width: baseHorizontalInset, height: baseVerticalInset + topSlack)
+        setInset(width: baseHorizontalInset, height: baseVerticalInset)
     }
 
     private func setInset(width: CGFloat, height: CGFloat) {
@@ -1701,7 +1677,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
     func deleteCurrentLine() -> Bool {
         editSelectedLines(.delete)
     }
-
 
     // MARK: - Line editing
 
@@ -2053,15 +2028,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
 
     private static let automaticCloserAttribute = NSAttributedString.Key("PuzzleAutomaticCloser")
 
-    // TextKit moves temporary attributes with the buffer. The marker belongs
-    // to this storage, including when the layout manager moves to another tab.
-    func markAutomaticCloser(_ character: Character, at location: Int) {
-        guard let storage = textStorage, location >= 0, location < storage.length else { return }
-        let marker = AutomaticCloser(storage: ObjectIdentifier(storage), character: character)
-        layoutManager?.addTemporaryAttribute(Self.automaticCloserAttribute, value: marker,
-                                             forCharacterRange: NSRange(location: location, length: 1))
-    }
-
     /// Clear automatic-closer markers before switching or detaching storage on
     /// the shared layout manager so edits in another tab cannot shift them.
     func clearAutomaticClosers() {
@@ -2229,11 +2195,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
                                  length: 0))
         scrollRangeToVisible(selectedRange())
     }
-
-    /// Shift-Return: open a line under the current one, indented like it, from
-    /// anywhere on the line. No need to walk the caret to the end first.
-    @discardableResult
-    func insertLineBelow() -> Bool { insertLines(above: false) }
 
     @objc func insertLineAbove(_ sender: Any?) { insertLines(above: true) }
 
@@ -2609,14 +2570,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
 
     // MARK: - The active pair: its ends tinted, its line drawn
 
-    /// Where the ends' tint goes: around each end's glyphs and the whole
-    /// height of its line, row by row — an opening tag whose attributes run
-    /// over several lines is tinted on each, from its first character, not
-    /// from the indentation before it.
-    func scopeEndTintRects() -> [NSRect] {
-        activeScope()?.tints ?? []
-    }
-
     /// One end's rows as tinted, before the line has a say.
     private func scopeEndRows(_ range: NSRange) -> [NSRect] {
         guard let layoutManager, let container = textContainer else { return [] }
@@ -2794,6 +2747,8 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
               window != nil, identity != nil, let geometry = activeScopeGeometry() else {
             scopeLine?.finishDrawing()
             scopeLine?.isHidden = true
+            scopeLine?.clearPath()
+            scopeLineDrawing = nil
             return
         }
         let overlay: ScopeLineOverlay
@@ -2826,8 +2781,10 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         let path = drawing.geometry.path
         // Only what is near the screen is given to the layer: a scope can run
         // for thousands of lines, and a layer that tall is not one to make.
+        // `syncScopeLine` tracks scroll bounds changes, so a modest margin keeps
+        // scrolling seamless without allocating multi-screen backing surfaces.
         let viewport = drawing.viewport
-        let near = viewport.insetBy(dx: -viewport.width, dy: -viewport.height)
+        let near = viewport.insetBy(dx: -32, dy: -128)
         let clipped = path.boundingBoxOfPath.insetBy(dx: -2, dy: -2).intersection(near)
         let frame = clipped.isNull ? .zero : clipped
         CATransaction.begin()
@@ -2854,40 +2811,6 @@ final class PuzzleTextView: NSTextView, PointerHoverRefreshing {
         CATransaction.commit()
     }
 
-    var scopeLineDrawingAnimationForTesting: CABasicAnimation? {
-        syncScopeLine()
-        return scopeLine?.shape.animation(forKey: ScopeLineOverlay.drawingAnimationKey) as? CABasicAnimation
-    }
-    var scopeLineDrawingProgressForTesting: CGFloat {
-        syncScopeLine()
-        guard let shape = scopeLine?.shape else { return 1 }
-        return (shape.presentation() ?? shape).strokeEnd
-    }
-
-    /// The line as it stands, for the tests: whether it shows, its path in the
-    /// text view's coordinates, how many of its turns are curves and whether
-    /// its ends are round, and its colours and where they run from and to.
-    var scopeLineForTesting: (visible: Bool, path: CGRect, curves: Int, roundEnds: Bool,
-                              colours: [CGColor], from: CGPoint, to: CGPoint) {
-        syncScopeLine()
-        guard let overlay = scopeLine, !overlay.isHidden, let path = overlay.shape.path else {
-            return (false, .zero, 0, false, [], .zero, .zero)
-        }
-        let frame = overlay.gradient.frame
-        let box = path.boundingBoxOfPath.offsetBy(dx: frame.minX, dy: frame.minY)
-        var curves = 0
-        path.applyWithBlock { element in
-            if element.pointee.type == .addCurveToPoint || element.pointee.type == .addQuadCurveToPoint {
-                curves += 1
-            }
-        }
-        func point(_ unit: CGPoint) -> CGPoint {
-            CGPoint(x: frame.minX + unit.x * frame.width, y: frame.minY + unit.y * frame.height)
-        }
-        return (true, box, curves, overlay.shape.lineCap == .round && overlay.shape.lineJoin == .round,
-                (overlay.gradient.colors as? [CGColor]) ?? [],
-                point(overlay.gradient.startPoint), point(overlay.gradient.endPoint))
-    }
 }
 
 /// Holds the active pair's line over the text. It takes no clicks: they go
@@ -2931,6 +2854,15 @@ private final class ScopeLineOverlay: NSView {
     func finishDrawing() {
         shape.strokeEnd = 1
         shape.removeAnimation(forKey: Self.drawingAnimationKey)
+    }
+
+    func clearPath() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradient.frame = .zero
+        shape.frame = .zero
+        shape.path = nil
+        CATransaction.commit()
     }
 
     override var isFlipped: Bool { true }

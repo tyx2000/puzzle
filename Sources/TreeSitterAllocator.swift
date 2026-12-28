@@ -24,18 +24,7 @@ enum TreeSitterAllocator {
     /// Free memory tree-sitter allocated and handed over.
     static func free(_ pointer: UnsafeMutableRawPointer?) { tsFree(pointer) }
 
-    /// Live mapped blocks, and every block ever mapped, for the tests.
-    static var mappedCountForTesting: Int {
-        os_unfair_lock_lock(lock)
-        defer { os_unfair_lock_unlock(lock) }
-        return mapped.count
-    }
     fileprivate(set) static var mappedEverForTesting = 0
-    static func allocateForTesting(_ size: Int) -> UnsafeMutableRawPointer? { tsMalloc(size) }
-    static func reallocateForTesting(_ pointer: UnsafeMutableRawPointer?,
-                                     _ size: Int) -> UnsafeMutableRawPointer? {
-        tsRealloc(pointer, size)
-    }
 
     /// The mapped blocks still live, by address, with their mapped length.
     fileprivate static var mapped: [UInt: Int] = [:]

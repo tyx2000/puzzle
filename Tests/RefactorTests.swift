@@ -34,7 +34,9 @@ struct RefactorTests {
             try testCompactWorkspaceLayout()
             try testFileTreeToggles()
             try testCommitEntryAndDetails()
-            print("ALL 14 REFACTOR TEST SUITES PASSED")
+            try testSVGPreviewTransparentCheckerboard()
+            try testMemoryAndLifecycleFixes()
+            print("ALL 16 REFACTOR TEST SUITES PASSED")
         } catch {
             fputs("TEST FAILED: \(error)\n", stderr)
             exit(1)
@@ -1183,8 +1185,8 @@ struct RefactorTests {
             try expect(contrastRatio(hex, bg) >= 4.4,
                        "\(palette.id) ANSI color[\(idx)] contrast below 4.4 against editorBackground")
         }
-        try expect(!ThemePalette.default.isDark,
-                   "The default theme must use a light palette")
+        try expect(ThemePalette.default.id == ThemePalette.paperLight.id,
+                   "The default theme must be Paper Light")
 
         settings.apply(["theme": "raft-light"])
         Theme.followSettings()
@@ -1909,5 +1911,446 @@ struct RefactorTests {
                    "refreshAppearance must update ProjectColumnsView divider color")
 
         print("  [PASS] testProjectTabBarAndActivePanel")
+    }
+
+    static func testSVGPreviewTransparentCheckerboard() throws {
+        let svg = """
+        <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+          <rect x="32" y="0" width="32" height="32" fill="#0066cc"/>
+        </svg>
+        """
+        guard let renderedSVG = SVGPreviewView.render(svg) else {
+            throw Failure(description: "Failed to render test SVG")
+        }
+        let preview = SVGPreviewView(frame: NSRect(x: 0, y: 0, width: 240, height: 180))
+        preview.show([SVGPreviewView.Pane(
+            title: nil, image: renderedSVG,
+            caption: SVGPreviewView.caption(name: "icon.svg", image: renderedSVG, bytes: svg.utf8.count),
+            note: nil)])
+        preview.layoutSubtreeIfNeeded()
+
+        guard let imagePreview = preview.subviews.compactMap({ $0 as? ImagePreviewView }).first,
+              let scrollView = imagePreview.subviews.compactMap({ $0 as? NSScrollView }).first,
+              let canvas = scrollView.documentView else {
+            throw Failure(description: "SVGPreviewView did not host an ImagePreviewView canvas")
+        }
+        let imageFrame = imagePreview.imageFrameForTesting
+        try expect(imageFrame.width >= 32 && imageFrame.height >= 32,
+                   "Expected non-trivial rendered SVG frame, got \(imageFrame)")
+
+        func renderCanvas(dirtyRect: NSRect) throws -> NSBitmapImageRep {
+            let width = max(1, Int(ceil(canvas.bounds.width)))
+            let height = max(1, Int(ceil(canvas.bounds.height)))
+            guard let bitmap = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0),
+                  let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
+                throw Failure(description: "Could not allocate bitmap for SVG checkerboard test")
+            }
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = context
+            canvas.draw(dirtyRect)
+            return bitmap
+        }
+
+        func sampleTile(_ bitmap: NSBitmapImageRep, col: Int, row: Int) throws -> NSColor {
+            let vx = imageFrame.minX + (CGFloat(col) + 0.5) * 8
+            let vy = imageFrame.minY + (CGFloat(row) + 0.5) * 8
+            let px = Int(floor(vx))
+            let py = bitmap.pixelsHigh - 1 - Int(floor(vy))
+            guard let color = bitmap.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) else {
+                throw Failure(description: "Could not sample pixel at (\(px), \(py))")
+            }
+            return color
+        }
+
+        func isNeutral(_ color: NSColor, around target: CGFloat, tolerance: CGFloat = 0.04) -> Bool {
+            abs(color.redComponent - target) < tolerance
+                && abs(color.greenComponent - target) < tolerance
+                && abs(color.blueComponent - target) < tolerance
+                && abs(color.redComponent - color.greenComponent) < 0.02
+                && abs(color.greenComponent - color.blueComponent) < 0.02
+        }
+
+        let full = try renderCanvas(dirtyRect: canvas.bounds)
+        // Bottom-left quadrant of the SVG (rows 0..3, cols 0..3 in AppKit unflipped coords) is transparent.
+        let c00 = try sampleTile(full, col: 0, row: 0)
+        let c10 = try sampleTile(full, col: 1, row: 0)
+        let c01 = try sampleTile(full, col: 0, row: 1)
+        let c11 = try sampleTile(full, col: 1, row: 1)
+
+        let white: CGFloat = 1.0
+        let gray: CGFloat = CGFloat(0xd9) / 255.0
+        let matchesWhiteGray =
+            (isNeutral(c00, around: gray) && isNeutral(c11, around: gray)
+             && isNeutral(c10, around: white) && isNeutral(c01, around: white))
+            || (isNeutral(c00, around: white) && isNeutral(c11, around: white)
+                && isNeutral(c10, around: gray) && isNeutral(c01, around: gray))
+        try expect(matchesWhiteGray,
+                   "Transparent SVG background must render light gray/white checkerboard, got c00=\(c00) c10=\(c10) c01=\(c01) c11=\(c11)")
+
+        // Top-right quadrant contains the opaque #0066cc rect from the SVG.
+        let opaque = try sampleTile(full, col: 5, row: 5)
+        try expect(opaque.blueComponent > 0.65 && opaque.redComponent < 0.15,
+                   "Opaque SVG content must draw over the checkerboard, got \(opaque)")
+
+        // Partial dirty-rect redraw starting on an odd tile must preserve checkerboard phase.
+        let partialRect = NSRect(x: imageFrame.minX + 8, y: imageFrame.minY + 8,
+                                 width: 16, height: 16)
+        let partial = try renderCanvas(dirtyRect: partialRect)
+        let p11 = try sampleTile(partial, col: 1, row: 1)
+        let p21 = try sampleTile(partial, col: 2, row: 1)
+        try expect(abs(p11.redComponent - c11.redComponent) < 0.03
+                   && abs(p21.redComponent - c10.redComponent) < 0.03,
+                   "Partial dirtyRect redraw shifted checkerboard phase: p11=\(p11) vs c11=\(c11), p21=\(p21) vs c10=\(c10)")
+
+        // Standalone ImagePreviewView (scrollView.minY == 28, not a multiple of 8)
+        // must lock checkerboard tiles strictly to imageFrame.origin with no edge shift.
+        let standalone = ImagePreviewView(frame: NSRect(x: 0, y: 0, width: 200, height: 180))
+        standalone.updateVectorImage(renderedSVG, caption: "icon.svg")
+        standalone.layoutSubtreeIfNeeded()
+        guard let stScroll = standalone.subviews.compactMap({ $0 as? NSScrollView }).first,
+              let stCanvas = stScroll.documentView else {
+            throw Failure(description: "Standalone ImagePreviewView missing canvas")
+        }
+        let stFrame = standalone.imageFrameForTesting
+        let stW = max(1, Int(ceil(stCanvas.bounds.width)))
+        let stH = max(1, Int(ceil(stCanvas.bounds.height)))
+        guard let stBitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: stW, pixelsHigh: stH,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let stCtx = NSGraphicsContext(bitmapImageRep: stBitmap) else {
+            throw Failure(description: "Could not allocate bitmap for standalone ImagePreviewView")
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = stCtx
+        stCanvas.draw(stCanvas.bounds)
+        NSGraphicsContext.restoreGraphicsState()
+        func sampleOffset(_ dx: CGFloat, _ dy: CGFloat) throws -> NSColor {
+            let px = Int(floor(stFrame.minX + dx))
+            let py = stBitmap.pixelsHigh - 1 - Int(floor(stFrame.minY + dy))
+            guard let c = stBitmap.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) else {
+                throw Failure(description: "Could not sample standalone pixel at (\(px), \(py))")
+            }
+            return c
+        }
+        // Pixels at dx=1 and dx=7 (within tile 0) must both be gray; dx=9 and dx=15 (tile 1) must both be white.
+        let t0Left = try sampleOffset(1, 4)
+        let t0Right = try sampleOffset(7, 4)
+        let t1Left = try sampleOffset(9, 4)
+        let t1Right = try sampleOffset(15, 4)
+        try expect(isNeutral(t0Left, around: gray) && isNeutral(t0Right, around: gray)
+                   && isNeutral(t1Left, around: white) && isNeutral(t1Right, around: white),
+                   "Standalone ImagePreviewView checkerboard shifted from imageFrame.origin: t0=(\(t0Left), \(t0Right)) t1=(\(t1Left), \(t1Right))")
+
+        print("  [PASS] testSVGPreviewTransparentCheckerboard")
+    }
+
+    static func testMemoryAndLifecycleFixes() throws {
+        // L1: Saving an untitled or modified document via completeSaveAs must detach
+        // the layout manager before releasing ownership so DocumentStore does not leak it.
+        let dir = try tempDir("memory-lifecycle")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pane = EditorPaneViewController()
+        pane.view.frame = NSRect(x: 0, y: 0, width: 640, height: 400)
+        pane.onTabOpened = { [weak pane] url in
+            guard let pane else { return }
+            DocumentStore.shared.registerOpen(url, owner: pane)
+        }
+        pane.onTabClosed = { [weak pane] url in
+            guard let pane else { return }
+            DocumentStore.shared.unregisterOpen(url, owner: pane)
+        }
+        defer { pane.prepareForClose() }
+
+        pane.newUntitledFile()
+        guard let untitledDoc = pane.currentDocument else {
+            throw Failure(description: "newUntitledFile did not create a currentDocument")
+        }
+        let untitledURL = untitledDoc.url
+        untitledDoc.storage.replaceCharacters(in: NSRange(location: 0, length: 0), with: "hello world\n")
+        let savedURL1 = dir.appendingPathComponent("saved1.txt")
+        try expect(pane.completeSaveAs(doc: untitledDoc, to: savedURL1),
+                   "completeSaveAs of untitled doc should succeed")
+        try expect(!DocumentStore.shared.documentIsCached(untitledURL),
+                   "Untitled document must be evicted from DocumentStore after Save As")
+
+        guard let savedDoc1 = pane.currentDocument else {
+            throw Failure(description: "Expected saved1.txt to be active after Save As")
+        }
+        savedDoc1.storage.replaceCharacters(
+            in: NSRange(location: savedDoc1.storage.length, length: 0), with: "modified 中文 🚀\n")
+        savedDoc1.isModified = true
+        let savedURL2 = dir.appendingPathComponent("saved2.txt")
+        try expect(pane.completeSaveAs(doc: savedDoc1, to: savedURL2),
+                   "completeSaveAs of modified doc should succeed")
+        try expect(!DocumentStore.shared.documentIsCached(savedURL1),
+                   "Modified source document must not leak in DocumentStore after Save As")
+
+        // L1 (same-URL Save As): saving over the current URL must retain DocumentStore ownership.
+        try expect(pane.completeSaveAs(doc: savedDoc1, to: savedURL2),
+                   "completeSaveAs to same URL should succeed")
+        try expect(DocumentStore.shared.isOpenInTab(savedURL2),
+                   "completeSaveAs to same URL must not drop DocumentStore ownership")
+
+        // L1 (duplicate-tab Save As): saving onto an already-open tab must not corrupt
+        // an adjacent tab's saved selection or leak the source document.
+        let neighborURL = dir.appendingPathComponent("neighbor.txt")
+        let dupTargetURL = dir.appendingPathComponent("dupTarget.txt")
+        try "0123456789\nabcdefghij\n".write(to: neighborURL, atomically: true, encoding: .utf8)
+        try "target content\n".write(to: dupTargetURL, atomically: true, encoding: .utf8)
+        pane.open(url: neighborURL)
+        let neighborSelection = NSRange(location: 5, length: 3)
+        pane.textViewForTesting.setSelectedRange(neighborSelection)
+        pane.open(url: dupTargetURL)
+        // Open tabs: [savedURL2, neighborURL, dupTargetURL]; Save As savedURL2 -> dupTargetURL.
+        pane.activate(index: 0)
+        guard let srcForDup = pane.currentDocument else {
+            throw Failure(description: "Expected savedURL2 at index 0")
+        }
+        pane.textViewForTesting.setSelectedRange(NSRange(location: 0, length: 0))
+        try expect(pane.completeSaveAs(doc: srcForDup, to: dupTargetURL),
+                   "completeSaveAs onto already-open tab should succeed")
+        try expect(!DocumentStore.shared.documentIsCached(savedURL2),
+                   "Source document must be evicted after duplicate-tab Save As")
+        pane.open(url: neighborURL)
+        try expect(pane.textViewForTesting.selectedRange().location == neighborSelection.location,
+                   "Duplicate-tab Save As must preserve adjacent tab's saved caret location, got \(pane.textViewForTesting.selectedRange())")
+
+        // M1: Async currentSymbolName resolves off-main, updates on language override,
+        // and does not return stale symbols after close + disk edit + reopen.
+        var lastSymbol: String?
+        pane.onCaretPositionChanged = { pos in lastSymbol = pos?.currentSymbol }
+        let symFile = dir.appendingPathComponent("SymbolTest.swift")
+        let symSrc1 = "func alphaSymbol() {\n    let x = 1\n}\n"
+        try symSrc1.write(to: symFile, atomically: true, encoding: .utf8)
+        pane.open(url: symFile)
+        pane.textViewForTesting.setSelectedRange(NSRange(location: 25, length: 0))
+        let waitSymbol: (String?, TimeInterval) -> Bool = { expected, timeout in
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if lastSymbol == expected { return true }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            return lastSymbol == expected
+        }
+        try expect(waitSymbol("alphaSymbol", 2.0),
+                   "Async currentSymbolName should report alphaSymbol, got \(String(describing: lastSymbol))")
+        // Language override to Python (which does not parse Swift `func`) must clear stale Swift symbol.
+        pane.setLanguageSpec(SyntaxHighlighter.spec(forExtension: "py"))
+        try expect(waitSymbol(nil, 2.0),
+                   "Language override must invalidate cached symbol outline, got \(String(describing: lastSymbol))")
+        pane.setLanguageSpec(SyntaxHighlighter.spec(forExtension: "swift"))
+        try expect(waitSymbol("alphaSymbol", 2.0),
+                   "Restoring Swift language must re-extract alphaSymbol, got \(String(describing: lastSymbol))")
+        // Close tab, overwrite file on disk while another tab stays open, then reopen:
+        if let symIdx = pane.openURLs.firstIndex(of: symFile) {
+            pane.close(index: symIdx, reopenable: false, confirmed: true)
+        }
+        try "func betaSymbol() {\n    let y = 2\n}\n".write(to: symFile, atomically: true, encoding: .utf8)
+        pane.open(url: symFile)
+        pane.textViewForTesting.setSelectedRange(NSRange(location: 24, length: 0))
+        try expect(waitSymbol("betaSymbol", 2.0),
+                   "Reopening a closed/edited file must not hit stale cached symbol outline, got \(String(describing: lastSymbol))")
+        pane.onCaretPositionChanged = nil
+
+        // M2: Cached UTF-8 byte count stays exact across ASCII, CJK, and emoji edits.
+        guard let activeDoc = pane.currentDocument else {
+            throw Failure(description: "Expected active document")
+        }
+        try expect(activeDoc.utf8ByteCount == Int64(activeDoc.text.utf8.count),
+                   "utf8ByteCount mismatch before edit")
+        activeDoc.storage.replaceCharacters(
+            in: NSRange(location: activeDoc.storage.length, length: 0), with: "追加🎉")
+        try expect(activeDoc.utf8ByteCount == Int64(activeDoc.text.utf8.count),
+                   "utf8ByteCount must update after text edit")
+
+        // L3: MarkdownPreviewView.clear() must release static MarkdownSyntaxTree.inlineCache.
+        let mdView = MarkdownPreviewView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        mdView.show(markdown: "# Title\n\nParagraph with **bold** and `code`.\n",
+                    documentURL: dir.appendingPathComponent("doc.md"))
+        try expect(MarkdownSyntaxTree.inlineCacheCountForTesting > 0,
+                   "Expected MarkdownSyntaxTree.inlineCache to populate during render")
+        mdView.clear()
+        try expect(MarkdownSyntaxTree.inlineCacheCountForTesting == 0,
+                   "MarkdownPreviewView.clear() must release MarkdownSyntaxTree.inlineCache")
+
+        // M3: DefinitionNavigator.resolve respects cancellation and candidate cap.
+        let fileA = dir.appendingPathComponent("Caller.swift")
+        let fileB = dir.appendingPathComponent("Callee.swift")
+        let callerSrc = "let _ = uniqueCrossFileTarget()\n"
+        try callerSrc.write(to: fileA, atomically: true, encoding: .utf8)
+        try "func uniqueCrossFileTarget() {}\n".write(to: fileB, atomically: true, encoding: .utf8)
+        let symOffset = (callerSrc as NSString).range(of: "uniqueCrossFileTarget").location
+        let cancelled = CancellationToken()
+        cancelled.cancel()
+        try expect(DefinitionNavigator.resolve(
+            text: callerSrc, sourceURL: fileA, projectRoot: dir, utf16Location: symOffset,
+            cancellation: cancelled) == nil,
+                   "DefinitionNavigator.resolve must abort when cancellation token is cancelled")
+        try expect(DefinitionNavigator.resolve(
+            text: callerSrc, sourceURL: fileA, projectRoot: dir, utf16Location: symOffset,
+            maxCrossFileCandidates: 0) == nil,
+                   "DefinitionNavigator.resolve must respect maxCrossFileCandidates cap")
+        let resolved = DefinitionNavigator.resolve(
+            text: callerSrc, sourceURL: fileA, projectRoot: dir, utf16Location: symOffset,
+            maxCrossFileCandidates: 10)
+        try expect(resolved?.url.lastPathComponent == "Callee.swift",
+                   "DefinitionNavigator.resolve should still find cross-file declaration within cap")
+
+        // M4: SVGPreviewView and ChangeFrameOverlay render via layers/subviews without backing bitmaps.
+        let svgPreview = SVGPreviewView(frame: NSRect(x: 0, y: 0, width: 400, height: 220))
+        let tinySVG = SVGPreviewView.render("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"#000\"/></svg>")
+        svgPreview.show([
+            SVGPreviewView.Pane(title: "Before", image: tinySVG, caption: "16 × 16", note: nil),
+            SVGPreviewView.Pane(title: "After", image: tinySVG, caption: "16 × 16", note: "Updated"),
+        ])
+        svgPreview.layoutSubtreeIfNeeded()
+        svgPreview.refreshFonts()
+        try expect(svgPreview.wantsUpdateLayer,
+                   "SVGPreviewView must keep wantsUpdateLayer == true (no backing bitmap)")
+        let svgPictures = svgPreview.subviews.compactMap { $0 as? ImagePreviewView }
+        let visibleLabels = svgPreview.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }
+        let flatLines = svgPreview.subviews.compactMap { $0 as? FlatView }.filter { !($0 is ImagePreviewView) }
+        try expect(svgPictures.count == 2 && svgPictures[0].frame.maxX < svgPictures[1].frame.minX,
+                   "SVGPreviewView must lay out two side-by-side ImagePreviewView panes")
+        try expect(visibleLabels.map(\.stringValue) == ["Before", "After", "Updated"],
+                   "SVGPreviewView must show title/note labels via NSTextField subviews, got \(visibleLabels.map(\.stringValue))")
+        try expect(flatLines.count == 2 && flatLines.allSatisfy(\.wantsUpdateLayer),
+                   "SVGPreviewView seam and divider must be layer-backed FlatViews")
+
+        let hostScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 320, height: 200))
+        let docView = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 400))
+        hostScroll.documentView = docView
+        let changeFrame = ChangeFrameOverlay(frame: hostScroll.bounds)
+        changeFrame.scrollView = hostScroll
+        hostScroll.addSubview(changeFrame)
+        changeFrame.frame(rows: NSRect(x: 0, y: 20, width: 200, height: 40),
+                          colour: Theme.green, animated: false, revealing: false)
+        changeFrame.updateLayer()
+        try expect(changeFrame.wantsUpdateLayer && changeFrame.layer?.contents == nil,
+                   "ChangeFrameOverlay must render via border sublayers with no backing bitmap")
+        let sublayers = changeFrame.layer?.sublayers ?? []
+        try expect(sublayers.count == 2 && sublayers.allSatisfy { !$0.isHidden && $0.frame.width > 100 && $0.frame.height >= 36 },
+                   "ChangeFrameOverlay updateLayer must size and show both glow and border sublayers")
+        changeFrame.clear()
+        changeFrame.updateLayer()
+        try expect(sublayers.allSatisfy(\.isHidden),
+                   "ChangeFrameOverlay.clear() must hide both border sublayers")
+
+        // M5: DocumentStore eviction enforces maxCachedBytes when SVGDiffSides carries large payloads.
+        let cleanBgURL = dir.appendingPathComponent("evictable-clean.txt")
+        try "evict me\n".write(to: cleanBgURL, atomically: true, encoding: .utf8)
+        _ = DocumentStore.shared.document(for: cleanBgURL)
+        try expect(DocumentStore.shared.documentIsCached(cleanBgURL),
+                   "Clean background file should start cached before SVG diff eviction test")
+        let svgDiffURL = URL(string: "\(DocumentStore.diffScheme):///tmp/test.svg?path=test.svg")!
+        let largePayload = Data(repeating: 0x41, count: 13 * 1024 * 1024)
+        let svgDoc = DocumentStore.shared.setVirtualDocument(
+            url: svgDiffURL, text: "+<svg/>", displayName: "test.svg (diff)",
+            svgDiffSides: SVGDiffSides(before: largePayload, after: largePayload))
+        try expect(svgDoc.estimatedMemoryCost >= 26 * 1024 * 1024,
+                   "Document.estimatedMemoryCost must include SVGDiffSides payload bytes")
+        try expect(!DocumentStore.shared.documentIsCached(cleanBgURL),
+                   "setVirtualDocument with large SVGDiffSides must trigger DocumentStore eviction")
+        DocumentStore.shared.releaseTransientMemory()
+
+        // Tier 1: LineIndex in-place apply matches full rebuild across insert/delete/replace.
+        let mutable = NSMutableString(string: "a\nbb\nccc\ndddd\n")
+        var idx = LineIndex(mutable)
+        let edits: [(NSRange, String)] = [
+            (NSRange(location: 2, length: 3), "x\ny\nz\n"),
+            (NSRange(location: 0, length: 4), ""),
+            (NSRange(location: mutable.length - 5, length: 2), "hello\nworld"),
+        ]
+        for (range, rep) in edits {
+            let clamped = NSRange(location: min(range.location, mutable.length),
+                                  length: min(range.length, max(0, mutable.length - range.location)))
+            let delta = (rep as NSString).length - clamped.length
+            mutable.replaceCharacters(in: clamped, with: rep)
+            idx.apply(editedRange: NSRange(location: clamped.location, length: (rep as NSString).length),
+                      delta: delta, text: mutable)
+            let fresh = LineIndex(mutable)
+            try expect(idx.starts == fresh.starts && idx.length == fresh.length,
+                       "In-place LineIndex.apply diverged from fresh rebuild: \(idx.starts) vs \(fresh.starts)")
+        }
+
+        // Tier 1: Binary-search GitLineChanges.change(at:in:) matches ranges and gaps.
+        let sampleChanges = [
+            GitLineChanges.Change(kind: .added, lines: 2...4, removed: [], added: ["a", "b", "c"]),
+            GitLineChanges.Change(kind: .modified, lines: 10...12, removed: ["o"], added: ["n"]),
+            GitLineChanges.Change(kind: .deleted, lines: 20...20, removed: ["d"], added: []),
+        ]
+        try expect(GitLineChanges.change(at: 1, in: sampleChanges) == nil
+                   && GitLineChanges.change(at: 2, in: sampleChanges)?.kind == .added
+                   && GitLineChanges.change(at: 4, in: sampleChanges)?.kind == .added
+                   && GitLineChanges.change(at: 7, in: sampleChanges) == nil
+                   && GitLineChanges.change(at: 11, in: sampleChanges)?.kind == .modified
+                   && GitLineChanges.change(at: 20, in: sampleChanges)?.kind == .deleted
+                   && GitLineChanges.change(at: 21, in: sampleChanges) == nil,
+                   "Binary-search GitLineChanges.change(at:in:) returned wrong result")
+
+        // Tier 1: LargeFilePreviewView.scan finds needle spanning 1 MB chunk boundary.
+        let boundaryFile = dir.appendingPathComponent("chunk-boundary.log")
+        var blob = Data(repeating: 0x61, count: 1024 * 1024 - 4) // 1 MB - 4 bytes of 'a'
+        blob.append(Data("BOUNDARY_NEEDLE".utf8))
+        blob.append(Data(repeating: 0x62, count: 1024))
+        try blob.write(to: boundaryFile)
+        let boundaryHit = LargeFilePreviewView.scan(
+            url: boundaryFile, forQuery: "boundary_needle", startingAt: 0)
+        try expect(boundaryHit == UInt64(1024 * 1024 - 4),
+                   "LargeFilePreviewView.scan missed 1 MB boundary match: got \(String(describing: boundaryHit))")
+
+        // Tier 2: Dynamic undo levels and MarkdownPreviewView document-backed render.
+        try expect(EditorPaneViewController.undoLevels(forCharacterCount: 100_000) == 200
+                   && EditorPaneViewController.undoLevels(forCharacterCount: 1_000_000) == 50
+                   && EditorPaneViewController.undoLevels(forCharacterCount: 3_000_000) == 20,
+                   "Dynamic undoLevels scaling mismatch")
+        let mdFileURL = dir.appendingPathComponent("backed.md")
+        try "# First\n\nSome **bold** and *italic* text.\n".write(to: mdFileURL, atomically: true, encoding: .utf8)
+        let mdDoc = Document(url: mdFileURL)
+        let backedMDView = MarkdownPreviewView(frame: NSRect(x: 0, y: 0, width: 420, height: 300))
+        backedMDView.show(document: mdDoc)
+        try expect(backedMDView.renderedTextForTesting.contains("First")
+                   && backedMDView.renderedTextForTesting.contains("bold")
+                   && backedMDView.renderedTextForTesting.contains("italic"),
+                   "Document-backed MarkdownPreviewView render failed")
+        backedMDView.refreshFonts()
+        try expect(backedMDView.renderedTextForTesting.contains("First"),
+                   "Document-backed MarkdownPreviewView.refreshFonts must preserve content")
+        backedMDView.clear()
+
+        // Tier 2: Large diff (> maxMarkerKernLength) omits `.kern` consistently on +, -, and space lines.
+        let lineBody = String(repeating: "x", count: 64) + "\n"
+        var largeDiff = " " + lineBody + "+" + lineBody + "-" + lineBody
+        while largeDiff.utf16.count <= DiffHighlighter.maxMarkerKernLength + 1024 {
+            largeDiff += " " + lineBody
+        }
+        let diffStorage = NSTextStorage(string: largeDiff)
+        _ = DiffHighlighter.applyWithLineNumbers(to: diffStorage)
+        let lineStride = 1 + lineBody.utf16.count
+        let spaceKern = diffStorage.attribute(.kern, at: 0, effectiveRange: nil)
+        let plusKern = diffStorage.attribute(.kern, at: lineStride, effectiveRange: nil)
+        let minusKern = diffStorage.attribute(.kern, at: lineStride * 2, effectiveRange: nil)
+        try expect(spaceKern == nil && plusKern == nil && minusKern == nil,
+                   "Large diff must omit .kern consistently across context/added/removed lines")
+
+        // Tier 1/2: Document.reloadFromDiskIfLatest updates MarkdownPreviewView via show(document:).
+        let liveMDURL = dir.appendingPathComponent("live-reload.md")
+        try "# Before Reload\n".write(to: liveMDURL, atomically: true, encoding: .utf8)
+        pane.open(url: liveMDURL)
+        try expect(pane.markdownPreviewForTesting?.renderedTextForTesting.contains("Before Reload") == true,
+                   "Initial Markdown preview should display original heading")
+        try "# After Reload\n".write(to: liveMDURL, atomically: true, encoding: .utf8)
+        let futureDate = Date().addingTimeInterval(5)
+        try FileManager.default.setAttributes([.modificationDate: futureDate], ofItemAtPath: liveMDURL.path)
+        DocumentStore.shared.reloadExternalChanges(at: [liveMDURL])
+        try expect(pane.markdownPreviewForTesting?.renderedTextForTesting.contains("After Reload") == true,
+                   "External disk reload must update document-backed MarkdownPreviewView")
+
+        print("  [PASS] testMemoryAndLifecycleFixes")
     }
 }

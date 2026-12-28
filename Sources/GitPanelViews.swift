@@ -506,22 +506,10 @@ final class GitCommitCell: DrawnSidebarCell, NSViewToolTipOwner {
         isTimeAction(at: point) ? "Copy Commit ID" : cutShort ?? ""
     }
 
-    var subjectForTesting: String { subject }
-    var metaForTesting: String { "\(author)  ·  \(date)" }
     var toolTipForTesting: String {
         showsID ? view(self, stringForToolTip: 0, point: .zero, userData: nil)
             : detailFields.map(\.value).joined(separator: "\n")
     }
-    var graphWidthForTesting: CGFloat { graphWidth }
-    var graphRowForTesting: GitHistoryGraph.Row? { graphRow }
-    var refLabelsForTesting: [String] { refDecorations.map(\.name) }
-    /// What the pills say, which can be shorter than the refs they are.
-    var refTextsForTesting: [String] {
-        refDecorations.map { GitRefLabelsDrawing.text(for: $0, currentBranch: currentBranch) }
-    }
-    var isInheritedForTesting: Bool { subjectColor == Theme.dimText }
-    var timeActionRectForTesting: NSRect { timeActionRect }
-    var timeActionHoveredForTesting: Bool { isTimeActionHovered }
 }
 
 /// Where the history under a project's changes stops being the branch's own:
@@ -568,8 +556,6 @@ final class GitBranchBaseCell: DrawnSidebarCell {
         drawnRuleRectForTesting = rule
     }
 
-    var labelForTesting: String { label }
-    var isFoldedForTesting: Bool { folded }
 }
 
 final class GitHistoryFileCell: GitFileActionCell {
@@ -640,31 +626,6 @@ final class GitHistoryFileCell: GitFileActionCell {
     }
 
     private(set) var drawnNameRectForTesting: NSRect = .zero
-    var graphLanesForTesting: [GitHistoryGraph.Lane] { graphLanes }
-    var graphWidthForTesting: CGFloat { graphWidth }
-}
-
-/// Test seam: the row type is private, so expose a probe that builds one.
-final class GitChangeCellProbe: NSView {
-    private let cell = GitChangeCell()
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        addSubview(cell)
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func layout() {
-        super.layout()
-        cell.frame = bounds
-        cell.layoutSubtreeIfNeeded()
-    }
-
-    func configureProbe(path: String) {
-        cell.configure(entry: GitService.Status.Entry(code: " M", path: path, originalPath: nil))
-    }
-
-    var nameForTesting: String { cell.nameForTesting }
 }
 
 /// What a changed file's row offers at its trailing edge.
@@ -849,8 +810,6 @@ class GitFileActionCell: DrawnSidebarCell, RowHoverAware {
 
     /// Where an action is drawn, and whether it is lit under the pointer.
     func actionRectForTesting(_ action: ChangeRowAction) -> NSRect { rect(of: action) }
-    var hoveredActionForTesting: ChangeRowAction? { hoveredAction }
-    func moveMouseForTesting(to point: NSPoint?) { setHoveredAction(at: point) }
     /// A click at a point in the cell, through the mouse-down a real one
     /// arrives as. Answers with the action it ran, if any.
     @discardableResult
@@ -941,7 +900,6 @@ final class GitChangeCell: GitFileActionCell {
         drawActions()
     }
 
-    var nameForTesting: String { name }
     private(set) var showsStatsForTesting = false
     var diffStatsTextForTesting: String {
         let parts = [
@@ -986,8 +944,6 @@ final class GitBranchCell: DrawnSidebarCell {
             leadingLineBreak: .byTruncatingMiddle)
     }
 
-    var nameForTesting: String { name }
-    var metadataForTesting: String { metadata }
 }
 
 /// Two-state tab strip with the same full-height selection treatment as the
@@ -1039,13 +995,6 @@ final class FlatPanelTabBar: NSView {
     func refreshAppearance() {
         needsDisplay = true
         buttons.forEach { $0.needsDisplay = true }
-    }
-
-    func labelForTesting(at index: Int) -> String {
-        buttons.indices.contains(index) ? buttons[index].title : ""
-    }
-    func badgeForTesting(at index: Int) -> String {
-        buttons.indices.contains(index) ? buttons[index].badge : ""
     }
 
     private func updateSelection() {
@@ -1201,7 +1150,6 @@ final class HorizontalBorderScrollView: NSScrollView {
         NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
     }
 }
-
 
 /// Git-panel row: flat background, with the same active-file tint the file tree
 /// uses for the document currently shown on the right.

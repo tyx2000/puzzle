@@ -232,13 +232,6 @@ final class ImagePreviewView: FlatView {
         needsLayout = true
     }
 
-    var decodedPixelsForTesting: Int {
-        guard let frame = canvas.image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        else { return 0 }
-        return frame.width * frame.height
-    }
-
-    var hasImageForTesting: Bool { canvas.image != nil }
     var imageFrameForTesting: NSRect { canvas.imageFrame }
 
     func refreshFonts() {
@@ -252,6 +245,27 @@ final class ImagePreviewView: FlatView {
 }
 
 private final class ImagePreviewCanvas: NSView {
+    private static let checkerSquare: CGFloat = 8
+    /// Cached 2×2 tile `CGImage` drawn via `CGContext.draw(_:in:byTiling:)`,
+    /// which tiles strictly in `canvas` user space anchored at `imageFrame.origin`
+    /// so scrolled layer-backed views and non-zero view origins never drift or tear.
+    private static let checkerTile: CGImage? = {
+        let s = Int(checkerSquare)
+        let size = s * 2
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
+        let g = CGFloat(0xd9) / 255.0
+        ctx.setFillColor(red: g, green: g, blue: g, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: s, height: s))
+        ctx.fill(CGRect(x: s, y: s, width: s, height: s))
+        return ctx.makeImage()
+    }()
+
     var image: NSImage? { didSet { needsDisplay = true } }
     var imageFrame = NSRect.zero { didSet { needsDisplay = true } }
 
@@ -259,25 +273,17 @@ private final class ImagePreviewCanvas: NSView {
         guard let image else { return }
         let painted = dirtyRect.intersection(visibleRect).intersection(imageFrame)
         guard !painted.isEmpty else { return }
-        let square: CGFloat = 8
         NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
         NSBezierPath(rect: painted).addClip()
-        NSColor(white: 0.22, alpha: 1).setFill()
-        painted.fill()
-        NSColor(white: 0.27, alpha: 1).setFill()
-        let firstRow = Int(floor((painted.minY - imageFrame.minY) / square))
-        let lastRow = Int(ceil((painted.maxY - imageFrame.minY) / square))
-        let firstColumn = Int(floor((painted.minX - imageFrame.minX) / square))
-        let lastColumn = Int(ceil((painted.maxX - imageFrame.minX) / square))
-        for row in firstRow..<lastRow {
-            let start = firstColumn + (row + firstColumn) % 2
-            for column in stride(from: start, to: lastColumn, by: 2) {
-                NSRect(x: imageFrame.minX + CGFloat(column) * square,
-                       y: imageFrame.minY + CGFloat(row) * square,
-                       width: square, height: square).fill()
-            }
+        if let cgContext = NSGraphicsContext.current?.cgContext, let tile = Self.checkerTile {
+            let tileSize = Self.checkerSquare * 2
+            cgContext.interpolationQuality = .none
+            cgContext.draw(tile,
+                           in: CGRect(origin: imageFrame.origin,
+                                      size: CGSize(width: tileSize, height: tileSize)),
+                           byTiling: true)
         }
         image.draw(in: imageFrame)
-        NSGraphicsContext.restoreGraphicsState()
     }
 }

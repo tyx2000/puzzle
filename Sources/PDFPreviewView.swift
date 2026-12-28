@@ -463,34 +463,4 @@ final class PDFPreviewView: FlatView {
 
     // MARK: - Regression-test surface
 
-    var pageCountForTesting: Int { pdfView.document?.pageCount ?? 0 }
-    var pageIndexForTesting: Int { currentPageIndex }
-    var pageLabelForTesting: String { pageLabel.stringValue }
-    var noticeIsVisibleForTesting: Bool { !noticeLabel.isHidden }
-    var showsThumbnailsForTesting: Bool { !thumbnails.isHidden }
-    var thumbnailSizeForTesting: NSSize { thumbnails.bounds.size }
-    func toggleThumbnailsForTesting() { toggleThumbnails() }
-    func goToNextPageForTesting() { nextPage() }
-    var zoomForTesting: CGFloat { pdfView.scaleFactor }
-    var fitsPageForTesting: Bool { pdfView.autoScales }
-    var zoomLabelForTesting: String { zoomButton.title }
-    var headerForTesting: NSView { header }
-    /// The page number and the arrow beside it, for checking that they line up.
-    var pageLabelFrameForTesting: NSRect { pageLabel.frame }
-    var previousButtonFrameForTesting: NSRect { previousButton.frame }
-    var zoomControlFramesForTesting: [NSRect] {
-        [zoomOutButton, zoomButton, zoomInButton].map(\.frame)
-    }
-    /// What a pinch does: the magnification of PDFKit's scroll view, with the
-    /// live-magnify notifications a trackpad gesture brackets it with.
-    func pinchForTesting(by factor: CGFloat) {
-        guard let scroll = pagesScrollView else { return }
-        NotificationCenter.default.post(name: NSScrollView.willStartLiveMagnifyNotification,
-                                        object: scroll)
-        scroll.setMagnification(scroll.magnification * factor,
-                                centeredAt: NSPoint(x: scroll.documentVisibleRect.midX,
-                                                    y: scroll.documentVisibleRect.midY))
-        NotificationCenter.default.post(name: NSScrollView.didEndLiveMagnifyNotification,
-                                        object: scroll)
-    }
 }

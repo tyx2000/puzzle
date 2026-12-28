@@ -367,19 +367,7 @@ final class FindBarView: FlatView {
     /// One row for find, two when replace is showing.
     var preferredHeight: CGFloat { replaceRow.isHidden ? 42 : 76 }
 
-    var isReplaceVisibleForTesting: Bool { !replaceRow.isHidden }
-    /// Frames of the two things that have to line up on the query row.
-    var rowAlignmentForTesting: (toggle: NSRect, input: NSRect) {
-        (replaceToggle.frame, input.frame)
-    }
     var queryInputForTesting: SearchInputView { input }
-    func setReplacementForTesting(_ text: String) { replaceInput.stringValue = text }
-    func setOptionsForTesting(_ options: SearchOptions) {
-        input.setOptions(options)
-        recompute(input.stringValue, options)
-    }
-    func replaceCurrentForTesting() { replaceCurrent() }
-    func replaceAllForTesting() { replaceAll() }
 
     // MARK: - Matching
 
@@ -498,10 +486,5 @@ final class FindBarView: FlatView {
         countLabel.toolTip = capped ? "\(totalMatches) found, navigating the first \(matches.count)" : nil
     }
 
-    /// Which match the bar is on, by its place in the text.
-    var currentMatchForTesting: NSRange? {
-        matches.indices.contains(current) ? matches[current] : nil
-    }
-    var retainedMatchCountForTesting: Int { matches.count }
     var totalMatchCountForTesting: Int { totalMatches }
 }

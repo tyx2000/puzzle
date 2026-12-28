@@ -194,9 +194,6 @@ final class MediaTransportView: NSView {
         needsLayout = true
     }
 
-    var isPlayingForTesting: Bool { player?.timeControlStatus != .paused }
-    var progressForTesting: CGFloat { scrubber.progress }
-    func togglePlaybackForTesting() { togglePlayback() }
 }
 
 /// The scrubber: a thin rail, the played portion in the cursor colour, and a
